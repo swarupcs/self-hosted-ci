@@ -4,13 +4,37 @@ const optionalUrl = z
   .url()
   .optional()
   .or(z.literal("").transform(() => undefined));
+/**
+ * A 32-byte key as 64 hex characters (`openssl rand -hex 32`). Surrounding whitespace and one
+ * pair of matching quotes, common when pasting into deployment dashboards, are ignored. Errors
+ * describe the value's shape only, never the value itself.
+ */
+export const hexKey = z.preprocess(
+  (value) =>
+    typeof value === "string"
+      ? value.trim().replace(/^(["'])(.*)\1$/s, "$2")
+      : value,
+  z
+    .string({ error: "is required: generate one with `openssl rand -hex 32`" })
+    .superRefine((key, ctx) => {
+      if (/^[a-f0-9]{64}$/i.test(key)) return;
+      const problems = [`got ${key.length} characters`];
+      if (/[^a-f0-9]/i.test(key)) problems.push("contains non-hex characters");
+      if (/\s/.test(key)) problems.push("contains whitespace");
+      if (/["']/.test(key)) problems.push("contains quotes");
+      ctx.addIssue({
+        code: "custom",
+        message: `must be exactly 64 hex characters (openssl rand -hex 32); ${problems.join(", ")}`,
+      });
+    }),
+);
 export const envSchema = z.object({
   NODE_ENV: z
     .enum(["development", "test", "production"])
     .default("development"),
   PORT: z.coerce.number().int().min(1).max(65535).default(4000),
   DATABASE_URL: z.string().min(1),
-  COMMAND_ENCRYPTION_KEY: z.string().regex(/^[a-f0-9]{64}$/i),
+  COMMAND_ENCRYPTION_KEY: hexKey,
   WEB_ORIGINS: z.string().min(1),
   COOKIE_SAME_SITE: z.enum(["lax", "none"]).default("lax"),
   /** Heartbeats older than this mark a worker offline and stop new provisioning. */
