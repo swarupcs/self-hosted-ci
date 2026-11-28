@@ -1,6 +1,7 @@
 "use client";
 import { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
+import { usePathname } from "next/navigation";
 import {
   QueryClient,
   QueryClientProvider,
@@ -52,7 +53,16 @@ import {
 } from "lucide-react";
 import { toast, Toaster } from "sonner";
 import { api, onReauthenticate, request, setCsrf } from "../lib/api";
-import { Badge, Confirm, Editor, Empty, Failure, Loading, timeAgo } from "./ui";
+import {
+  Badge,
+  Confirm,
+  Editor,
+  Empty,
+  Failure,
+  Loading,
+  keepOpen,
+  timeAgo,
+} from "./ui";
 import { Overview } from "./views/overview";
 import { AddServer, ServerActions, ServerDetail } from "./views/servers";
 import {
@@ -286,7 +296,7 @@ function Reauthenticate({ method }: { method: string }) {
     <Dialog.Root open={open} onOpenChange={(v) => !v && finish(false)}>
       <Dialog.Portal>
         <Dialog.Overlay className="overlay" />
-        <Dialog.Content className="dialog">
+        <Dialog.Content className="dialog" onInteractOutside={keepOpen}>
           <Dialog.Title>Confirm your identity</Dialog.Title>
           <Dialog.Description>
             This operation is sensitive. Confirm your password to continue.
@@ -511,6 +521,11 @@ function ProfileActions({ row }: { row: any }) {
     </div>
   );
 }
+interface SelectionMeta {
+  items: any[];
+  selected?: Set<string>;
+  onSelect?: (ids: Set<string>) => void;
+}
 function Table({
   section,
   items,
@@ -523,6 +538,9 @@ function Table({
   onSelect?: (ids: Set<string>) => void;
 }) {
   const [sorting, setSorting] = useState<SortingState>([]);
+  // Column definitions must keep their identity across refreshes. New cell functions would
+  // remount every cell, closing any dialog opened from a row. Changing values go through meta.
+  const selectable = !!onSelect;
   const columns = useMemo<ColumnDef<any>[]>(() => {
     const base: ColumnDef<any>[] = [
       {
@@ -550,46 +568,57 @@ function Table({
         cell: ({ row }) => <RowActions section={section} row={row.original} />,
       },
     ];
-    if (!onSelect) return base;
+    if (!selectable) return base;
     return [
       {
         id: "select",
         enableSorting: false,
-        header: () => (
-          <input
-            type="checkbox"
-            aria-label="Select all on this page"
-            checked={
-              items.length > 0 &&
-              items.every((r) => selected?.has(String(r.id)))
-            }
-            onChange={(e) =>
-              onSelect(
-                new Set(e.target.checked ? items.map((r) => String(r.id)) : []),
-              )
-            }
-          />
-        ),
-        cell: ({ row }) => (
-          <input
-            type="checkbox"
-            aria-label={"Select " + row.original.name}
-            checked={!!selected?.has(String(row.original.id))}
-            onChange={(e) => {
-              const next = new Set(selected);
-              if (e.target.checked) next.add(String(row.original.id));
-              else next.delete(String(row.original.id));
-              onSelect(next);
-            }}
-          />
-        ),
+        header: ({ table }) => {
+          const m = table.options.meta as SelectionMeta;
+          return (
+            <input
+              type="checkbox"
+              aria-label="Select all on this page"
+              checked={
+                m.items.length > 0 &&
+                m.items.every((r) => m.selected?.has(String(r.id)))
+              }
+              onChange={(e) =>
+                m.onSelect?.(
+                  new Set(
+                    e.target.checked ? m.items.map((r) => String(r.id)) : [],
+                  ),
+                )
+              }
+            />
+          );
+        },
+        cell: ({ row, table }) => {
+          const m = table.options.meta as SelectionMeta;
+          return (
+            <input
+              type="checkbox"
+              aria-label={"Select " + row.original.name}
+              checked={!!m.selected?.has(String(row.original.id))}
+              onChange={(e) => {
+                const next = new Set(m.selected);
+                if (e.target.checked) next.add(String(row.original.id));
+                else next.delete(String(row.original.id));
+                m.onSelect?.(next);
+              }}
+            />
+          );
+        },
       },
       ...base,
     ];
-  }, [section, items, selected, onSelect]);
+  }, [section, selectable]);
   const table = useReactTable({
     data: items,
     columns,
+    meta: { items, selected, onSelect } satisfies SelectionMeta,
+    // Rows follow their record, not their position, when a refresh reorders them.
+    getRowId: (r, index) => String(r.id ?? r.name ?? r.key ?? index),
     state: { sorting },
     onSortingChange: setSorting,
     getCoreRowModel: getCoreRowModel(),
@@ -768,7 +797,7 @@ function List({ section }: { section: string }) {
       )}
       {q.isLoading ? (
         <Loading />
-      ) : q.error ? (
+      ) : q.error && !q.data ? (
         <Failure error={q.error} retry={() => q.refetch()} />
       ) : (
         <>
@@ -860,7 +889,7 @@ function CommandPalette() {
       </Dialog.Trigger>
       <Dialog.Portal>
         <Dialog.Overlay className="overlay" />
-        <Dialog.Content className="dialog">
+        <Dialog.Content className="dialog" onInteractOutside={keepOpen}>
           <Dialog.Title>Search your CI platform</Dialog.Title>
           <Dialog.Description>
             Find repositories, workflows, servers and runners, or jump to a
@@ -922,7 +951,7 @@ function Notifications() {
       </Dialog.Trigger>
       <Dialog.Portal>
         <Dialog.Overlay className="overlay" />
-        <Dialog.Content className="dialog">
+        <Dialog.Content className="dialog" onInteractOutside={keepOpen}>
           <Dialog.Title>Notifications</Dialog.Title>
           <Dialog.Description>
             In-app alerts for the events selected in Settings.
@@ -1167,7 +1196,14 @@ function Shell({ section, id }: { section: string; id?: string }) {
     </div>
   );
 }
-export function Dashboard({ section, id }: { section: string; id?: string }) {
+/**
+ * Mounted once by the root layout, so the session, cached data, live connection and sidebar
+ * survive navigation. Only the content area changes with the path.
+ */
+export function Dashboard() {
+  const [first, second] = usePathname().split("/").filter(Boolean);
+  const section = first ?? "overview",
+    id = second;
   const [client] = useState(
     () =>
       new QueryClient({

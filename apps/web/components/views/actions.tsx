@@ -96,7 +96,8 @@ export function WorkflowDetail({ id }: { id: string }) {
     enabled: false,
   });
   if (q.isLoading) return <Loading />;
-  if (q.error) return <Failure error={q.error} retry={() => q.refetch()} />;
+  if (q.error && !q.data)
+    return <Failure error={q.error} retry={() => q.refetch()} />;
   const w = q.data.record;
   const history = q.data.related ?? [];
   return (
@@ -228,7 +229,8 @@ export function RunDetail({ id }: { id: string }) {
     enabled: artifactsOpen,
   });
   if (q.isLoading) return <Loading />;
-  if (q.error) return <Failure error={q.error} retry={() => q.refetch()} />;
+  if (q.error && !q.data)
+    return <Failure error={q.error} retry={() => q.refetch()} />;
   const r = q.data.record,
     m = r.metadata ?? {};
   const list = q.data.related ?? [];
@@ -351,7 +353,8 @@ export function JobDetail({ id }: { id: string }) {
     refetchInterval: 10000,
   });
   if (q.isLoading) return <Loading />;
-  if (q.error) return <Failure error={q.error} retry={() => q.refetch()} />;
+  if (q.error && !q.data)
+    return <Failure error={q.error} retry={() => q.refetch()} />;
   const j = q.data.record,
     m = j.metadata ?? {},
     row = q.data.related?.[0];

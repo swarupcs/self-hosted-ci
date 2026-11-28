@@ -6,6 +6,12 @@ import { toast } from "sonner";
 import { Box } from "lucide-react";
 import { Fields } from "./fields";
 
+/**
+ * Passed to every dialog: clicking outside (or on a toast) must not discard what was typed.
+ * Escape and the dialog's own Close or Cancel button still close it.
+ */
+export const keepOpen = (event: Event) => event.preventDefault();
+
 export function Badge({ value, tone }: { value: unknown; tone?: string }) {
   const text =
     value === null || value === undefined || value === ""
@@ -169,7 +175,7 @@ export function Confirm({
       </Dialog.Trigger>
       <Dialog.Portal>
         <Dialog.Overlay className="overlay" />
-        <Dialog.Content className="dialog">
+        <Dialog.Content className="dialog" onInteractOutside={keepOpen}>
           <Dialog.Title>{label}</Dialog.Title>
           <Dialog.Description>{detail}</Dialog.Description>
           {children}
@@ -247,7 +253,7 @@ export function Editor({
       </Dialog.Trigger>
       <Dialog.Portal>
         <Dialog.Overlay className="overlay" />
-        <Dialog.Content className="dialog">
+        <Dialog.Content className="dialog" onInteractOutside={keepOpen}>
           <Dialog.Title>{title}</Dialog.Title>
           <Dialog.Description>
             {description ??

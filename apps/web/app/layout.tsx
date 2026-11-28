@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import { JetBrains_Mono, Manrope } from "next/font/google";
 import "./globals.css";
+import { Dashboard } from "../components/dashboard";
 
 // Downloaded at build time and served from this origin; browsers never call Google.
 const sans = Manrope({ subsets: ["latin"], variable: "--font-manrope" });
@@ -20,7 +21,10 @@ export default function Layout({ children }: { children: React.ReactNode }) {
       className={`${sans.variable} ${mono.variable}`}
       suppressHydrationWarning
     >
-      <body>{children}</body>
+      <body>
+        <Dashboard />
+        {children}
+      </body>
     </html>
   );
 }

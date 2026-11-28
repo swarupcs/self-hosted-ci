@@ -152,7 +152,8 @@ export function RepositoryDetail({ id }: { id: string }) {
     refetchInterval: 15000,
   });
   if (q.isLoading) return <Loading />;
-  if (q.error) return <Failure error={q.error} retry={() => q.refetch()} />;
+  if (q.error && !q.data)
+    return <Failure error={q.error} retry={() => q.refetch()} />;
   const d = q.data,
     r = d.repository,
     p = policyDefaults(r.policy);
@@ -322,7 +323,8 @@ function Onboarding({ id }: { id: string }) {
     staleTime: 60000,
   });
   if (q.isLoading) return <Loading label="Inspecting workflows" />;
-  if (q.error) return <Failure error={q.error} retry={() => q.refetch()} />;
+  if (q.error && !q.data)
+    return <Failure error={q.error} retry={() => q.refetch()} />;
   const d = q.data;
   return (
     <section>

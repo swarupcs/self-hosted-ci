@@ -29,7 +29,8 @@ export function Settings() {
     queryFn: () => request("management"),
   });
   if (q.isLoading) return <Loading />;
-  if (q.error) return <Failure error={q.error} retry={() => q.refetch()} />;
+  if (q.error && !q.data)
+    return <Failure error={q.error} retry={() => q.refetch()} />;
   const get = (key: string) => q.data.find((s: any) => s.key === key)?.value;
   const retention = get("retention") ?? {
     auditDays: 365,

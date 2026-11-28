@@ -16,6 +16,7 @@ import {
   Loading,
   Stat,
   Tabs,
+  keepOpen,
   timeAgo,
   value,
 } from "../ui";
@@ -252,12 +253,17 @@ export function SwitchDialog({ server }: { server: any }) {
       </Dialog.Trigger>
       <Dialog.Portal>
         <Dialog.Overlay className="overlay" />
-        <Dialog.Content className="dialog wide">
+        <Dialog.Content className="dialog wide" onInteractOutside={keepOpen}>
           <Dialog.Title>Switch active VPS to {server.name}</Dialog.Title>
           <Dialog.Description>
             New work moves to the target after the current server drains.
             Running jobs are never migrated.
           </Dialog.Description>
+          {(operation || !preview.data) && (
+            <Dialog.Close asChild>
+              <button type="button">Close</button>
+            </Dialog.Close>
+          )}
           {operation ? (
             <SwitchProgress id={operation} />
           ) : preview.isLoading || (!preview.data && !preview.error) ? (
@@ -526,7 +532,8 @@ export function ServerDetail({ id }: { id: string }) {
     refetchInterval: 30000,
   });
   if (q.isLoading) return <Loading />;
-  if (q.error) return <Failure error={q.error} retry={() => q.refetch()} />;
+  if (q.error && !q.data)
+    return <Failure error={q.error} retry={() => q.refetch()} />;
   const s = q.data,
     cap = s.capabilities ?? {};
   return (

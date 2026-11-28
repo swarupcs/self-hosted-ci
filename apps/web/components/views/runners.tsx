@@ -34,7 +34,8 @@ export function RunnerDetail({ name }: { name: string }) {
     refetchInterval: 5000,
   });
   if (q.isLoading) return <Loading />;
-  if (q.error) return <Failure error={q.error} retry={() => q.refetch()} />;
+  if (q.error && !q.data)
+    return <Failure error={q.error} retry={() => q.refetch()} />;
   const { runner: r, events, commands } = q.data;
   return (
     <>

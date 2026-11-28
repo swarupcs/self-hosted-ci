@@ -256,4 +256,61 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
       page.getByRole("link", { name: /Standby ARM64/ }),
     ).toBeVisible();
   });
+
+  test("keeps the shell during navigation and dialogs open until closed", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await page.goto("/");
+    await page.getByLabel("Email", { exact: true }).fill("browser@example.com");
+    await page
+      .getByLabel("Password", { exact: true })
+      .fill("browser-test-password-only");
+    await page.getByRole("button", { name: "Sign in", exact: true }).click();
+    const sidebar = page.getByRole("navigation", { name: "Main navigation" });
+    await expect(sidebar).toBeVisible();
+    // Record any return of the full-screen session check, and mark the sidebar node.
+    await page.evaluate(() => {
+      const w = window as any;
+      w.sessionChecks = 0;
+      new MutationObserver(() => {
+        if (document.body.textContent?.includes("Checking session"))
+          w.sessionChecks++;
+      }).observe(document.body, { childList: true, subtree: true });
+      (document.querySelector("aside") as any).kept = true;
+    });
+    for (const name of ["Servers", "Audit logs", "Repositories"]) {
+      await sidebar.getByRole("link", { name, exact: true }).click();
+      await expect(
+        page.getByRole("heading", { name, exact: true }),
+      ).toBeVisible();
+    }
+    expect(
+      await page.evaluate(() => ({
+        sessionChecks: (window as any).sessionChecks,
+        sameSidebar: !!(document.querySelector("aside") as any).kept,
+      })),
+    ).toEqual({ sessionChecks: 0, sameSidebar: true });
+
+    // A row dialog keeps typed input through a data refresh and an outside click.
+    await page.getByRole("button", { name: "Edit policy" }).click();
+    const dialog = page.getByRole("dialog");
+    const branches = dialog.getByLabel("Allowed branches");
+    await branches.fill("main, release");
+    await db.pool.query(
+      "INSERT INTO jobs(id,repo_id,run_id,attempt,status,labels,metadata) VALUES(72,7,70,1,'queued','[]','{}')",
+    );
+    // Lists refresh every 15 seconds and after live events.
+    await expect(page.locator("td", { hasText: "2 queued" })).toHaveCount(1, {
+      timeout: 25000,
+    });
+    await expect(dialog).toBeVisible();
+    await expect(branches).toHaveValue("main, release");
+    await page.mouse.click(5, 5);
+    await page.waitForTimeout(500);
+    await expect(dialog).toBeVisible();
+    await expect(branches).toHaveValue("main, release");
+    await dialog.getByRole("button", { name: "Cancel" }).click();
+    await expect(dialog).toBeHidden();
+  });
 });

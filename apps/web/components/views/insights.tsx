@@ -69,7 +69,7 @@ export function Analytics() {
       </div>
       {q.isLoading ? (
         <Loading />
-      ) : q.error ? (
+      ) : q.error && !q.data ? (
         <Failure error={q.error} retry={() => q.refetch()} />
       ) : (
         <AnalyticsBody d={q.data} />
@@ -286,7 +286,8 @@ export function Security() {
     queryFn: () => request("enrollment/tokens"),
   });
   if (q.isLoading) return <Loading />;
-  if (q.error) return <Failure error={q.error} retry={() => q.refetch()} />;
+  if (q.error && !q.data)
+    return <Failure error={q.error} retry={() => q.refetch()} />;
   const d = q.data;
   return (
     <>

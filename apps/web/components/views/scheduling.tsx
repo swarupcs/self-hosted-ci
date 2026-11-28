@@ -23,7 +23,8 @@ export function Scheduling() {
   });
   const options = useServerOptions();
   if (q.isLoading) return <Loading />;
-  if (q.error) return <Failure error={q.error} retry={() => q.refetch()} />;
+  if (q.error && !q.data)
+    return <Failure error={q.error} retry={() => q.refetch()} />;
   const d = q.data,
     s = d.settings;
   const active = d.capacity.find((c: any) => c.id === s.activeServerId);
