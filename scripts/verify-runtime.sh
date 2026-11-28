@@ -19,13 +19,30 @@ info=$(docker_ci info --format '{{json .}}')
 jq -e '.CgroupVersion == "2" and .CgroupDriver == "systemd" and any(.SecurityOptions[]; contains("rootless"))' <<< "$info" >/dev/null
 name="personal-ci-probe-$$"
 trap 'docker_ci rm -fv "$name" >/dev/null 2>&1 || true' EXIT
-docker_ci create --name "$name" --read-only --cap-drop ALL --security-opt no-new-privileges:true --cpus .5 --memory 256m --memory-swap 256m --pids-limit 64 --dns 1.1.1.1 --entrypoint /bin/sleep "$PROBE_IMAGE" 120 >/dev/null
+docker_ci create --name "$name" --read-only --cap-drop ALL --security-opt no-new-privileges:true --cpus .5 --memory 256m --memory-swap 256m --pids-limit 64 --tmpfs /runner:rw,exec,nosuid,nodev,uid=1000,gid=1000,size=2m --tmpfs /tmp:rw,noexec,nosuid,nodev,size=2m --dns 1.1.1.1 --entrypoint /bin/sleep "$PROBE_IMAGE" 120 >/dev/null
 docker_ci start "$name" >/dev/null
 [[ "$(docker_ci exec "$name" cat /sys/fs/cgroup/memory.max)" == 268435456 ]]
 [[ "$(docker_ci exec "$name" cat /sys/fs/cgroup/pids.max)" == 64 ]]
 # Expansion belongs to the shell inside the container.
 # shellcheck disable=SC2016
 docker_ci exec "$name" sh -c 'read q p < /sys/fs/cgroup/cpu.max; test "$q" != max; test "$((q * 2))" -eq "$p"'
+# shellcheck disable=SC2016
+docker_ci exec "$name" sh -ec '
+  test "$(id -u):$(id -g)" = "1000:1000"
+  grep -Eq "^CapEff:[[:space:]]+0+$" /proc/self/status
+  grep -Eq "^NoNewPrivs:[[:space:]]+1$" /proc/self/status
+  grep -Eq "[[:space:]]/[[:space:]][^[:space:]]+[[:space:]]+ro([,[:space:]]|$)" /proc/mounts
+  test ! -e /var/run/docker.sock
+  test ! -e /run/self-hosted-ci-runtime/broker.sock
+  test ! -e /etc/self-hosted-ci/github-app.pem
+  printf "#!/bin/sh\nexit 0\n" > /runner/probe
+  chmod 700 /runner/probe
+  /runner/probe
+  cp /runner/probe /tmp/probe
+  if /tmp/probe 2>/dev/null; then exit 1; fi
+  dd if=/dev/zero of=/runner/fill bs=1M count=1 status=none
+  if dd if=/dev/zero of=/runner/overflow bs=1M count=2 status=none 2>/dev/null; then exit 1; fi
+'
 docker_ci exec "$name" curl -fsS --connect-timeout 10 --max-time 20 https://github.com/ >/dev/null
 for target in http://169.254.169.254 http://10.0.2.2 http://127.0.0.1 http://10.0.0.1 http://172.16.0.1 http://192.168.0.1 'http://[::1]' 'http://[fd00:ec2::254]'; do
   if docker_ci exec "$name" curl --noproxy '*' -sS --connect-timeout 2 --max-time 3 "$target" >/dev/null 2>&1; then echo "Network isolation failed: $target"; exit 1; fi
