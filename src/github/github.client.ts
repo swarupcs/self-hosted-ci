@@ -46,13 +46,20 @@ export class GitHub {
     this.api.hook.error("request", (error) => {
       const e = error as {
         status?: number;
-        response?: { headers: Record<string, string> };
+        response?: {
+          headers: Record<string, string>;
+          data?: { message?: string };
+        };
       };
       const headers = e.response?.headers ?? {};
       if (
         e.status === 429 ||
         (e.status === 403 &&
-          (headers["x-ratelimit-remaining"] === "0" || headers["retry-after"]))
+          (headers["x-ratelimit-remaining"] === "0" ||
+            headers["retry-after"] ||
+            /secondary rate limit|abuse detection/i.test(
+              e.response?.data?.message ?? "",
+            )))
       ) {
         this.blockedUntil = Math.max(
           Date.now() + 60000,
