@@ -13,3 +13,13 @@ Run validate before installing, doctor afterward, and inspect journalctl for sel
 - Stuck terminating runners: restore broker/API connectivity and let reconciliation finish; capacity remains held until confirmed cleanup.
 
 Container stdout is bounded in the rootless local log store. Job logs remain in GitHub. Configure host journal retention separately.
+
+# Distributed troubleshooting
+
+For API readiness, check the database network and migration version using `curl --fail https://YOUR_API/health/ready`. HTTP liveness without readiness does not establish a working schema. Review Dokploy service logs without printing secret environment variables. A 503 GitHub action means the API lacks GitHub integration configuration; check the mounted PEM, App permissions, owner and installation ID.
+
+For login failures, check the exact `WEB_ORIGINS` value, `NEXT_PUBLIC_API_URL`, HTTPS and SameSite/cookie browser restrictions. Prefer same-site custom subdomains. Reload the session after a multi-tab CSRF rejection. Preview domains require explicit trusted origins and should use staging data.
+
+For queued jobs, inspect repository eligibility/trust/branch/event policy, portable labels, global pause, active-server selection, fresh heartbeat, approved native profile, local image availability and both central/local resource reserves. A two-core host with the shared-production example reserve of two CPUs correctly has no CI capacity; use reviewed dedicated-host reserves on a dedicated worker.
+
+For a blocked switch, keep both hosts reachable and inspect local/container and GitHub registration cleanup. Never erase a reservation merely to unblock switching. For workers use `sudo journalctl -u self-hosted-ci-agent.service -n 100 --no-pager`; diagnose broker/network verification separately. The old acceptance script is for the standalone manager; use [distributed acceptance](distributed-acceptance.md) for workers.

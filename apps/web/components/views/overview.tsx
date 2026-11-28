@@ -1,0 +1,200 @@
+"use client";
+import Link from "next/link";
+import dynamic from "next/dynamic";
+import { useQuery } from "@tanstack/react-query";
+import { request } from "../../lib/api";
+import { Badge, Failure, Loading, Stat, timeAgo, value } from "../ui";
+
+const Chart = dynamic(() => import("../chart"), {
+  ssr: false,
+  loading: () => <p className="muted">Loading chart…</p>,
+});
+export function Overview() {
+  const q = useQuery({
+    queryKey: ["overview"],
+    queryFn: () => request("overview"),
+    refetchInterval: 15000,
+  });
+  if (q.isLoading) return <Loading />;
+  if (q.error) return <Failure error={q.error} retry={() => q.refetch()} />;
+  const d = q.data;
+  return (
+    <>
+      <div className="stats">
+        <Stat
+          label="Repositories"
+          hint={`${d.repositories.eligible} eligible · ${d.repositories.needs_review} need review`}
+        >
+          {d.repositories.total}
+        </Stat>
+        <Stat label="Trusted / enabled" hint="Repositories allowed to run">
+          {d.repositories.trusted} / {d.repositories.enabled}
+        </Stat>
+        <Stat
+          label="Servers online"
+          hint={`${d.servers.total} enrolled · ${d.servers.standby} standby`}
+        >
+          {d.servers.online}
+        </Stat>
+        <Stat label="Running jobs" hint={`${d.jobs.queued} queued`}>
+          {d.jobs.running}
+        </Stat>
+        <Stat label="Failed (24h)" hint={`${d.jobs.succeeded_24h} succeeded`}>
+          {d.jobs.failed_24h}
+        </Stat>
+        <Stat
+          label="Active runners"
+          hint={`${d.capacity.available} slots available of ${d.capacity.globalMaximum}`}
+        >
+          {d.runners.active}
+        </Stat>
+      </div>
+      <div className="grid">
+        <article className="panel">
+          <h2>Active execution server</h2>
+          {d.servers.active ? (
+            <>
+              <p>
+                <Link href={`/servers/${d.servers.active.id}`}>
+                  <strong>{d.servers.active.name}</strong>
+                </Link>{" "}
+                <Badge value={d.servers.active.connection} />{" "}
+                <Badge value={d.servers.active.architecture} tone="neutral" />
+              </p>
+            </>
+          ) : (
+            <p>No server selected</p>
+          )}
+          <p>
+            <Badge value={d.scheduler.paused ? "Paused" : "Enabled"} />{" "}
+            {d.scheduler.mode} mode · maximum {d.scheduler.maximum} concurrent
+            runners
+          </p>
+          <Link href="/servers">Manage servers</Link>
+        </article>
+        <article className="panel">
+          <h2>Health</h2>
+          <p>
+            GitHub API:{" "}
+            {d.github ? (
+              <Badge value={d.github.value.ok ? "healthy" : "attention"} />
+            ) : (
+              <span className="muted">No synchronization recorded</span>
+            )}{" "}
+            <span className="muted">
+              {d.github ? timeAgo(d.github.updated_at) : ""}
+            </span>
+          </p>
+          <p>
+            Runtime:{" "}
+            {d.runtimeHealth ? (
+              <Badge value={d.runtimeHealth} />
+            ) : (
+              <span className="muted">No online workers</span>
+            )}
+          </p>
+          {d.githubPermissionGaps?.length > 0 && (
+            <p className="notice">
+              GitHub App lacks permissions for:{" "}
+              {d.githubPermissionGaps.map((g: any) => g.operation).join(", ")}
+            </p>
+          )}
+          <Link href="/security">Security details</Link>
+        </article>
+      </div>
+      <div className="grid">
+        <article className="panel">
+          <h2>Job outcomes (24h)</h2>
+          {d.charts.jobs.length ? (
+            <Chart
+              label="Completed jobs per hour"
+              stacked
+              data={d.charts.jobs}
+              series={[
+                { key: "success", name: "Success", color: "#22c55e" },
+                { key: "failure", name: "Failure", color: "#ef4444" },
+                { key: "other", name: "Other", color: "#a3a3a3" },
+              ]}
+            />
+          ) : (
+            <p className="muted">
+              No completed jobs recorded in the last 24 hours.
+            </p>
+          )}
+        </article>
+        <article className="panel">
+          <h2>Worker utilization (24h)</h2>
+          {d.charts.utilization.length ? (
+            <Chart
+              kind="line"
+              unit="%"
+              label="Average CPU and memory utilization"
+              data={d.charts.utilization}
+              series={[
+                { key: "cpu", name: "CPU", color: "#60a5fa" },
+                { key: "memory", name: "Memory", color: "#34d399" },
+              ]}
+            />
+          ) : (
+            <p className="muted">No telemetry recorded.</p>
+          )}
+        </article>
+      </div>
+      <div className="grid">
+        <article className="panel">
+          <h2>Recent workflow runs</h2>
+          {d.recentRuns.length ? (
+            <ul className="list">
+              {d.recentRuns.map((r: any) => (
+                <li key={r.id}>
+                  <Link href={`/runs/${r.id}`}>
+                    {r.repository} · {r.name ?? r.id}
+                  </Link>{" "}
+                  <Badge value={r.conclusion ?? r.status} />{" "}
+                  <span className="muted">
+                    {r.branch} · {timeAgo(r.updated_at)}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p className="muted">No runs synchronized yet.</p>
+          )}
+        </article>
+        <article className="panel">
+          <h2>Infrastructure events</h2>
+          {d.recentEvents.length ? (
+            <ul className="list">
+              {d.recentEvents.map((e: any) => (
+                <li key={e.id}>
+                  <code>{e.type}</code>{" "}
+                  <span className="muted">{timeAgo(e.created_at)}</span>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p className="muted">No events recorded.</p>
+          )}
+          <h3>Administrative actions</h3>
+          {d.recentAdministration.length ? (
+            <ul className="list">
+              {d.recentAdministration.map((e: any) => (
+                <li key={e.id}>
+                  <code>{e.action}</code>{" "}
+                  {e.target && <span className="muted">{e.target}</span>}{" "}
+                  <span className="muted">{timeAgo(e.created_at)}</span>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p className="muted">No administrative actions recorded.</p>
+          )}
+        </article>
+      </div>
+      <p className="muted">
+        Available capacity: {value(d.capacity.available)} runner slots ·
+        reserved {d.capacity.reserved}
+      </p>
+    </>
+  );
+}

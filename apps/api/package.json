@@ -1,0 +1,33 @@
+{
+  "name": "@self-hosted-ci/api",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "dev": "tsx watch src/index.ts",
+    "start": "node dist/index.js",
+    "setup-admin": "tsx src/setup.ts"
+  },
+  "dependencies": {
+    "@self-hosted-ci/shared": "workspace:*",
+    "@self-hosted-ci/database": "workspace:*",
+    "@self-hosted-ci/engine": "workspace:*",
+    "express": "^5.1.0",
+    "express-rate-limit": "^8.2.1",
+    "helmet": "^8.1.0",
+    "cookie-parser": "^1.4.7",
+    "pg": "^8.16.3",
+    "zod": "^4.3.6",
+    "pino": "^10.3.1",
+    "yaml": "^2.8.2"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.6",
+    "@types/cookie-parser": "^1.4.9",
+    "@types/pg": "^8.15.6",
+    "supertest": "^7.2.2",
+    "@types/supertest": "^6.0.3"
+  }
+}

@@ -1,5 +1,13 @@
 # Architecture
 
+## Distributed control plane
+
+The root engine below is preserved. `apps/api` runs on Dokploy and accesses self-hosted PostgreSQL and GitHub only; it has no host runtime access. `apps/web` runs on Vercel and uses credentialed REST/SSE against the API. `apps/agent` runs as ci-manager on each Ubuntu worker, polling authenticated commands and reporting durable lifecycle events. It uses the original Unix-socket broker, hardware detection, image approval and rootless Docker enforcement.
+
+Global reservations, commands and switch operations live in PostgreSQL. SQLite retains local execution state and unacknowledged events. The App key stays in the API; the worker receives only expiring JIT configuration. Worker replacement does not require moving the API/database. See [database](database.md), [protocol](agent-protocol.md), [scheduling](scheduling.md), [switching](server-switching.md) and [remaining implementation](implementation-checklist.md).
+
+## Preserved standalone engine
+
 A single sequential manager detects effective hardware, discovers repositories, scans queued/in-progress runs, reconciles resources and schedules demand. Active repositories poll at 30 seconds (60 on low-resource hosts); idle repositories at 300 seconds. Discovery and orphan scans run at 300 and 60 seconds. The control loop samples every ten seconds without overlapping work.
 
 SQLite uses WAL, foreign keys, busy timeouts and immediate reservation transactions. Drizzle maps repositories/jobs/runners. Reservations recheck CPU, memory, disk and global/per-repository ceilings transactionally. Terminating runners retain reservations until confirmed container removal and GitHub deregistration. Local locks exclude concurrent managers/maintenance. Exactly one host must manage each installation/instance; distributed leader election is absent.

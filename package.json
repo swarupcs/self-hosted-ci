@@ -1,5 +1,5 @@
 {
-  "name": "self-hosted-ci",
+  "name": "@self-hosted-ci/engine",
   "version": "0.1.0",
   "private": true,
   "type": "module",
@@ -11,14 +11,21 @@
     "self-hosted-ci": "dist/cli.js"
   },
   "scripts": {
-    "build": "tsc",
+    "build": "pnpm build:engine && pnpm build:packages && pnpm --filter \"./apps/**\" -r build",
     "dev": "tsx src/cli.ts",
     "start": "node dist/cli.js start",
-    "test": "vitest run",
-    "typecheck": "tsc --noEmit",
+    "test": "pnpm build:engine && pnpm build:packages && vitest run --exclude \"tests/e2e/**\"",
+    "typecheck": "pnpm build:engine && pnpm build:packages && pnpm --filter \"./apps/**\" -r typecheck",
     "lint": "eslint .",
     "format": "prettier --write .",
-    "format:check": "prettier --check ."
+    "format:check": "prettier --check .",
+    "build:engine": "tsc",
+    "build:packages": "pnpm --filter \"./packages/**\" -r build",
+    "dev:api": "pnpm --filter @self-hosted-ci/api dev",
+    "dev:web": "pnpm --filter @self-hosted-ci/web dev",
+    "db:migrate": "pnpm --filter @self-hosted-ci/database migrate",
+    "test:postgres": "vitest run tests/distributed/postgres.test.ts",
+    "test:e2e": "pnpm --filter @self-hosted-ci/web exec playwright test --config ../../playwright.config.ts"
   },
   "dependencies": {
     "@octokit/auth-app": "^8.2.0",
@@ -46,5 +53,13 @@
       "better-sqlite3",
       "esbuild"
     ]
-  }
+  },
+  "exports": {
+    "./*": "./dist/*.js"
+  },
+  "files": [
+    "dist",
+    "runner-images",
+    "config"
+  ]
 }

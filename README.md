@@ -1,5 +1,11 @@
 # Self-Hosted CI
 
+The repository now also contains a distributed control plane and dashboard: Next.js web (`apps/web`), Express API (`apps/api`), PostgreSQL (`packages/database`) and an outbound SQLite-backed worker (`apps/agent`). The original headless engine described below remains intact for controlled migration.
+
+Start with [local development](docs/local-development.md), [Dokploy deployment](docs/dokploy-deployment.md), [Vercel deployment](docs/frontend-deployment.md), [PostgreSQL setup](docs/postgresql-setup.md), [VPS enrollment](docs/agent-installation.md), [API reference](docs/api.md) and [server switching](docs/server-switching.md).
+
+**The full distributed specification is not finished or production-certified.** See the explicit [implementation checklist and remaining work](docs/implementation-checklist.md), [completion report](docs/implementation-report.md) and [manual acceptance matrix](docs/distributed-acceptance.md). Do not run the legacy and central schedulers simultaneously for the same repositories.
+
 A headless GitHub Actions runner manager for personal GitHub App installations. Built for Ubuntu 24.04, Node.js 24, native AMD64/ARM64, and a 2-core / 12 GB baseline.
 
 The manager discovers trusted private repositories, polls jobs, reserves capacity in SQLite, registers JIT runners, and launches disposable non-root containers through a restricted Unix-socket broker. A 2-core host runs one job with a 1.5 CPU budget. Larger hosts share CPU and memory budgets across profiles.

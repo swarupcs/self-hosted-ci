@@ -1,5 +1,7 @@
 # Release acceptance
 
+Distributed validation commands and limits are recorded in [implementation report](implementation-report.md), [local development](local-development.md), [implementation checklist](implementation-checklist.md) and [manual distributed acceptance](distributed-acceptance.md). Existing broker/rootless/network checks below remain required. PostgreSQL/browser integration does not prove live VPS execution.
+
 Local tests cannot certify a Linux host, GitHub installation or ARM64 workload. Run these release checks on **both architectures**:
 
 - Bootstrap fresh Ubuntu 24.04; repeat after draining.

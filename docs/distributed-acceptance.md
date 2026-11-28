@@ -1,0 +1,15 @@
+# Manual deployment acceptance — not yet executed
+
+Automated tests are evidence only for the paths they exercise. They do not establish live GitHub registration, safe Ubuntu installation, enforcement on a VPS or native ARM64 execution.
+
+Use disposable infrastructure and a disposable private repository first. Preserve Spendly until every required test passes. Record dates, reviewed release SHA, architecture, workflow URL, job ID, intended runner, actual GitHub runner ID, container ID and cleanup evidence.
+
+1. Backend: connect to self-hosted PostgreSQL, migrate with the separate role, initialize/login, verify secure cookies, blocked CORS/CSRF, session revocation, GitHub App ownership/permissions and repository discovery. Restart the API and verify persistent settings/reservations/commands. Repeat with two backend instances contending for leadership.
+2. Worker: run installer check/dry-run, inventory production services before/after, enroll once and reject replay, inspect file permissions, native architecture, cgroup capacity, rootless broker isolation, firewall rules, image ownership/digests and diagnostics. Test expired/revoked credentials and rotation recovery.
+3. Isolation: run the existing `scripts/verify-runtime.sh` on the disposable host and controlled endpoints. Verify CPU, memory, PID, workspace, network IPv4/IPv6/metadata/private addresses, no Docker/broker sockets, no agent/App credentials, no writable host mounts and browser sandbox support. Do not disable isolation to obtain a pass.
+4. First job: approve the repository after all matching workflow review, add a native approved profile, activate the worker and resume scheduling. Push a compatible smoke workflow. Observe queued job, reservation, JIT registration, durable delivery, non-root container, actual assignment, successful result, local destruction, GitHub registration removal, resource release and dashboard refresh.
+5. Interruption: repeat during agent restart, broker restart, host reboot, API outage, PostgreSQL interruption, dropped command response, dropped event acknowledgement and failed cleanup. Verify local timeouts, no duplicate JIT execution, no released uncertain reservation and eventual reconciliation.
+6. Switching: run work on AMD64, enroll/verify ARM64 standby, preview and switch. Source must drain, backend must retain operations after restart, target must activate only after confirmed cleanup. Execute another portable workflow without modifying repository labels. Test explicit x64 rejection, stale target, unreachable source, deadline blocking and safe cancellation.
+7. Recovery: restore encrypted PostgreSQL and worker backups in isolation. Never run duplicate identities or the legacy independent scheduler alongside the new scheduler.
+
+Unsupported: Docker actions, job/service containers, privileged/nested Docker, host networking, arbitrary host mounts, Windows/macOS jobs, QEMU execution, workflows requiring sudo, shared writable caches, live migration. Some referenced actions may themselves require Docker; inspect them before onboarding. Shared-host rootless containers do not provide the isolation boundary of a dedicated VM.

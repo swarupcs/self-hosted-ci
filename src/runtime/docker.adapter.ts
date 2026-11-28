@@ -8,10 +8,13 @@ import {
   type ContainerInfo,
 } from "./broker.schema.js";
 import { architecture } from "../hardware/hardware.service.js";
+import { Management } from "./management.js";
 const exec = promisify(execFile);
 export class Docker {
   readonly host: string;
+  readonly management: Management;
   constructor(readonly c: Config) {
+    this.management = new Management(c, architecture());
     this.host =
       c.runtime.docker_host === "auto"
         ? `unix:///run/user/${process.getuid?.() ?? 0}/docker.sock`
@@ -116,6 +119,22 @@ export class Docker {
       image?.Config?.User === "1000:1000" &&
       !Object.keys(image?.Config?.Volumes ?? {}).length
     );
+  }
+  async preload(image: string) {
+    if (!Object.values(this.c.profiles).some((p) => p.image === image))
+      throw new Error("Image is not approved");
+    await this.doctor();
+    await this.command(
+      ["pull", "--platform", `linux/${architecture()}`, image],
+      60000,
+    );
+    if (!(await this.approvedImage(image)))
+      throw new Error("Pulled image failed native non-root verification");
+    return { image, verified: true };
+  }
+  async logs(name: string, tail: number) {
+    const row = await this.owned(name);
+    return this.command(["logs", "--tail", String(tail), row.id], 5000);
   }
   async images() {
     const profiles = Object.values(this.c.profiles);

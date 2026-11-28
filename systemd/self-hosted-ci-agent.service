@@ -1,0 +1,36 @@
+[Unit]
+Description=Self-Hosted CI outbound worker agent
+Requires=self-hosted-ci-runtime.service
+After=network-online.target self-hosted-ci-runtime.service
+Conflicts=self-hosted-ci.service
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+[Service]
+Type=simple
+User=ci-manager
+Group=ci-manager
+SupplementaryGroups=ci-broker
+Environment=PATH=/opt/self-hosted-ci-tools/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=CONFIG_PATH=/etc/self-hosted-ci/config.yaml
+ExecStart=/usr/bin/env node /opt/self-hosted-ci/apps/agent/dist/index.js start
+Restart=on-failure
+RestartSec=15
+TimeoutStopSec=120
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ReadWritePaths=/var/lib/self-hosted-ci-agent
+InaccessiblePaths=-/var/lib/ci-runtime -/etc/self-hosted-ci/github-app.pem -/etc/self-hosted-ci/manager.env
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+LockPersonality=true
+LimitNOFILE=4096
+LogRateLimitIntervalSec=30s
+LogRateLimitBurst=200
+
+[Install]
+WantedBy=multi-user.target

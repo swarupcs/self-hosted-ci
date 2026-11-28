@@ -1,0 +1,403 @@
+import { z } from "zod";
+import { policyEnvelope } from "@self-hosted-ci/engine/runtime/management.schema";
+import { releaseEnvelope } from "@self-hosted-ci/engine/security/releases";
+export const architecture = z.enum(["amd64", "arm64"]);
+export const runnerName = z
+  .string()
+  .regex(/^personal-ci-[0-9]+-[a-z0-9-]{1,24}-(amd64|arm64)-[a-f0-9]{12}$/);
+export const image = z.string().regex(/^[a-z0-9./:_-]+@sha256:[a-f0-9]{64}$/);
+export const resources = z.strictObject({
+  cpu: z.number().positive().max(64),
+  memoryMb: z.number().int().min(512).max(131072),
+  diskGb: z.number().min(1).max(100),
+});
+export const profileSchema = resources.extend({
+  name: z.string().regex(/^[a-z][a-z0-9-]{0,23}$/),
+  image,
+  architecture,
+  timeoutMinutes: z.number().int().min(1).max(360),
+});
+export const commandPayload = z.discriminatedUnion("type", [
+  z.strictObject({
+    type: z.literal("PROVISION_RUNNER"),
+    name: runnerName,
+    profile: z.string().max(24),
+    ...resources.shape,
+    low: z.boolean(),
+    jit: z.string().regex(/^[A-Za-z0-9+/=_-]{10,65536}$/),
+    timeoutMinutes: z.number().int().min(1).max(360),
+    image,
+  }),
+  z.strictObject({
+    type: z.literal("TERMINATE_MANAGED_RUNNER"),
+    name: runnerName,
+  }),
+  z.strictObject({
+    type: z.literal("UPDATE_CONFIGURATION"),
+    policy: policyEnvelope,
+  }),
+  z.strictObject({ type: z.literal("PRELOAD_IMAGE"), image }),
+  z.strictObject({ type: z.literal("COLLECT_RUNNER_LOGS"), name: runnerName }),
+  z.strictObject({
+    type: z.literal("PREPARE_UPGRADE"),
+    release: releaseEnvelope,
+  }),
+  z.strictObject({
+    type: z.enum([
+      "RUN_DIAGNOSTICS",
+      "VERIFY_IMAGES",
+      "RECONCILE",
+      "PAUSE_SCHEDULING",
+      "DRAIN",
+      "RESUME",
+    ]),
+  }),
+]);
+export type CommandPayload = z.infer<typeof commandPayload>;
+/** Commands an agent accepts. Anything else is rejected by schema validation. */
+export const commandTypes = [
+  "PROVISION_RUNNER",
+  "TERMINATE_MANAGED_RUNNER",
+  "UPDATE_CONFIGURATION",
+  "PRELOAD_IMAGE",
+  "COLLECT_RUNNER_LOGS",
+  "PREPARE_UPGRADE",
+  "RUN_DIAGNOSTICS",
+  "VERIFY_IMAGES",
+  "RECONCILE",
+  "PAUSE_SCHEDULING",
+  "DRAIN",
+  "RESUME",
+] as const;
+export const commandSchema = z.strictObject({
+  version: z.literal(1),
+  id: z.uuid(),
+  serverId: z.uuid(),
+  generation: z.number().int().positive(),
+  expiresAt: z.number().int().positive(),
+  payload: commandPayload,
+});
+export type Command = z.infer<typeof commandSchema>;
+export const capabilitiesSchema = z.strictObject({
+  architecture,
+  cpu: z.number().positive().max(1024),
+  memoryMb: z.number().int().positive(),
+  availableMemoryMb: z.number().int().nonnegative(),
+  diskGb: z.number().nonnegative(),
+  cpuPercent: z.number().min(0).max(100),
+  memoryPercent: z.number().min(0).max(100),
+  pressure: z.boolean(),
+  linux: z.boolean(),
+  cgroupV2: z.boolean(),
+  verified: z.boolean(),
+  system: z
+    .strictObject({
+      os: z.string().max(200),
+      release: z.string().max(100),
+      uptimeSeconds: z.number().nonnegative(),
+      agentVersion: z.string().max(40),
+      runtimeVersion: z.string().max(100),
+    })
+    .optional(),
+  images: z.array(z.strictObject({ image, verified: z.boolean() })).max(100),
+});
+export const eventSchema = z.strictObject({
+  id: z.uuid(),
+  commandId: z.uuid().optional(),
+  name: runnerName.optional(),
+  type: z.enum([
+    "command.completed",
+    "command.failed",
+    "runner.started",
+    "runner.destroyed",
+    "runner.logs",
+  ]),
+  detail: z.string().max(2000).default(""),
+});
+export const heartbeatSchema = z.strictObject({
+  version: z.literal(1),
+  capabilities: capabilitiesSchema,
+  events: z.array(eventSchema).max(100),
+  runners: z
+    .array(z.strictObject({ name: runnerName, running: z.boolean() }))
+    .max(100),
+  agent: z
+    .strictObject({
+      scheduling: z.enum(["enabled", "paused", "draining"]),
+      upgrade: z
+        .strictObject({
+          id: z.uuid(),
+          version: z.string().max(40),
+          state: z.enum(["staged", "failed"]),
+        })
+        .nullable()
+        .default(null),
+    })
+    .optional(),
+});
+export const assignmentModes = [
+  "global",
+  "preferred",
+  "dedicated",
+  "pool",
+  "architecture",
+] as const;
+export const policySchema = z
+  .strictObject({
+    trusted: z.boolean(),
+    enabled: z.boolean(),
+    paused: z.boolean().default(false),
+    branches: z.array(z.string().min(1).max(255)).min(1).max(50),
+    events: z.array(z.enum(["push", "workflow_dispatch"])).min(1),
+    /** Legacy pin; read as a dedicated assignment when `assignment` is global. */
+    serverId: z.uuid().nullable().default(null),
+    assignment: z.enum(assignmentModes).default("global"),
+    serverIds: z.array(z.uuid()).max(16).default([]),
+    fallbackServerId: z.uuid().nullable().default(null),
+    architectures: z.array(architecture).min(1).default(["amd64", "arm64"]),
+    maximum: z.number().int().min(1).max(16).default(1),
+    profile: z
+      .string()
+      .regex(/^[a-z][a-z0-9-]{0,23}$/)
+      .nullable()
+      .default(null),
+    timeoutMinutes: z.number().int().min(1).max(360).nullable().default(null),
+  })
+  .superRefine((p, ctx) => {
+    if (["preferred", "dedicated"].includes(p.assignment) && !p.serverId)
+      ctx.addIssue({
+        code: "custom",
+        path: ["serverId"],
+        message: "Preferred and dedicated assignment require a server",
+      });
+    if (p.assignment === "pool" && !p.serverIds.length)
+      ctx.addIssue({
+        code: "custom",
+        path: ["serverIds"],
+        message: "Pool assignment requires at least one server",
+      });
+  });
+export type RepositoryPolicy = z.infer<typeof policySchema>;
+export const schedulerSettingsSchema = z.strictObject({
+  paused: z.boolean(),
+  mode: z.enum(["single", "automatic", "repository"]),
+  activeServerId: z.uuid().nullable().default(null),
+  maximum: z.number().int().min(1).max(64),
+  failover: z
+    .strictObject({
+      enabled: z.boolean(),
+      fallbackServerId: z.uuid().nullable(),
+    })
+    .default({ enabled: false, fallbackServerId: null }),
+  defaultProfile: z
+    .string()
+    .regex(/^[a-z][a-z0-9-]{0,23}$/)
+    .nullable()
+    .default(null),
+  maxQueueAgeHours: z.number().int().min(1).max(720).default(24),
+});
+export type SchedulerSettings = z.infer<typeof schedulerSettingsSchema>;
+export const switchStates = [
+  "requested",
+  "validating",
+  "draining",
+  "waiting_for_cleanup",
+  "activating",
+  "completed",
+  "failed",
+  "cancelled",
+  "blocked",
+  "rolled_back",
+] as const;
+export const pendingSwitchStates = [
+  "requested",
+  "validating",
+  "draining",
+  "waiting_for_cleanup",
+  "activating",
+  "blocked",
+] as const;
+/** States from which a switch may still be cancelled without an irreversible cutover. */
+export const cancellableSwitchStates = [
+  "requested",
+  "validating",
+  "draining",
+  "waiting_for_cleanup",
+  "blocked",
+] as const;
+export interface CandidateServer {
+  id: string;
+  name: string;
+  state: string;
+  priority: number;
+  healthy: boolean;
+  architecture: string | null;
+  load: number;
+}
+/**
+ * Orders the servers that may receive work for one repository, or explains why none may.
+ * Precedence: server health and state, then the global mode, then repository assignment.
+ * A strict single-active policy is never overridden by repository assignment.
+ */
+export function selectCandidates(
+  settings: SchedulerSettings,
+  policy: RepositoryPolicy,
+  servers: CandidateServer[],
+): { servers: CandidateServer[]; reason: string | null } {
+  const usable = servers.filter(
+    (s) =>
+      s.healthy &&
+      ["active", "standby"].includes(s.state) &&
+      (!s.architecture ||
+        policy.architectures.includes(s.architecture as "amd64" | "arm64")),
+  );
+  const byId = (id: string | null) =>
+    id ? usable.find((s) => s.id === id) : undefined;
+  const ordered = (list: CandidateServer[]) =>
+    [...list].sort((a, b) => a.priority - b.priority || a.load - b.load);
+  const assignment =
+    policy.assignment === "global" && policy.serverId
+      ? "dedicated"
+      : policy.assignment;
+  const active = byId(settings.activeServerId);
+  const failover =
+    settings.failover.enabled && !active
+      ? byId(settings.failover.fallbackServerId)
+      : undefined;
+  const globalTarget = active ?? failover;
+  if (settings.mode === "single") {
+    if (!settings.activeServerId)
+      return { servers: [], reason: "No active execution server is selected" };
+    if (
+      assignment === "dedicated" &&
+      policy.serverId !== settings.activeServerId
+    )
+      return {
+        servers: [],
+        reason:
+          "Repository is dedicated to another server; strict single-active mode does not allow overrides",
+      };
+    if (
+      assignment === "pool" &&
+      !policy.serverIds.includes(settings.activeServerId)
+    )
+      return {
+        servers: [],
+        reason:
+          "Active server is outside the repository pool; strict single-active mode does not allow overrides",
+      };
+    if (!globalTarget)
+      return {
+        servers: [],
+        reason:
+          "Active server is offline, unhealthy, paused or architecture-incompatible",
+      };
+    return { servers: [globalTarget], reason: null };
+  }
+  let list: CandidateServer[];
+  if (settings.mode === "automatic" || assignment === "architecture")
+    list = ordered(usable);
+  else if (assignment === "global") list = globalTarget ? [globalTarget] : [];
+  else if (assignment === "preferred")
+    list = [byId(policy.serverId), globalTarget].filter(
+      (s): s is CandidateServer => !!s,
+    );
+  else if (assignment === "dedicated")
+    list = [byId(policy.serverId)].filter((s): s is CandidateServer => !!s);
+  else list = ordered(usable.filter((s) => policy.serverIds.includes(s.id)));
+  if (settings.mode === "automatic") {
+    if (assignment === "dedicated")
+      list = list.filter((s) => s.id === policy.serverId);
+    else if (assignment === "pool")
+      list = list.filter((s) => policy.serverIds.includes(s.id));
+    else if (assignment === "preferred")
+      list = [
+        ...list.filter((s) => s.id === policy.serverId),
+        ...list.filter((s) => s.id !== policy.serverId),
+      ];
+  }
+  const fallback = byId(policy.fallbackServerId);
+  if (fallback && !list.some((s) => s.id === fallback.id)) list.push(fallback);
+  const unique = list.filter(
+    (s, i) => list.findIndex((x) => x.id === s.id) === i,
+  );
+  return unique.length
+    ? { servers: unique, reason: null }
+    : {
+        servers: [],
+        reason:
+          assignment === "dedicated"
+            ? "Dedicated server is offline, unhealthy, paused or incompatible"
+            : "No healthy compatible server satisfies the repository assignment",
+      };
+}
+/** Connection state derived from enrollment, heartbeat freshness and runtime verification. */
+export function connectionState(
+  server: {
+    state: string;
+    credential_expires_at?: string | Date | null;
+    heartbeat_at?: string | Date | null;
+    capabilities?: { verified?: boolean } | null;
+  },
+  offlineSeconds = 90,
+  now = Date.now(),
+) {
+  if (["revoked", "decommissioned"].includes(server.state)) return server.state;
+  if (!server.credential_expires_at) return "pending";
+  if (!server.heartbeat_at) return "enrolling";
+  if (now - new Date(server.heartbeat_at).getTime() > offlineSeconds * 1000)
+    return "offline";
+  if (!server.capabilities?.verified) return "unhealthy";
+  return "online";
+}
+export const serverConfigSchema = z.strictObject({
+  maximum: z.number().int().min(1).max(16),
+  reserveCpu: z.number().min(0.25).max(64),
+  reserveMemoryMb: z.number().int().min(512),
+  minimumFreeDiskGb: z.number().min(1),
+  maxCpuPercent: z.number().min(1).max(100).default(85),
+  maxMemoryPercent: z.number().min(1).max(100).default(80),
+});
+export function compatible(
+  labels: string[],
+  profile: string,
+  arch: string,
+  instance = "personal-ci",
+) {
+  const l = labels.map((x) => x.toLowerCase());
+  return (
+    ["self-hosted", "linux", instance, profile].every((x) => l.includes(x)) &&
+    l.every((x) =>
+      [
+        "self-hosted",
+        "linux",
+        instance,
+        profile,
+        arch === "amd64" ? "x64" : "arm64",
+      ].includes(x),
+    )
+  );
+}
+export function fits(
+  cap: z.infer<typeof capabilitiesSchema>,
+  cfg: z.infer<typeof serverConfigSchema>,
+  reserved: z.infer<typeof resources> & { count: number },
+  request: z.infer<typeof resources>,
+) {
+  const low = cap.cpu <= 2;
+  return (
+    cap.verified &&
+    cap.linux &&
+    cap.cgroupV2 &&
+    !cap.pressure &&
+    cap.cpuPercent < cfg.maxCpuPercent &&
+    cap.memoryPercent < cfg.maxMemoryPercent &&
+    reserved.count < Math.min(cfg.maximum, low ? 1 : 16) &&
+    reserved.cpu + request.cpu <=
+      Math.min(cap.cpu - cfg.reserveCpu, low ? 1.5 : 64) + 1e-6 &&
+    reserved.memoryMb + request.memoryMb <=
+      cap.memoryMb - cfg.reserveMemoryMb &&
+    request.memoryMb <= cap.availableMemoryMb - cfg.reserveMemoryMb &&
+    cap.diskGb - reserved.diskGb - request.diskGb >= cfg.minimumFreeDiskGb
+  );
+}

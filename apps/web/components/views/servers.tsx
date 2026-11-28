@@ -1,0 +1,823 @@
+"use client";
+import { useState } from "react";
+import Link from "next/link";
+import dynamic from "next/dynamic";
+import * as Dialog from "@radix-ui/react-dialog";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { toast } from "sonner";
+import { api, request } from "../../lib/api";
+import {
+  Badge,
+  Confirm,
+  Editor,
+  Empty,
+  Failure,
+  KeyValues,
+  Loading,
+  Stat,
+  Tabs,
+  timeAgo,
+  value,
+} from "../ui";
+
+const Chart = dynamic(() => import("../chart"), {
+  ssr: false,
+  loading: () => <p className="muted">Loading chart…</p>,
+});
+const lifecycle: [string, string, string, boolean?][] = [
+  [
+    "pause",
+    "Pause scheduling",
+    "Stop new runners on this server. Running jobs continue.",
+  ],
+  ["resume", "Resume", "Allow this server to receive new runners again."],
+  [
+    "drain",
+    "Drain",
+    "Stop new work, let running jobs finish and reconcile idle runners.",
+  ],
+  [
+    "maintenance",
+    "Maintenance mode",
+    "Stop new work for maintenance. Running jobs continue.",
+  ],
+  ["leave-maintenance", "Leave maintenance", "Return the server to service."],
+  [
+    "diagnostics",
+    "Run diagnostics",
+    "Ask the worker to run runtime and isolation diagnostics.",
+  ],
+  [
+    "verify-images",
+    "Verify images",
+    "Ask the worker to verify approved runner images.",
+  ],
+  [
+    "reconcile",
+    "Reconcile",
+    "Ask the worker to reconcile local runners with the control plane.",
+  ],
+  [
+    "rotate-credentials",
+    "Rotate credentials",
+    "The worker rotates its credential on its next heartbeat. Requires recent authentication.",
+    true,
+  ],
+  [
+    "revoke",
+    "Revoke access",
+    "Immediately invalidate this worker's credentials. Running jobs are not stopped by revocation; reconcile them separately.",
+    true,
+  ],
+  [
+    "decommission",
+    "Decommission",
+    "Retire this server permanently after cleanup has been confirmed.",
+    true,
+  ],
+];
+const allowed: Record<string, string[]> = {
+  active: ["pause", "drain", "maintenance"],
+  standby: ["pause", "drain", "maintenance", "decommission"],
+  paused: ["resume", "drain", "maintenance", "decommission"],
+  draining: ["resume", "maintenance"],
+  maintenance: ["leave-maintenance", "decommission"],
+  revoked: ["decommission"],
+};
+export function ServerActions({
+  server,
+  compact,
+}: {
+  server: any;
+  compact?: boolean;
+}) {
+  const actions = lifecycle.filter(([key]) => {
+    if (["revoked", "decommissioned"].includes(server.state))
+      return key === "decommission" && server.state === "revoked";
+    if (["diagnostics", "verify-images", "reconcile"].includes(key))
+      return !!server.credential_expires_at;
+    if (key === "rotate-credentials" || key === "revoke")
+      return !!server.credential_expires_at;
+    return allowed[server.state]?.includes(key);
+  });
+  return (
+    <div className="actions">
+      {server.state !== "active" &&
+        !["revoked", "decommissioned"].includes(server.state) &&
+        server.credential_expires_at && <SwitchDialog server={server} />}
+      {!compact && (
+        <Editor
+          title="Server configuration"
+          initial={{
+            name: server.name,
+            provider: server.provider ?? null,
+            priority: server.priority ?? 100,
+            configuration: server.configuration,
+          }}
+          submit={(v) => request(`servers/${server.id}`, "PATCH", v)}
+        />
+      )}
+      {actions.map(([key, label, detail, danger]) => (
+        <Confirm
+          key={key}
+          label={label}
+          detail={detail}
+          danger={danger}
+          confirmText={
+            key === "decommission" || key === "revoke" ? server.name : undefined
+          }
+          run={() =>
+            request(`servers/${server.id}/action`, "POST", { action: key })
+          }
+        />
+      ))}
+      {!server.credential_expires_at &&
+        !["revoked", "decommissioned"].includes(server.state) && (
+          <RenewEnrollment server={server} />
+        )}
+    </div>
+  );
+}
+function RenewEnrollment({ server }: { server: any }) {
+  const [token, setToken] = useState<string | null>(null);
+  return (
+    <>
+      <Confirm
+        label="New enrollment token"
+        detail="Invalidate any previous token and create a new 15-minute single-use token."
+        run={async () =>
+          setToken(
+            (await request(`servers/${server.id}/enrollment`, "POST", {}))
+              .enrollmentToken,
+          )
+        }
+      />
+      {token && (
+        <EnrollmentNotice token={token} onDismiss={() => setToken(null)} />
+      )}
+    </>
+  );
+}
+export function EnrollmentNotice({
+  token,
+  onDismiss,
+}: {
+  token: string;
+  onDismiss: () => void;
+}) {
+  const command = `sudo install -m 600 /dev/stdin /root/enrollment-token   # paste the token, then Ctrl-D\nsudo bash scripts/install-agent.sh --api-url ${api} --enrollment-token-file /root/enrollment-token --config /root/worker.yaml --reuse-existing-runtime`;
+  return (
+    <div className="notice">
+      <h3>Enrollment token — shown once</h3>
+      <p>
+        Expires in 15 minutes and works once. Store it in a private file on the
+        VPS; never pass it as a command argument.
+      </p>
+      <code className="secret">{token}</code>
+      <button
+        onClick={() =>
+          void navigator.clipboard
+            ?.writeText(token)
+            .then(() => toast.success("Token copied"))
+        }
+      >
+        Copy token
+      </button>
+      <pre>{command}</pre>
+      <button
+        onClick={() =>
+          void navigator.clipboard
+            ?.writeText(command)
+            .then(() => toast.success("Command copied"))
+        }
+      >
+        Copy installation command
+      </button>
+      <p className="muted">
+        Use a reviewed, checksum-verified release. Use --fresh-install on a
+        dedicated new VPS. See docs/agent-installation.md.
+      </p>
+      <button onClick={onDismiss}>Dismiss token</button>
+    </div>
+  );
+}
+export function AddServer() {
+  const [result, setResult] = useState<any>(null);
+  return (
+    <>
+      <Editor
+        title="Add server"
+        label="Add server"
+        description="Shared mode reserves capacity for production workloads on the same host. Dedicated mode is for CI-only servers."
+        initial={{ name: "", mode: "shared", provider: null, priority: 100 }}
+        submit={async (v) => {
+          const r = await request("servers", "POST", v);
+          setResult(r);
+          return r;
+        }}
+      />
+      {result && (
+        <EnrollmentNotice
+          token={result.enrollmentToken}
+          onDismiss={() => setResult(null)}
+        />
+      )}
+    </>
+  );
+}
+/** Switch preview, confirmation and drain progress for moving the active execution server. */
+export function SwitchDialog({ server }: { server: any }) {
+  const [open, setOpen] = useState(false),
+    [accepted, setAccepted] = useState(false),
+    [timeout, setTimeoutMinutes] = useState(30),
+    [busy, setBusy] = useState(false),
+    [operation, setOperation] = useState<string | null>(null);
+  const client = useQueryClient();
+  const preview = useQuery({
+    queryKey: ["switch-preview", server.id],
+    queryFn: () => request(`servers/${server.id}/switch-preview`),
+    enabled: open && !operation,
+  });
+  const p = preview.data;
+  return (
+    <Dialog.Root
+      open={open}
+      onOpenChange={(v) => {
+        setOpen(v);
+        if (!v) setOperation(null);
+      }}
+    >
+      <Dialog.Trigger asChild>
+        <button className="primary">Switch active VPS</button>
+      </Dialog.Trigger>
+      <Dialog.Portal>
+        <Dialog.Overlay className="overlay" />
+        <Dialog.Content className="dialog wide">
+          <Dialog.Title>Switch active VPS to {server.name}</Dialog.Title>
+          <Dialog.Description>
+            New work moves to the target after the current server drains.
+            Running jobs are never migrated.
+          </Dialog.Description>
+          {operation ? (
+            <SwitchProgress id={operation} />
+          ) : preview.isLoading || (!preview.data && !preview.error) ? (
+            <Loading label="Analyzing switch" />
+          ) : preview.error ? (
+            <Failure error={preview.error} retry={() => preview.refetch()} />
+          ) : (
+            <>
+              <KeyValues
+                entries={[
+                  ["Current active", p.source ? p.source.name : "None"],
+                  [
+                    "Target",
+                    `${p.target.name} (${p.target.capabilities?.architecture ?? "unknown"})`,
+                  ],
+                  [
+                    "Source workload",
+                    p.sourceWorkload
+                      ? `${p.sourceWorkload.running} running · ${p.sourceWorkload.idle} idle · ${p.sourceWorkload.provisioning} provisioning · ${p.sourceWorkload.cleanup} cleaning up`
+                      : "None",
+                  ],
+                  [
+                    "Source reachable",
+                    p.sourceReachable
+                      ? "Yes"
+                      : "No — cleanup cannot be confirmed",
+                  ],
+                  [
+                    "Approved target profiles",
+                    p.profiles.map((x: any) => x.name).join(", ") || "None",
+                  ],
+                ]}
+              />
+              {p.blockers.length > 0 && (
+                <div className="notice error">
+                  <strong>Target is not ready</strong>
+                  <ul>
+                    {p.blockers.map((b: string) => (
+                      <li key={b}>{b}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+              {p.incompatibleJobs.length > 0 && (
+                <div className="notice">
+                  <p>
+                    {p.incompatibleJobs.length} queued job(s) cannot run on this
+                    target:
+                  </p>
+                  <ul>
+                    {p.incompatibleJobs.slice(0, 20).map((j: any) => (
+                      <li key={j.id}>
+                        {j.repository}: {j.reason}
+                      </li>
+                    ))}
+                  </ul>
+                  <label className="check-field">
+                    <input
+                      type="checkbox"
+                      checked={accepted}
+                      onChange={(e) => setAccepted(e.target.checked)}
+                    />
+                    Leave incompatible jobs queued
+                  </label>
+                </div>
+              )}
+              <p className="muted">{p.warning}</p>
+              <label>
+                Drain timeout (minutes)
+                <input
+                  type="number"
+                  min={5}
+                  max={720}
+                  value={timeout}
+                  onChange={(e) => setTimeoutMinutes(Number(e.target.value))}
+                />
+              </label>
+              <div className="actions">
+                <Dialog.Close asChild>
+                  <button>Cancel</button>
+                </Dialog.Close>
+                <button
+                  className="primary"
+                  disabled={
+                    busy ||
+                    !p.canActivate ||
+                    (p.incompatibleJobs.length > 0 && !accepted)
+                  }
+                  onClick={async () => {
+                    setBusy(true);
+                    try {
+                      const r = await request(
+                        `servers/${server.id}/switch`,
+                        "POST",
+                        {
+                          acceptIncompatibleJobs: accepted,
+                          drainTimeoutMinutes: timeout,
+                        },
+                      );
+                      setOperation(r.id);
+                      await client.invalidateQueries();
+                      toast.success("Switch requested");
+                    } catch (e) {
+                      toast.error((e as Error).message);
+                    } finally {
+                      setBusy(false);
+                    }
+                  }}
+                >
+                  Confirm switch
+                </button>
+              </div>
+            </>
+          )}
+        </Dialog.Content>
+      </Dialog.Portal>
+    </Dialog.Root>
+  );
+}
+const steps = [
+  "requested",
+  "validating",
+  "draining",
+  "waiting_for_cleanup",
+  "activating",
+  "completed",
+];
+export function SwitchProgress({ id }: { id: string }) {
+  const q = useQuery({
+    queryKey: ["switch", id],
+    queryFn: () => request(`switches/${id}`),
+    refetchInterval: 3000,
+  });
+  if (!q.data) return <Loading label="Loading switch" />;
+  const op = q.data,
+    index = steps.indexOf(op.state);
+  return (
+    <div className="switch-progress">
+      <ol className="steps">
+        {steps.map((s, i) => (
+          <li
+            key={s}
+            className={
+              i < index || op.state === "completed"
+                ? "done"
+                : i === index
+                  ? "current"
+                  : ""
+            }
+          >
+            {s.replaceAll("_", " ")}
+          </li>
+        ))}
+      </ol>
+      <p>
+        <Badge value={op.state} /> {op.reason}
+      </p>
+      <SwitchControls op={op} />
+    </div>
+  );
+}
+export function SwitchControls({ op }: { op: any }) {
+  const cancellable = [
+    "requested",
+    "validating",
+    "draining",
+    "waiting_for_cleanup",
+    "blocked",
+  ].includes(op.state);
+  return (
+    <div className="actions">
+      {cancellable && (
+        <Confirm
+          label="Cancel switch"
+          detail="Restore scheduling on the previous server. Runners already cleaned up stay cleaned up."
+          run={() => request(`switches/${op.id}/cancel`, "POST", {})}
+        />
+      )}
+      {["failed", "blocked"].includes(op.state) && (
+        <Confirm
+          label="Retry"
+          detail="Retry the switch with a new drain deadline."
+          run={() => request(`switches/${op.id}/retry`, "POST", {})}
+        />
+      )}
+      {(cancellable || op.state === "failed" || op.state === "completed") && (
+        <Confirm
+          label="Roll back"
+          detail={
+            op.state === "completed"
+              ? "Start a new drained switch back to the previous server."
+              : "Restore the previous verified scheduling policy and resume the previous server."
+          }
+          run={() => request(`switches/${op.id}/rollback`, "POST", {})}
+        />
+      )}
+      {["draining", "waiting_for_cleanup", "blocked"].includes(op.state) &&
+        op.source_name && <ForceSwitch op={op} />}
+    </div>
+  );
+}
+function ForceSwitch({ op }: { op: any }) {
+  const [evidence, setEvidence] = useState("");
+  return (
+    <Confirm
+      danger
+      label="Forced cutover"
+      confirmText={op.source_name}
+      detail="Only for a source server that is unreachable or destroyed. The source is fenced with a new generation and placed in maintenance; its runners become orphaned and stay tracked. Jobs still running there are not stopped or migrated. Requires recent authentication."
+      run={() =>
+        request(`switches/${op.id}/force`, "POST", {
+          confirm: op.source_name,
+          evidence,
+        })
+      }
+    >
+      <label>
+        Evidence the source is fenced (for example: provider console shows the
+        VM stopped)
+        <textarea
+          value={evidence}
+          minLength={20}
+          onChange={(e) => setEvidence(e.target.value)}
+        />
+      </label>
+    </Confirm>
+  );
+}
+export function SwitchOperations() {
+  const q = useQuery({
+    queryKey: ["switches"],
+    queryFn: () => request("switches"),
+    refetchInterval: 5000,
+  });
+  if (!q.data) return null;
+  return (
+    <section>
+      <h3>Server switches</h3>
+      {q.data.items.length === 0 && (
+        <p className="muted">No switch operations recorded.</p>
+      )}
+      {q.data.items.slice(0, 10).map((s: any) => (
+        <div className="notice" key={s.id}>
+          <p>
+            <Badge value={s.state} /> {s.source_name ?? "None"} →{" "}
+            <strong>{s.target_name}</strong> · {timeAgo(s.created_at)}
+            {s.forced && <Badge value="forced" tone="revoked" />}
+          </p>
+          {s.reason && <p className="muted">{s.reason}</p>}
+          <SwitchControls op={s} />
+        </div>
+      ))}
+    </section>
+  );
+}
+export function ServerDetail({ id }: { id: string }) {
+  const q = useQuery({
+    queryKey: ["server", id],
+    queryFn: () => request(`servers/${id}`),
+    refetchInterval: 10000,
+  });
+  const [hours, setHours] = useState(24);
+  const metrics = useQuery({
+    queryKey: ["metric-history", id, hours],
+    queryFn: () => request(`servers/${id}/metrics?hours=${hours}`),
+    refetchInterval: 30000,
+  });
+  if (q.isLoading) return <Loading />;
+  if (q.error) return <Failure error={q.error} retry={() => q.refetch()} />;
+  const s = q.data,
+    cap = s.capabilities ?? {};
+  return (
+    <>
+      <p>
+        <Link href="/servers">← All servers</Link>
+      </p>
+      <div className="page-subheading">
+        <h2>
+          {s.name} {s.active && <Badge value="active" />}
+        </h2>
+        <p>
+          <Badge value={s.state} /> <Badge value={s.connection} />{" "}
+          {cap.architecture && (
+            <Badge value={cap.architecture} tone="neutral" />
+          )}{" "}
+          <span className="muted">Heartbeat {timeAgo(s.heartbeat_at)}</span>
+        </p>
+      </div>
+      <ServerActions server={s} />
+      <div className="stats">
+        <Stat
+          label="CPU"
+          hint={
+            cap.cpuPercent !== undefined
+              ? `${Number(cap.cpuPercent).toFixed(0)}% used`
+              : undefined
+          }
+        >
+          {value(cap.cpu)}
+        </Stat>
+        <Stat
+          label="Memory"
+          hint={
+            cap.memoryPercent !== undefined
+              ? `${Number(cap.memoryPercent).toFixed(0)}% used`
+              : undefined
+          }
+        >
+          {cap.memoryMb
+            ? `${(cap.memoryMb / 1024).toFixed(1)} GB`
+            : value(null)}
+        </Stat>
+        <Stat label="Free disk">
+          {cap.diskGb !== undefined
+            ? `${Number(cap.diskGb).toFixed(0)} GB`
+            : value(null)}
+        </Stat>
+        <Stat
+          label="Runners"
+          hint={s.capacity ? `${s.capacity.runners} slots free` : undefined}
+        >
+          {s.reserved.count}
+        </Stat>
+      </div>
+      <Tabs
+        tabs={[
+          [
+            "Overview",
+            <KeyValues
+              key="o"
+              entries={[
+                ["Server ID", <code key="i">{s.id}</code>],
+                ["Mode", s.mode],
+                ["Provider", s.provider],
+                ["Priority", s.priority],
+                [
+                  "Operating system",
+                  cap.system ? `${cap.system.os} ${cap.system.release}` : null,
+                ],
+                [
+                  "Uptime",
+                  cap.system
+                    ? `${Math.round(cap.system.uptimeSeconds / 3600)} h`
+                    : null,
+                ],
+                ["Agent version", cap.system?.agentVersion],
+                ["Runtime", cap.system?.runtimeVersion],
+                ["Agent scheduling gate", s.agent_state?.scheduling],
+                [
+                  "Staged upgrade",
+                  s.agent_state?.upgrade
+                    ? `${s.agent_state.upgrade.version} (${s.agent_state.upgrade.state})`
+                    : null,
+                ],
+                ["Fencing generation", s.generation],
+                [
+                  "Credential expires",
+                  s.credential_expires_at
+                    ? new Date(s.credential_expires_at).toLocaleDateString()
+                    : null,
+                ],
+                [
+                  "Reserved",
+                  `${s.reserved.cpu} CPU · ${s.reserved.memory_mb} MB`,
+                ],
+                [
+                  "Available",
+                  s.capacity
+                    ? `${s.capacity.cpu.toFixed(2)} CPU · ${s.capacity.memoryMb} MB`
+                    : null,
+                ],
+              ]}
+            />,
+          ],
+          [
+            "Metrics",
+            <section key="m">
+              <label>
+                Range
+                <select
+                  value={hours}
+                  onChange={(e) => setHours(Number(e.target.value))}
+                >
+                  <option value={1}>Last hour</option>
+                  <option value={24}>Last 24 hours</option>
+                  <option value={168}>Last 7 days</option>
+                </select>
+              </label>
+              {metrics.data?.items?.length ? (
+                <Chart
+                  kind="line"
+                  unit="%"
+                  label="CPU and memory utilization"
+                  data={metrics.data.items}
+                  series={[
+                    { key: "cpu", name: "CPU", color: "#60a5fa" },
+                    { key: "memory", name: "Memory", color: "#34d399" },
+                  ]}
+                />
+              ) : (
+                <p className="muted">No telemetry recorded for this range.</p>
+              )}
+            </section>,
+          ],
+          [
+            "Runners",
+            s.runners.length ? (
+              <ul className="list" key="r">
+                {s.runners.map((r: any) => (
+                  <li key={r.name}>
+                    <Link href={`/runners/${encodeURIComponent(r.name)}`}>
+                      {r.name}
+                    </Link>{" "}
+                    <Badge value={r.state} />{" "}
+                    <span className="muted">{timeAgo(r.created_at)}</span>
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <Empty key="r" title="No runners">
+                This server has not run any managed runners.
+              </Empty>
+            ),
+          ],
+          [
+            "Health",
+            <section key="h">
+              <KeyValues
+                entries={[
+                  [
+                    "Runtime and isolation verified",
+                    cap.verified ? "Yes" : "No",
+                  ],
+                  [
+                    "Linux / cgroup v2",
+                    `${cap.linux ? "Yes" : "No"} / ${cap.cgroupV2 ? "Yes" : "No"}`,
+                  ],
+                  [
+                    "Resource pressure",
+                    cap.pressure ? "Reported — scheduling suspended" : "None",
+                  ],
+                  [
+                    "Approved images verified",
+                    `${(cap.images ?? []).filter((i: any) => i.verified).length} of ${(cap.images ?? []).length}`,
+                  ],
+                ]}
+              />
+              <ul className="list">
+                {(cap.images ?? []).map((i: any) => (
+                  <li key={i.image}>
+                    <code>{i.image}</code>{" "}
+                    <Badge value={i.verified ? "verified" : "unverified"} />
+                  </li>
+                ))}
+              </ul>
+            </section>,
+          ],
+          [
+            "Configuration",
+            <section key="c">
+              <pre>{JSON.stringify(s.configuration, null, 2)}</pre>
+              <div className="actions">
+                <Confirm
+                  label="Deploy signed policy"
+                  detail="Deliver a signed native profile policy. The server must be paused or on standby and fully drained. The broker keeps root-approved safety limits."
+                  run={() => request(`servers/${s.id}/configure`, "POST", {})}
+                />
+                <Editor
+                  title="Preload approved image"
+                  label="Preload image"
+                  initial={{ image: "" }}
+                  submit={(v) => request(`servers/${s.id}/preload`, "POST", v)}
+                />
+                <UpgradeAgent server={s} />
+              </div>
+            </section>,
+          ],
+          [
+            "Logs",
+            s.events.length ? (
+              <ul className="list" key="l">
+                {s.events.map((e: any) => (
+                  <li key={e.id}>
+                    <code>{e.type}</code>{" "}
+                    {e.runner_name && (
+                      <span className="muted">{e.runner_name}</span>
+                    )}{" "}
+                    {e.detail && <span>{e.detail.slice(0, 200)}</span>}{" "}
+                    <span className="muted">{timeAgo(e.created_at)}</span>
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <Empty key="l" title="No worker events" />
+            ),
+          ],
+          [
+            "Switches",
+            s.switches.length ? (
+              <ul className="list" key="s">
+                {s.switches.map((o: any) => (
+                  <li key={o.id}>
+                    <Badge value={o.state} />{" "}
+                    {o.source_id === s.id ? "Source" : "Target"} ·{" "}
+                    {timeAgo(o.created_at)}{" "}
+                    {o.reason && <span className="muted">{o.reason}</span>}
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <Empty key="s" title="No switches" />
+            ),
+          ],
+          ["Audit", <AuditFor key="a" target={s.id} />],
+        ]}
+      />
+    </>
+  );
+}
+function UpgradeAgent({ server }: { server: any }) {
+  const [raw, setRaw] = useState("");
+  return (
+    <Confirm
+      label="Upgrade agent"
+      detail="Paste a signed release envelope produced by scripts/sign-agent-release.mjs. The worker verifies the signature with its root-owned trust key and the checksum before staging. Requires a drained, paused server and recent authentication."
+      run={async () =>
+        request(`servers/${server.id}/upgrade`, "POST", {
+          release: JSON.parse(raw),
+        })
+      }
+    >
+      <label>
+        Signed release envelope (JSON)
+        <textarea
+          value={raw}
+          onChange={(e) => setRaw(e.target.value)}
+          rows={6}
+        />
+      </label>
+    </Confirm>
+  );
+}
+export function AuditFor({ target }: { target: string }) {
+  const q = useQuery({
+    queryKey: ["audit-for", target],
+    queryFn: () => request(`audit?q=${encodeURIComponent(target)}`),
+  });
+  if (!q.data) return <Loading />;
+  return q.data.items.length ? (
+    <ul className="list">
+      {q.data.items.map((a: any) => (
+        <li key={a.id}>
+          <code>{a.action}</code>{" "}
+          <span className="muted">
+            {a.actor} · {timeAgo(a.created_at)}
+          </span>
+        </li>
+      ))}
+    </ul>
+  ) : (
+    <Empty title="No audit records" />
+  );
+}

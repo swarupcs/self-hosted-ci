@@ -1,0 +1,1153 @@
+"use client";
+import { useEffect, useMemo, useRef, useState } from "react";
+import Link from "next/link";
+import {
+  QueryClient,
+  QueryClientProvider,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
+import {
+  useReactTable,
+  getCoreRowModel,
+  getSortedRowModel,
+  flexRender,
+  type ColumnDef,
+  type SortingState,
+} from "@tanstack/react-table";
+import { useForm } from "react-hook-form";
+import { zodResolver } from "@hookform/resolvers/zod";
+import { z } from "zod";
+import * as Dialog from "@radix-ui/react-dialog";
+import {
+  type LucideIcon,
+  Activity,
+  Server,
+  GitBranch,
+  LayoutDashboard,
+  Shield,
+  Settings as SettingsIcon,
+  Menu,
+  Sun,
+  Moon,
+  LogOut,
+  Search,
+  RefreshCw,
+  Terminal,
+  Box,
+  Clock,
+  Database,
+  X,
+  Bell,
+} from "lucide-react";
+import { toast, Toaster } from "sonner";
+import { api, onReauthenticate, request, setCsrf } from "../lib/api";
+import { Badge, Confirm, Editor, Empty, Failure, Loading, timeAgo } from "./ui";
+import { Overview } from "./views/overview";
+import { AddServer, ServerActions, ServerDetail } from "./views/servers";
+import {
+  BulkRepositories,
+  RepositoryActions,
+  RepositoryDetail,
+} from "./views/repositories";
+import {
+  JobDetail,
+  RunActions,
+  RunDetail,
+  WorkflowActions,
+  WorkflowDetail,
+} from "./views/actions";
+import { RunnerActions, RunnerDetail } from "./views/runners";
+import { Scheduling } from "./views/scheduling";
+import { Analytics, Metrics, Security } from "./views/insights";
+import { Backups, Settings } from "./views/settings";
+
+const groups: { label: string; items: [string, string, LucideIcon][] }[] = [
+  { label: "Overview", items: [["overview", "Overview", LayoutDashboard]] },
+  {
+    label: "GitHub",
+    items: [
+      ["repositories", "Repositories", GitBranch],
+      ["workflows", "Workflows", GitBranch],
+      ["runs", "Workflow runs", Clock],
+      ["jobs", "Jobs", Terminal],
+    ],
+  },
+  {
+    label: "Infrastructure",
+    items: [
+      ["servers", "Servers", Server],
+      ["runners", "Runners", Box],
+      ["scheduling", "Scheduling", Clock],
+      ["profiles", "Runner profiles", Box],
+      ["images", "Runner images", Box],
+    ],
+  },
+  {
+    label: "Monitoring",
+    items: [
+      ["activity", "Live activity", Activity],
+      ["metrics", "Metrics", Activity],
+      ["logs", "Logs", Terminal],
+      ["analytics", "Analytics", Activity],
+    ],
+  },
+  {
+    label: "Administration",
+    items: [
+      ["security", "Security", Shield],
+      ["backups", "Backups", Database],
+      ["audit", "Audit logs", Clock],
+      ["settings", "Settings", SettingsIcon],
+    ],
+  },
+];
+/** Status filters offered per list; values match the API's filter expression. */
+const filters: Record<string, string[]> = {
+  repositories: ["needs-review", "trusted", "enabled", "ineligible"],
+  workflows: ["active", "disabled_manually", "disabled_inactivity"],
+  runs: ["queued", "in_progress", "completed"],
+  jobs: ["queued", "in_progress", "completed"],
+  servers: [
+    "active",
+    "standby",
+    "paused",
+    "draining",
+    "maintenance",
+    "revoked",
+    "decommissioned",
+  ],
+  runners: [
+    "provisioning",
+    "online",
+    "busy",
+    "terminating",
+    "cleanup_pending",
+    "orphaned",
+    "destroyed",
+    "failed",
+  ],
+  profiles: ["amd64", "arm64"],
+  images: ["amd64", "arm64"],
+  switches: [
+    "draining",
+    "waiting_for_cleanup",
+    "blocked",
+    "completed",
+    "failed",
+    "cancelled",
+  ],
+};
+const loginSchema = z.object({ email: z.email(), password: z.string().min(1) });
+const loginErrors: Record<string, string> = {
+  denied: "This GitHub account is not allowed to administer this platform.",
+  invalid: "GitHub sign-in could not be verified. Try again.",
+  expired: "GitHub sign-in expired. Try again.",
+  rejected: "GitHub rejected the sign-in.",
+  uninitialized:
+    "Initialize the administrator account with the setup CLI first.",
+  unavailable: "GitHub sign-in is not configured.",
+};
+function Login({ onLogin }: { onLogin: () => void }) {
+  const form = useForm<z.infer<typeof loginSchema>>({
+    resolver: zodResolver(loginSchema),
+  });
+  const providers = useQuery({
+    queryKey: ["providers"],
+    queryFn: () => request("auth/providers"),
+    retry: false,
+  });
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    const code = new URLSearchParams(window.location.search).get("login");
+    if (code) setError(loginErrors[code] ?? "Sign-in failed.");
+  }, []);
+  return (
+    <main className="login">
+      <div className="login-card">
+        <div className="brand">
+          <Terminal /> Self-Hosted CI
+        </div>
+        <h1>
+          Your infrastructure.
+          <br />
+          One control plane.
+        </h1>
+        <p className="muted">Sign in to manage private CI workloads.</p>
+        {error && (
+          <p className="notice error" role="alert">
+            {error}
+          </p>
+        )}
+        <form
+          onSubmit={form.handleSubmit(async (values) => {
+            try {
+              const v = await request("auth/login", "POST", values);
+              setCsrf(v.csrf);
+              onLogin();
+            } catch (e) {
+              toast.error((e as Error).message);
+            }
+          })}
+        >
+          <label>
+            Email
+            <input
+              type="email"
+              autoComplete="username"
+              {...form.register("email")}
+              required
+            />
+          </label>
+          <label>
+            Password
+            <input
+              type="password"
+              autoComplete="current-password"
+              {...form.register("password")}
+              required
+            />
+          </label>
+          <button className="primary" disabled={form.formState.isSubmitting}>
+            Sign in
+          </button>
+        </form>
+        {providers.data?.github && (
+          <a className="button" href={api + "/api/v1/auth/github/start"}>
+            Sign in with GitHub
+          </a>
+        )}
+        <p className="muted">
+          Accounts are initialized with the administrator setup CLI. Public
+          registration is disabled.
+        </p>
+      </div>
+    </main>
+  );
+}
+/** Confirms identity before sensitive operations, then retries the original request. */
+function Reauthenticate({ method }: { method: string }) {
+  const [open, setOpen] = useState(false),
+    [password, setPassword] = useState(""),
+    [busy, setBusy] = useState(false);
+  const resolver = useRef<((ok: boolean) => void) | null>(null);
+  useEffect(() => {
+    onReauthenticate(
+      () =>
+        new Promise<boolean>((resolve) => {
+          resolver.current = resolve;
+          setPassword("");
+          setOpen(true);
+        }),
+    );
+    return () => onReauthenticate(null);
+  }, []);
+  const finish = (ok: boolean) => {
+    resolver.current?.(ok);
+    resolver.current = null;
+    setOpen(false);
+  };
+  return (
+    <Dialog.Root open={open} onOpenChange={(v) => !v && finish(false)}>
+      <Dialog.Portal>
+        <Dialog.Overlay className="overlay" />
+        <Dialog.Content className="dialog">
+          <Dialog.Title>Confirm your identity</Dialog.Title>
+          <Dialog.Description>
+            This operation is sensitive. Confirm your password to continue.
+          </Dialog.Description>
+          {method === "github" ? (
+            <p>
+              You signed in with GitHub.{" "}
+              <a href={api + "/api/v1/auth/github/start"}>
+                Sign in again with GitHub
+              </a>
+              , then retry the operation.
+            </p>
+          ) : (
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                setBusy(true);
+                try {
+                  await request("auth/reauthenticate", "POST", { password });
+                  finish(true);
+                } catch (error) {
+                  toast.error((error as Error).message);
+                } finally {
+                  setBusy(false);
+                }
+              }}
+            >
+              <label>
+                Password
+                <input
+                  type="password"
+                  autoComplete="current-password"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  required
+                />
+              </label>
+              <div className="actions">
+                <button type="button" onClick={() => finish(false)}>
+                  Cancel
+                </button>
+                <button className="primary" disabled={busy}>
+                  Confirm
+                </button>
+              </div>
+            </form>
+          )}
+        </Dialog.Content>
+      </Dialog.Portal>
+    </Dialog.Root>
+  );
+}
+function identity(section: string, r: any) {
+  if (section === "audit") return r.action;
+  if (section === "activity" || section === "logs") return r.type;
+  if (section === "jobs" || section === "runs")
+    return `${r.repository ?? ""} · ${r.name ?? r.id}`;
+  if (section === "workflows") return `${r.repository} · ${r.name}`;
+  return String(r.name ?? r.id ?? r.key);
+}
+function stateOf(section: string, r: any) {
+  if (section === "repositories")
+    return !r.eligible
+      ? "ineligible"
+      : r.policy?.trusted
+        ? r.policy?.enabled
+          ? r.policy?.paused
+            ? "paused"
+            : "enabled"
+          : "trusted"
+        : "needs review";
+  if (section === "images") return r.approved ? "approved" : "unapproved";
+  if (section === "profiles") return r.approved ? "approved" : "unapproved";
+  if (section === "servers") return r.state;
+  return r.conclusion ?? r.state ?? r.status ?? "recorded";
+}
+function detail(section: string, r: any) {
+  switch (section) {
+    case "repositories":
+      return (
+        <span className="muted">
+          {r.metadata?.visibility ??
+            (r.metadata?.private ? "private" : "public")}{" "}
+          ·{" "}
+          {r.policy?.assignment ??
+            (r.policy?.serverId ? "dedicated" : "global")}{" "}
+          · {r.queued} queued · {r.running} running{" "}
+          {r.latest_conclusion && (
+            <>
+              · last <Badge value={r.latest_conclusion} />
+            </>
+          )}
+        </span>
+      );
+    case "servers":
+      return (
+        <span className="muted">
+          <Badge value={r.connection} />{" "}
+          {r.capabilities?.architecture ?? "unknown"} ·{" "}
+          {r.capabilities?.cpu ?? "?"} CPU ·{" "}
+          {r.capabilities?.memoryMb
+            ? (r.capabilities.memoryMb / 1024).toFixed(0) + " GB"
+            : "?"}{" "}
+          · {r.reserved} runners · heartbeat {timeAgo(r.heartbeat_at)}{" "}
+          {r.capabilities?.system?.agentVersion &&
+            `· agent ${r.capabilities.system.agentVersion}`}
+        </span>
+      );
+    case "jobs":
+      return (
+        <span className="muted">
+          {r.server_name
+            ? `on ${r.server_name}`
+            : r.waiting_reason
+              ? `Waiting: ${r.waiting_reason}`
+              : JSON.stringify(r.labels)}{" "}
+          · {timeAgo(r.updated_at)}
+        </span>
+      );
+    case "runs":
+      return (
+        <span className="muted">
+          {r.branch} · {r.event} · attempt {r.attempt} · {timeAgo(r.updated_at)}
+        </span>
+      );
+    case "runners":
+      return (
+        <span className="muted">
+          {r.repository} · {r.server_name} · {r.profile}/{r.architecture} ·{" "}
+          {timeAgo(r.created_at)} {r.failure_reason && `· ${r.failure_reason}`}
+        </span>
+      );
+    case "workflows":
+      return <code>{r.path}</code>;
+    case "profiles":
+      return (
+        <span className="muted">
+          {r.architecture} · {r.cpu} CPU · {r.memory_mb} MB · {r.disk_gb} GB ·{" "}
+          {r.timeout_minutes} min
+        </span>
+      );
+    case "images":
+      return (
+        <span className="muted">
+          <code>{r.image}</code> · {r.architecture} · verified on{" "}
+          {r.verified_servers} server(s)
+        </span>
+      );
+    case "audit":
+      return (
+        <span className="muted">
+          {r.actor} · {r.target ?? ""} · {timeAgo(r.created_at)}
+        </span>
+      );
+    case "logs":
+      return (
+        <span className="muted">
+          {r.server_name} · {String(r.detail ?? "").slice(0, 160)} ·{" "}
+          {timeAgo(r.created_at)}
+        </span>
+      );
+    case "activity":
+      return (
+        <span className="muted">
+          {r.detail?.target ?? ""} · {timeAgo(r.created_at)}
+        </span>
+      );
+    default:
+      return null;
+  }
+}
+function RowActions({ section, row }: { section: string; row: any }) {
+  if (section === "repositories") return <RepositoryActions row={row} />;
+  if (section === "servers")
+    return (
+      <div className="actions">
+        <Link href={`/servers/${row.id}`}>Details</Link>
+        <ServerActions server={row} compact />
+      </div>
+    );
+  if (section === "workflows") return <WorkflowActions row={row} />;
+  if (section === "runs") return <RunActions row={row} />;
+  if (section === "jobs") return <Link href={`/jobs/${row.id}`}>Details</Link>;
+  if (section === "runners") return <RunnerActions row={row} />;
+  if (section === "profiles" || section === "images")
+    return <ProfileActions row={row} />;
+  return null;
+}
+function ProfileActions({ row }: { row: any }) {
+  const versions = useQuery({
+    queryKey: ["profile-versions", row.id],
+    queryFn: () => request(`profiles/${row.id}/versions`),
+  });
+  return (
+    <div className="actions">
+      <Editor
+        title={`Profile ${row.name} (${row.architecture})`}
+        description="Only immutable digests are accepted. Approval does not deploy the image; deploy a signed policy to each server."
+        initial={{
+          name: row.name,
+          architecture: row.architecture,
+          image: row.image,
+          cpu: row.cpu ?? 1.5,
+          memoryMb: row.memory_mb ?? 4096,
+          diskGb: row.disk_gb ?? 8,
+          timeoutMinutes: row.timeout_minutes ?? 60,
+          approved: row.approved,
+        }}
+        submit={(v) => request("profiles", "POST", v)}
+      />
+      {versions.data?.items?.[0] && (
+        <Confirm
+          label="Roll back"
+          detail={`Restore the previously approved configuration (image ${String(versions.data.items[0].config.image).slice(-20)}).`}
+          run={() =>
+            request(`profiles/${row.id}/rollback`, "POST", {
+              versionId: versions.data.items[0].id,
+            })
+          }
+        />
+      )}
+    </div>
+  );
+}
+function Table({
+  section,
+  items,
+  selected,
+  onSelect,
+}: {
+  section: string;
+  items: any[];
+  selected?: Set<string>;
+  onSelect?: (ids: Set<string>) => void;
+}) {
+  const [sorting, setSorting] = useState<SortingState>([]);
+  const columns = useMemo<ColumnDef<any>[]>(() => {
+    const base: ColumnDef<any>[] = [
+      {
+        id: "identity",
+        accessorFn: (r) => identity(section, r),
+        header: "Name",
+        cell: (i) => <strong>{String(i.getValue())}</strong>,
+      },
+      {
+        id: "state",
+        accessorFn: (r) => stateOf(section, r),
+        header: "State",
+        cell: (i) => <Badge value={i.getValue()} />,
+      },
+      {
+        id: "detail",
+        header: "Details",
+        enableSorting: false,
+        cell: ({ row }) => detail(section, row.original),
+      },
+      {
+        id: "actions",
+        header: "Operations",
+        enableSorting: false,
+        cell: ({ row }) => <RowActions section={section} row={row.original} />,
+      },
+    ];
+    if (!onSelect) return base;
+    return [
+      {
+        id: "select",
+        enableSorting: false,
+        header: () => (
+          <input
+            type="checkbox"
+            aria-label="Select all on this page"
+            checked={
+              items.length > 0 &&
+              items.every((r) => selected?.has(String(r.id)))
+            }
+            onChange={(e) =>
+              onSelect(
+                new Set(e.target.checked ? items.map((r) => String(r.id)) : []),
+              )
+            }
+          />
+        ),
+        cell: ({ row }) => (
+          <input
+            type="checkbox"
+            aria-label={"Select " + row.original.name}
+            checked={!!selected?.has(String(row.original.id))}
+            onChange={(e) => {
+              const next = new Set(selected);
+              if (e.target.checked) next.add(String(row.original.id));
+              else next.delete(String(row.original.id));
+              onSelect(next);
+            }}
+          />
+        ),
+      },
+      ...base,
+    ];
+  }, [section, items, selected, onSelect]);
+  const table = useReactTable({
+    data: items,
+    columns,
+    state: { sorting },
+    onSortingChange: setSorting,
+    getCoreRowModel: getCoreRowModel(),
+    getSortedRowModel: getSortedRowModel(),
+  });
+  return (
+    <div className="table-wrap">
+      <table>
+        <thead>
+          {table.getHeaderGroups().map((g) => (
+            <tr key={g.id}>
+              {g.headers.map((h) => (
+                <th
+                  key={h.id}
+                  aria-sort={
+                    h.column.getIsSorted() === "asc"
+                      ? "ascending"
+                      : h.column.getIsSorted() === "desc"
+                        ? "descending"
+                        : undefined
+                  }
+                >
+                  {h.column.getCanSort() ? (
+                    <button onClick={h.column.getToggleSortingHandler()}>
+                      {flexRender(h.column.columnDef.header, h.getContext())}
+                      {h.column.getIsSorted()
+                        ? h.column.getIsSorted() === "asc"
+                          ? " ↑"
+                          : " ↓"
+                        : ""}
+                    </button>
+                  ) : (
+                    flexRender(h.column.columnDef.header, h.getContext())
+                  )}
+                </th>
+              ))}
+            </tr>
+          ))}
+        </thead>
+        <tbody>
+          {table.getRowModel().rows.map((r) => (
+            <tr key={r.id}>
+              {r.getVisibleCells().map((c) => (
+                <td key={c.id}>
+                  {flexRender(c.column.columnDef.cell, c.getContext())}
+                </td>
+              ))}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      {!items.length && <Empty />}
+    </div>
+  );
+}
+function List({ section }: { section: string }) {
+  const [page, setPage] = useState(0),
+    [input, setInput] = useState(""),
+    [query, setQuery] = useState(""),
+    [filter, setFilter] = useState(""),
+    [selected, setSelected] = useState<Set<string>>(new Set());
+  useEffect(() => {
+    const t = setTimeout(() => {
+      setQuery(input);
+      setPage(0);
+    }, 300);
+    return () => clearTimeout(t);
+  }, [input]);
+  const q = useQuery({
+    queryKey: [section, page, query, filter],
+    queryFn: () =>
+      request(
+        `${section}?page=${page}&q=${encodeURIComponent(query)}&filter=${encodeURIComponent(filter)}`,
+      ),
+    refetchInterval: 15000,
+    placeholderData: (previous) => previous,
+  });
+  return (
+    <>
+      <div className="toolbar">
+        <label className="search">
+          <Search size={17} />
+          <input
+            aria-label="Search all records"
+            placeholder="Search all records…"
+            value={input}
+            onChange={(e) => setInput(e.target.value)}
+          />
+        </label>
+        {filters[section] && (
+          <label>
+            <span className="sr-only">Filter by state</span>
+            <select
+              aria-label="Filter by state"
+              value={filter}
+              onChange={(e) => {
+                setFilter(e.target.value);
+                setPage(0);
+              }}
+            >
+              <option value="">All states</option>
+              {filters[section]!.map((f) => (
+                <option key={f} value={f}>
+                  {f.replaceAll("_", " ").replaceAll("-", " ")}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+        <div className="actions">
+          {section === "servers" && <AddServer />}
+          {section === "repositories" && (
+            <Confirm
+              label="Sync GitHub"
+              detail="Discover repositories and refresh workflow activity using the configured GitHub App."
+              run={() => request("github/sync", "POST", {})}
+            />
+          )}
+          {section === "profiles" && (
+            <Editor
+              title="Add approved profile"
+              label="Add profile"
+              initial={{
+                name: "node",
+                architecture: "amd64",
+                image: "",
+                cpu: 1.5,
+                memoryMb: 4096,
+                diskGb: 8,
+                timeoutMinutes: 60,
+                approved: false,
+              }}
+              submit={(v) => request("profiles", "POST", v)}
+            />
+          )}
+          {section === "logs" && (
+            <button
+              onClick={async () => {
+                const response = await fetch(
+                  api + "/api/v1/logs/export?q=" + encodeURIComponent(query),
+                  { credentials: "include" },
+                );
+                if (!response.ok) return void toast.error("Log export failed");
+                const url = URL.createObjectURL(await response.blob()),
+                  link = document.createElement("a");
+                link.href = url;
+                link.download = "ci-events.ndjson";
+                link.click();
+                URL.revokeObjectURL(url);
+              }}
+            >
+              Export filtered logs
+            </button>
+          )}
+          <button aria-label="Refresh records" onClick={() => q.refetch()}>
+            <RefreshCw size={16} />
+          </button>
+        </div>
+      </div>
+      {section === "activity" && (
+        <p className="muted">
+          Operational events stream live over an authenticated event stream.
+        </p>
+      )}
+      {section === "logs" && (
+        <p className="muted">
+          Worker operational events. GitHub job logs are downloaded from each
+          run or job; runner log snapshots are on each runner.
+        </p>
+      )}
+      {section === "repositories" && (
+        <BulkRepositories
+          ids={[...selected]}
+          clear={() => setSelected(new Set())}
+        />
+      )}
+      {q.isLoading ? (
+        <Loading />
+      ) : q.error ? (
+        <Failure error={q.error} retry={() => q.refetch()} />
+      ) : (
+        <>
+          <Table
+            section={section}
+            items={q.data.items ?? []}
+            selected={section === "repositories" ? selected : undefined}
+            onSelect={section === "repositories" ? setSelected : undefined}
+          />
+          <div className="pagination">
+            <button disabled={page === 0} onClick={() => setPage((p) => p - 1)}>
+              Previous
+            </button>
+            <span>Page {page + 1}</span>
+            <button
+              disabled={!q.data.hasMore}
+              onClick={() => setPage((p) => p + 1)}
+            >
+              Next
+            </button>
+          </div>
+        </>
+      )}
+    </>
+  );
+}
+function Content({ section, id }: { section: string; id?: string }) {
+  if (id) {
+    const detailViews: Record<string, React.ReactNode> = {
+      servers: <ServerDetail id={id} />,
+      repositories: <RepositoryDetail id={id} />,
+      workflows: <WorkflowDetail id={id} />,
+      runs: <RunDetail id={id} />,
+      jobs: <JobDetail id={id} />,
+      runners: <RunnerDetail name={decodeURIComponent(id)} />,
+    };
+    return detailViews[section] ?? <Link href={"/" + section}>Back</Link>;
+  }
+  switch (section) {
+    case "overview":
+      return <Overview />;
+    case "scheduling":
+      return <Scheduling />;
+    case "analytics":
+      return <Analytics />;
+    case "security":
+      return <Security />;
+    case "settings":
+      return <Settings />;
+    case "backups":
+      return <Backups />;
+    case "metrics":
+      return <Metrics />;
+    default:
+      return <List section={section} />;
+  }
+}
+function CommandPalette() {
+  const [open, setOpen] = useState(false),
+    [input, setInput] = useState(""),
+    [term, setTerm] = useState("");
+  useEffect(() => {
+    const t = setTimeout(() => setTerm(input), 250);
+    return () => clearTimeout(t);
+  }, [input]);
+  useEffect(() => {
+    const key = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setOpen((v) => !v);
+      }
+    };
+    window.addEventListener("keydown", key);
+    return () => window.removeEventListener("keydown", key);
+  }, []);
+  const q = useQuery({
+    queryKey: ["global-search", term],
+    queryFn: () => request("search?q=" + encodeURIComponent(term)),
+    enabled: open && term.length >= 2,
+  });
+  const href = (r: any) => `/${r.kind}/${encodeURIComponent(r.id)}`;
+  return (
+    <Dialog.Root open={open} onOpenChange={setOpen}>
+      <Dialog.Trigger asChild>
+        <button aria-label="Search platform">
+          <Search size={16} />
+          Search <kbd>Ctrl K</kbd>
+        </button>
+      </Dialog.Trigger>
+      <Dialog.Portal>
+        <Dialog.Overlay className="overlay" />
+        <Dialog.Content className="dialog">
+          <Dialog.Title>Search your CI platform</Dialog.Title>
+          <Dialog.Description>
+            Find repositories, workflows, servers and runners, or jump to a
+            page.
+          </Dialog.Description>
+          <input
+            aria-label="Search platform records"
+            autoFocus
+            value={input}
+            onChange={(e) => setInput(e.target.value)}
+            placeholder="Repository, server, workflow…"
+          />
+          <nav className="palette-results" aria-label="Pages">
+            {groups
+              .flatMap((g) => g.items)
+              .filter((i) => i[1].toLowerCase().includes(input.toLowerCase()))
+              .map((i) => (
+                <Dialog.Close asChild key={i[0]}>
+                  <Link href={"/" + i[0]}>{i[1]}</Link>
+                </Dialog.Close>
+              ))}
+          </nav>
+          {q.error && <p role="alert">{q.error.message}</p>}
+          {q.data?.items?.map((r: any) => (
+            <Dialog.Close asChild key={r.kind + r.id}>
+              <Link className="search-result" href={href(r)}>
+                <span>{r.name}</span>
+                <small>{r.kind}</small>
+              </Link>
+            </Dialog.Close>
+          ))}
+          {term.length >= 2 && !q.isFetching && q.data?.items?.length === 0 && (
+            <p>No matching records.</p>
+          )}
+          <Dialog.Close asChild>
+            <button>Close</button>
+          </Dialog.Close>
+        </Dialog.Content>
+      </Dialog.Portal>
+    </Dialog.Root>
+  );
+}
+function Notifications() {
+  const [open, setOpen] = useState(false),
+    client = useQueryClient(),
+    q = useQuery({
+      queryKey: ["notifications"],
+      queryFn: () => request("notifications"),
+      refetchInterval: 30000,
+    });
+  const unread = q.data?.items?.filter((n: any) => !n.read_at).length ?? 0;
+  return (
+    <Dialog.Root open={open} onOpenChange={setOpen}>
+      <Dialog.Trigger asChild>
+        <button aria-label="Notifications">
+          <Bell size={16} />{" "}
+          {unread > 0 && <span className="badge">{unread}</span>}
+        </button>
+      </Dialog.Trigger>
+      <Dialog.Portal>
+        <Dialog.Overlay className="overlay" />
+        <Dialog.Content className="dialog">
+          <Dialog.Title>Notifications</Dialog.Title>
+          <Dialog.Description>
+            In-app alerts for the events selected in Settings.
+          </Dialog.Description>
+          <button
+            onClick={async () => {
+              await request("notifications/read", "POST", {});
+              await client.invalidateQueries({ queryKey: ["notifications"] });
+            }}
+          >
+            Mark all read
+          </button>
+          {q.data?.items?.length ? (
+            q.data.items.map((n: any) => (
+              <article className="notice" key={n.id}>
+                <strong>{n.event}</strong>
+                <p>{n.target}</p>
+                <small>{new Date(n.created_at).toLocaleString()}</small>
+              </article>
+            ))
+          ) : (
+            <p>No notifications recorded.</p>
+          )}
+          <Dialog.Close asChild>
+            <button>Close</button>
+          </Dialog.Close>
+        </Dialog.Content>
+      </Dialog.Portal>
+    </Dialog.Root>
+  );
+}
+function Shell({ section, id }: { section: string; id?: string }) {
+  const [session, setSession] = useState<any | null | false>(null),
+    [menu, setMenu] = useState(false),
+    [dark, setDark] = useState(true),
+    [live, setLive] = useState(false);
+  const client = useQueryClient();
+  useEffect(() => {
+    const expire = () => {
+      setSession(false);
+      client.clear();
+      setCsrf("");
+      toast.error("Session expired. Sign in again.");
+    };
+    window.addEventListener("ci-session-expired", expire);
+    return () => window.removeEventListener("ci-session-expired", expire);
+  }, [client]);
+  const load = () =>
+    request("auth/session")
+      .then((v) => {
+        setCsrf(v.csrf);
+        setSession(v);
+      })
+      .catch(() => setSession(false));
+  useEffect(() => {
+    void load();
+    let theme: string | null = null;
+    try {
+      theme = localStorage.getItem("theme");
+    } catch {
+      /* storage may be unavailable */
+    }
+    setDark(
+      theme
+        ? theme !== "light"
+        : !window.matchMedia?.("(prefers-color-scheme: light)").matches,
+    );
+  }, []);
+  useEffect(() => {
+    document.documentElement.dataset.theme = dark ? "dark" : "light";
+    try {
+      localStorage.setItem("theme", dark ? "dark" : "light");
+    } catch {
+      /* storage may be unavailable */
+    }
+  }, [dark]);
+  // Warn before the 12-hour session expires so unsaved work is not lost.
+  useEffect(() => {
+    if (!session?.expiresAt) return;
+    const remaining = new Date(session.expiresAt).getTime() - Date.now();
+    const warn = setTimeout(
+      () => toast.warning("Your session expires in 10 minutes."),
+      Math.max(0, remaining - 600000),
+    );
+    return () => clearTimeout(warn);
+  }, [session]);
+  useEffect(() => {
+    if (!session) return;
+    const events = new EventSource(api + "/api/v1/events", {
+      withCredentials: true,
+    });
+    let pending: ReturnType<typeof setTimeout> | null = null;
+    events.onopen = () => setLive(true);
+    events.onerror = () => setLive(false);
+    events.addEventListener("operational", () => {
+      // Coalesce bursts of events into one refresh.
+      if (pending) return;
+      pending = setTimeout(() => {
+        pending = null;
+        void client.invalidateQueries();
+      }, 1000);
+    });
+    return () => {
+      if (pending) clearTimeout(pending);
+      events.close();
+    };
+  }, [session, client]);
+  const all = groups.flatMap((g) => g.items),
+    current = all.find((i) => i[0] === section);
+  if (session === null)
+    return (
+      <main className="login">
+        <p>Checking session…</p>
+      </main>
+    );
+  if (session === false)
+    return (
+      <Login
+        onLogin={() => {
+          void load();
+          void client.invalidateQueries();
+        }}
+      />
+    );
+  return (
+    <div className="shell">
+      <a className="skip" href="#content">
+        Skip to content
+      </a>
+      <aside className={menu ? "open" : ""}>
+        <Link href="/" className="brand">
+          <span className="brand-icon">
+            <Terminal size={22} />
+          </span>
+          Self-Hosted CI
+        </Link>
+        <div className="workspace">
+          Personal infrastructure <span>PRIVATE</span>
+        </div>
+        <nav aria-label="Main navigation">
+          {groups.map((g) => (
+            <div className="nav-group" key={g.label}>
+              <p>{g.label}</p>
+              {g.items.map(([key, label, Icon]) => (
+                <Link
+                  aria-current={section === key ? "page" : undefined}
+                  className={section === key ? "selected" : ""}
+                  onClick={() => setMenu(false)}
+                  key={key}
+                  href={"/" + key}
+                >
+                  <Icon size={18} />
+                  {label}
+                </Link>
+              ))}
+            </div>
+          ))}
+        </nav>
+        <div className="sidebar-foot">
+          <Shield size={16} /> Private control plane
+        </div>
+      </aside>
+      <div className="main">
+        <header>
+          <div className="actions">
+            <button
+              className="mobile"
+              aria-label="Toggle navigation"
+              onClick={() => setMenu(!menu)}
+            >
+              {menu ? <X /> : <Menu />}
+            </button>
+            <nav aria-label="Breadcrumb" className="breadcrumbs">
+              <Link href="/">Workspace</Link>
+              <span>/</span>
+              {id ? (
+                <Link href={"/" + section}>{current?.[1]}</Link>
+              ) : (
+                <strong>{current?.[1] ?? "Unknown page"}</strong>
+              )}
+              {id && (
+                <>
+                  <span>/</span>
+                  <strong>{decodeURIComponent(id).slice(0, 40)}</strong>
+                </>
+              )}
+            </nav>
+          </div>
+          <div className="actions">
+            <span
+              className={"live " + (live ? "on" : "")}
+              title={
+                live ? "Live updates connected" : "Live updates reconnecting"
+              }
+              aria-label={
+                live ? "Live updates connected" : "Live updates reconnecting"
+              }
+            />
+            <CommandPalette />
+            <Notifications />
+            <button aria-label="Toggle theme" onClick={() => setDark(!dark)}>
+              {dark ? <Sun size={18} /> : <Moon size={18} />}
+            </button>
+            <button
+              aria-label="Sign out"
+              onClick={async () => {
+                await request("auth/logout", "POST", {});
+                client.clear();
+                setSession(false);
+              }}
+            >
+              <LogOut size={18} />
+            </button>
+          </div>
+        </header>
+        <main className="content" id="content">
+          <div className="page-heading">
+            <div>
+              <p className="eyebrow">SELF-HOSTED CI / CONTROL PLANE</p>
+              <h1>{current?.[1] ?? "Page not found"}</h1>
+              <p className="muted">
+                {section === "overview"
+                  ? "Your repositories, runners and execution infrastructure at a glance."
+                  : "Manage " +
+                    (current?.[1].toLowerCase() ?? "infrastructure") +
+                    " across your CI platform."}
+              </p>
+            </div>
+            <span className="private-label">
+              <Shield size={15} /> Administrator
+            </span>
+          </div>
+          {current ? (
+            <Content key={section + (id ?? "")} section={section} id={id} />
+          ) : (
+            <Link href="/">Return to overview</Link>
+          )}
+        </main>
+        <footer>
+          Self-Hosted CI{" "}
+          <span>PostgreSQL backed · Outbound worker protocol v1</span>
+        </footer>
+      </div>
+      <Reauthenticate method={session.method} />
+    </div>
+  );
+}
+export function Dashboard({ section, id }: { section: string; id?: string }) {
+  const [client] = useState(
+    () =>
+      new QueryClient({
+        defaultOptions: {
+          queries: { retry: 1, staleTime: 10000, refetchOnWindowFocus: true },
+        },
+      }),
+  );
+  return (
+    <QueryClientProvider client={client}>
+      <Shell section={section} id={id} />
+      <Toaster richColors position="bottom-right" />
+    </QueryClientProvider>
+  );
+}
