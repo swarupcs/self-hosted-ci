@@ -92,6 +92,7 @@ export class Store {
   ) {
     return this.db
       .transaction(() => {
+        if (this.state("paused") !== "false") return false;
         const rows = this.active();
         if (
           rows.length >= limit.maximum ||

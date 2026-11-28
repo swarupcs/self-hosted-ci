@@ -11,7 +11,7 @@ EnvironmentFile=/etc/self-hosted-ci/runtime.env
 ExecStart=/bin/bash /opt/self-hosted-ci/scripts/setup-security.sh
 ExecStart=/bin/bash /opt/self-hosted-ci/scripts/verify-runtime.sh
 RemainAfterExit=true
-TimeoutStartSec=180
+TimeoutStartSec=300
 
 [Install]
 WantedBy=multi-user.target

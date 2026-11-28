@@ -121,6 +121,51 @@ describe("demand and failure recovery", () => {
       s.close();
     }
   });
+  it("removes expired containers even when GitHub is unavailable", async () => {
+    const { s, m, github, broker } = setup();
+    try {
+      await m.schedule(lowResource);
+      const r = s.active()[0]!;
+      s.db.prepare("UPDATE runners SET created=?").run(Date.now() - 7200000);
+      broker.list.mockResolvedValue([{ name: r.name, running: true }]);
+      github.runners.mockRejectedValue(new Error("API unavailable"));
+      await expect(m.reconcile()).rejects.toThrow("reconciliation incomplete");
+      expect(broker.call).toHaveBeenCalledWith({ op: "remove", name: r.name });
+      expect(s.active()[0]?.status).toBe("terminating");
+    } finally {
+      s.close();
+    }
+  });
+  it("retains a reservation only until an inaccessible repo's container is removed", async () => {
+    const { s, m, github, broker } = setup();
+    try {
+      await m.schedule(lowResource);
+      const r = s.active()[0]!;
+      broker.list.mockResolvedValue([{ name: r.name, running: true }]);
+      github.runners.mockRejectedValue(
+        Object.assign(new Error("Gone"), { status: 404 }),
+      );
+      await m.reconcile();
+      expect(broker.call).toHaveBeenCalledWith({ op: "remove", name: r.name });
+      expect(s.active()).toHaveLength(0);
+    } finally {
+      s.close();
+    }
+  });
+  it("stops reserving capacity if paused during provisioning", async () => {
+    const { s, m, github } = setup();
+    try {
+      github.jit.mockImplementationOnce(async () => {
+        s.setState("paused", "true");
+        return { runner: { id: 10 }, encoded_jit_config: "abcdefghijklmnop" };
+      });
+      await m.schedule({ ...lowResource, cpu: 6 });
+      expect(github.jit).toHaveBeenCalledTimes(1);
+      expect(s.active()).toHaveLength(1);
+    } finally {
+      s.close();
+    }
+  });
   it("rolls back failed JIT registration and applies bounded backoff", async () => {
     const { s, m, github } = setup();
     try {
