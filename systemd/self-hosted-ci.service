@@ -1,0 +1,36 @@
+[Unit]
+Description=Self-Hosted CI manager
+Requires=self-hosted-ci-runtime.service
+After=network-online.target self-hosted-ci-runtime.service
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+[Service]
+Type=simple
+User=ci-manager
+Group=ci-manager
+SupplementaryGroups=ci-broker
+EnvironmentFile=/etc/self-hosted-ci/manager.env
+ExecStart=/usr/local/bin/self-hosted-ci start
+Restart=on-failure
+RestartSec=15
+TimeoutStopSec=120
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ReadWritePaths=/var/lib/self-hosted-ci
+InaccessiblePaths=/var/lib/ci-runtime
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+LockPersonality=true
+LimitNOFILE=4096
+StandardOutput=journal
+StandardError=journal
+LogRateLimitIntervalSec=30s
+LogRateLimitBurst=200
+
+[Install]
+WantedBy=multi-user.target

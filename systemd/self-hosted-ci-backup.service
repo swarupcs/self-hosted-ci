@@ -1,0 +1,11 @@
+[Unit]
+Description=Encrypted external Self-Hosted CI backup
+ConditionPathExists=/etc/self-hosted-ci/backup.env
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/self-hosted-ci/backup.env
+ExecStart=/bin/bash /opt/self-hosted-ci/scripts/backup.sh
+UMask=0077
+Nice=10
+IOSchedulingClass=idle

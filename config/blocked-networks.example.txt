@@ -1,0 +1,3 @@
+# Add public production networks as well as any custom NAT64 translation prefixes.
+# Private, link-local, cloud metadata and host IPs are blocked automatically.
+# One IPv4/IPv6 CIDR per line.

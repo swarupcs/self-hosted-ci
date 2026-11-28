@@ -1,0 +1,69 @@
+import { it, expect, vi } from "vitest";
+import { Docker } from "../../src/runtime/docker.adapter.js";
+import { architecture } from "../../src/hardware/hardware.service.js";
+import { config } from "../fixtures.js";
+it("restricts container options and keeps credentials out of creation metadata", async () => {
+  const docker = new Docker(config());
+  vi.spyOn(docker, "doctor").mockResolvedValue({
+    rootless: true,
+    cgroupV2: true,
+    verified: true,
+  });
+  const command = vi
+    .spyOn(docker, "command")
+    .mockImplementation(async (args) =>
+      args[0] === "image"
+        ? JSON.stringify([
+            { Architecture: architecture(), Config: { User: "1000:1000" } },
+          ])
+        : "container-id",
+    );
+  await docker.create({
+    op: "create",
+    name: `personal-ci-1-personal-ci-${architecture()}-abcdef123456`,
+    profile: "node",
+    cpu: 1.5,
+    memoryMb: 2048,
+    diskGb: 8,
+    low: true,
+  });
+  const args = command.mock.calls[1]![0];
+  expect(args).toContain("--read-only");
+  expect(args).toContain("--cap-drop");
+  expect(args).toContain("ALL");
+  expect(args).toContain("no-new-privileges:true");
+  expect(args).toContain("--memory-swap");
+  expect(args).toContain("--pids-limit");
+  expect(args).not.toContain("--privileged");
+  expect(args).not.toContain("--volume");
+  expect(args.join(" ")).not.toMatch(
+    /github-app|broker\.sock|docker\.sock|jitconfig|GITHUB_TOKEN/,
+  );
+});
+it("rejects unapproved budgets before reaching Docker", async () => {
+  const docker = new Docker(config());
+  const command = vi.spyOn(docker, "command");
+  await expect(
+    docker.create({
+      op: "create",
+      name: "personal-ci-1-personal-ci-arm64-abcdef123456",
+      profile: "node",
+      cpu: 99,
+      memoryMb: 2048,
+      diskGb: 8,
+      low: false,
+    }),
+  ).rejects.toThrow("Unapproved");
+  expect(command).not.toHaveBeenCalled();
+});
+it("never destroys containers outside the instance ownership label", async () => {
+  const docker = new Docker(config());
+  const command = vi.spyOn(docker, "command").mockResolvedValue("");
+  await expect(docker.remove("manual-runner")).rejects.toThrow(
+    "Unknown managed",
+  );
+  expect(command.mock.calls).toHaveLength(1);
+  expect(command.mock.calls[0]![0]).toContain(
+    "label=io.self-hosted-ci.instance=personal-ci",
+  );
+});

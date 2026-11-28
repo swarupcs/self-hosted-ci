@@ -1,0 +1,86 @@
+name: Native runner images
+on:
+  workflow_dispatch:
+    inputs:
+      release:
+        required: true
+        description: Reviewed image tag (for example v0.1.0)
+      runner-version:
+        required: true
+        description: GitHub runner version
+      runner-sha-amd64:
+        required: true
+        description: Official linux-x64 archive SHA256
+      runner-sha-arm64:
+        required: true
+        description: Official linux-arm64 archive SHA256
+      node-version:
+        required: true
+        description: Node.js 24 version
+      node-sha-amd64:
+        required: true
+        description: Official linux-x64 tar.xz SHA256
+      node-sha-arm64:
+        required: true
+        description: Official linux-arm64 tar.xz SHA256
+      playwright-version:
+        required: true
+        description: Playwright version matching your projects
+permissions:
+  contents: read
+  packages: write
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            arch: amd64
+          - os: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and publish native images
+        env:
+          RUNNER_VERSION: ${{ inputs.runner-version }}
+          RUNNER_SHA256: ${{ matrix.arch == 'amd64' && inputs.runner-sha-amd64 || inputs.runner-sha-arm64 }}
+          NODE_VERSION: ${{ inputs.node-version }}
+          NODE_SHA256: ${{ matrix.arch == 'amd64' && inputs.node-sha-amd64 || inputs.node-sha-arm64 }}
+          PLAYWRIGHT_VERSION: ${{ inputs.playwright-version }}
+          RELEASE: ${{ inputs.release }}
+          ARCH: ${{ matrix.arch }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          [[ "$RELEASE" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          export IMAGE_PREFIX="ghcr.io/${REPOSITORY,,}"
+          bash scripts/build-images.sh
+          for profile in base node playwright monorepo; do
+            docker tag "$IMAGE_PREFIX/$profile:build" "$IMAGE_PREFIX/$profile:$RELEASE-$ARCH"
+            docker push "$IMAGE_PREFIX/$profile:$RELEASE-$ARCH"
+          done
+  manifests:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f
+      - env:
+          RELEASE: ${{ inputs.release }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          [[ "$RELEASE" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          prefix="ghcr.io/${REPOSITORY,,}"
+          for profile in base node playwright monorepo; do
+            docker buildx imagetools create --tag "$prefix/$profile:$RELEASE" "$prefix/$profile:$RELEASE-amd64" "$prefix/$profile:$RELEASE-arm64"
+          done
