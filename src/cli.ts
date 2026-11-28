@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { Command } from "commander";
-import { resolve, dirname } from "node:path";
-import { existsSync } from "node:fs";
+import { resolve, dirname, join } from "node:path";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import Database from "better-sqlite3";
 import { spawnSync } from "node:child_process";
 import { loadConfig } from "./config/config.loader.js";
@@ -61,6 +61,14 @@ program
     print({ valid: true });
   });
 program
+  .command("check-auth")
+  .description("Check GitHub App installation access")
+  .action(async () => {
+    const github = new GitHub(loadConfig(program.opts().config));
+    await github.checkInstallation();
+    print({ github: true });
+  });
+program
   .command("runtime")
   .description("Run the restricted runtime broker")
   .action(async () => {
@@ -101,7 +109,7 @@ command(
     if (!h.linux || !h.cgroupV2)
       throw new Error("Linux with cgroup v2 required");
     const github = new GitHub(c);
-    await github.api.request("GET /installation/repositories", { per_page: 1 });
+    await github.checkInstallation();
     print({
       hardware: h,
       runtime: await broker.call({ op: "doctor" }),
@@ -158,14 +166,11 @@ for (const action of ["sync", "cleanup"])
       try {
         const github = new GitHub(c);
         if (action === "sync") await github.discover(store);
-        else
-          await new Manager(
-            c,
-            store,
-            github,
-            broker,
-            dirname(path),
-          ).reconcile();
+        else {
+          const manager = new Manager(c, store, github, broker, dirname(path));
+          await manager.reconcile();
+          await manager.reconcileOrphans();
+        }
       } finally {
         unlock();
       }
@@ -201,28 +206,42 @@ program
       const source = resolve(opts.file);
       if (source === path)
         throw new Error("Source and destination must differ");
-      const candidate = new Database(source, {
-        readonly: true,
-        fileMustExist: true,
-      });
+      const stage = mkdtempSync(join(dirname(path), ".restore-"));
       try {
-        const active = candidate
-          .prepare(
-            "SELECT count(*) AS n FROM runners WHERE status NOT IN ('destroyed','failed')",
+        const stagedPath = join(stage, "state.db");
+        const candidate = new Database(source, {
+          readonly: true,
+          fileMustExist: true,
+        });
+        try {
+          if (
+            candidate.pragma("user_version", { simple: true }) !== 1 ||
+            candidate.pragma("integrity_check", { simple: true }) !== "ok" ||
+            (candidate.pragma("foreign_key_check") as unknown[]).length
           )
-          .get() as { n: number };
-        if (
-          candidate.pragma("integrity_check", { simple: true }) !== "ok" ||
-          active.n
-        )
-          throw new Error("Backup is corrupt or contains active runners");
-        await candidate.backup(path);
+            throw new Error("Backup is corrupt or has an unsupported schema");
+          await candidate.backup(stagedPath);
+        } finally {
+          candidate.close();
+        }
+        const restored = new Store(stagedPath);
+        try {
+          restored.db.transaction(() => {
+            restored.setState("paused", "true");
+            restored.setState("heartbeat", "0");
+            restored.db.exec(`
+              UPDATE runners SET status='terminating' WHERE status NOT IN ('destroyed','failed');
+              UPDATE repositories SET last_poll=0, active=0;
+              UPDATE jobs SET status='completed' WHERE status IN ('queued','in_progress');
+            `);
+          })();
+          await restored.db.backup(path);
+        } finally {
+          restored.close();
+        }
       } finally {
-        candidate.close();
+        rmSync(stage, { recursive: true, force: true });
       }
-      const restored = new Store(path);
-      restored.setState("paused", "true");
-      restored.close();
       print({ restored: true, paused: true });
     } finally {
       unlock();

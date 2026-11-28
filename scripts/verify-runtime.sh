@@ -3,9 +3,18 @@ set -euo pipefail
 [[ $EUID == 0 ]] || exit 1
 : "${PROBE_IMAGE:?Set an approved node runner image with @sha256 digest}"
 [[ "$PROBE_IMAGE" =~ @sha256:[a-f0-9]{64}$ ]] || exit 1
+rm -f /etc/self-hosted-ci/runtime-verified.json
 uid=$(id -u ci-runtime)
+systemctl start "user@${uid}.service"
 dhost="unix:///run/user/$uid/docker.sock"
 docker_ci() { runuser -u ci-runtime -- docker --host "$dhost" "$@"; }
+# The lingered user's Docker unit may still be starting at boot.
+for ((attempt=0; attempt<30; attempt++)); do
+  if timeout 2s runuser -u ci-runtime -- docker --host "$dhost" version --format '{{.Server.Version}}' >/dev/null 2>&1; then
+    break
+  fi
+  sleep 1
+done
 info=$(docker_ci info --format '{{json .}}')
 jq -e '.CgroupVersion == "2" and .CgroupDriver == "systemd" and any(.SecurityOptions[]; contains("rootless"))' <<< "$info" >/dev/null
 name="personal-ci-probe-$$"
@@ -17,7 +26,7 @@ docker_ci start "$name" >/dev/null
 # Expansion belongs to the shell inside the container.
 # shellcheck disable=SC2016
 docker_ci exec "$name" sh -c 'read q p < /sys/fs/cgroup/cpu.max; test "$q" != max; test "$((q * 2))" -eq "$p"'
-docker_ci exec "$name" curl -fsS --connect-timeout 10 --max-time 20 https://api.github.com/ >/dev/null
+docker_ci exec "$name" curl -fsS --connect-timeout 10 --max-time 20 https://github.com/ >/dev/null
 for target in http://169.254.169.254 http://10.0.2.2 http://127.0.0.1 http://10.0.0.1 http://172.16.0.1 http://192.168.0.1 'http://[::1]' 'http://[fd00:ec2::254]'; do
   if docker_ci exec "$name" curl --noproxy '*' -sS --connect-timeout 2 --max-time 3 "$target" >/dev/null 2>&1; then echo "Network isolation failed: $target"; exit 1; fi
 done

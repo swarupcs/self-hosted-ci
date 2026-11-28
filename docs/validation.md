@@ -15,7 +15,7 @@ Local tests cannot certify a Linux host, GitHub installation or ARM64 workload. 
 - Run Node/Express, Next.js, monorepo and Chromium E2E without sudo; verify browser sandboxing on the real host.
 - Revoke API access and simulate rate limits; verify backoff, secret-free logs and safe reservations.
 - Check repository/architecture cache isolation and absence of shared writable stores.
-- Decrypt external backups and restore drained state; reconstruct demand after DB loss.
+- Decrypt external backups and restore both drained and in-flight snapshots; reconstruct demand after DB loss.
 - Complete drained AMD64-to-ARM64 migration with only the target manager active.
 - Review checksums, image digests, pinned action commits and journal retention.
 

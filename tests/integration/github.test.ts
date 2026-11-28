@@ -143,3 +143,22 @@ it("honors a global API budget and suppresses secret-bearing error bodies", asyn
     g.api.request("GET /installation/repositories"),
   ).rejects.not.toThrow("secret-token-value");
 });
+
+it("validates the installation owner and required runner permissions", async () => {
+  let administration = "write";
+  const github = new GitHub(
+    config(),
+    api((url) =>
+      url.includes("/app/installations/")
+        ? json({
+            account: { login: "swarupcs" },
+            permissions: { actions: "read", administration },
+            suspended_at: null,
+          })
+        : json({ repositories: [] }),
+    ),
+  );
+  await expect(github.checkInstallation()).resolves.toBeUndefined();
+  administration = "read";
+  await expect(github.checkInstallation()).rejects.toThrow("permissions");
+});

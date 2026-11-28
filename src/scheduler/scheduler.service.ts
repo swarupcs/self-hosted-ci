@@ -53,7 +53,12 @@ export class Manager {
       await this.broker.call({ op: "remove", name: r.name });
     // Re-fetch by name as registration may have succeeded before a crash saved its ID.
     const repo = this.repo(r.repoId);
-    const remote = await this.github.runners(repo.name);
+    const remote = await this.github.runners(repo.name).catch((error) => {
+      // The repository may have been renamed, deleted, or removed from the App.
+      // Discovery will retry orphan cleanup if access becomes available again.
+      if (error.status === 404) return [];
+      throw error;
+    });
     for (const runner of remote.filter((x) => x.name === r.name))
       await this.github.remove(repo.name, runner.id);
     this.store.release(r.name, failed ? "failed" : "destroyed");
@@ -75,6 +80,7 @@ export class Manager {
       );
   }
   async reconcile() {
+    let failed = false;
     const containers = await this.broker.list();
     const active = this.store.active();
     // Only exact broker ownership labels and validated names can be removed.
@@ -85,43 +91,78 @@ export class Manager {
     for (const r of active) {
       const container = containers.find((x) => x.name === r.name);
       const age = (Date.now() - r.created) / 1000;
-      const remote = await this.github.runners(this.repo(r.repoId).name);
-      const assigned = remote.find((x) => x.name === r.name);
       const p = this.c.profiles[r.profile];
-      if (
-        r.status === "terminating" ||
+      const repo = this.repo(r.repoId);
+      // Local termination must still run during a GitHub outage.
+      const expired =
         !p ||
-        (!container && age > this.c.scheduler.startup_timeout_seconds) ||
-        (container && !container.running && age > 10) ||
-        age >
-          (p?.timeout_minutes ?? 60) * 60 +
-            this.c.scheduler.idle_timeout_seconds
-      ) {
-        await this.cleanup(
-          r,
-          !container || container.exitCode !== 0 || container.oom,
-        );
-        continue;
+        age > p.timeout_minutes * 60 + this.c.scheduler.idle_timeout_seconds;
+      const stopped = container && !container.running && age > 10;
+      const previouslyOnline = r.status === "online" || r.status === "busy";
+      const startupExpired =
+        !previouslyOnline && age > this.c.scheduler.startup_timeout_seconds;
+      try {
+        if (
+          r.status === "terminating" ||
+          !repo.eligible ||
+          expired ||
+          stopped ||
+          (!container && (startupExpired || previouslyOnline))
+        ) {
+          await this.cleanup(
+            r,
+            expired || !container || container.exitCode !== 0 || container.oom,
+          );
+          continue;
+        }
+
+        const remote = await this.github.runners(repo.name).catch((error) => {
+          if (error.status === 404) return null;
+          throw error;
+        });
+        if (remote === null) {
+          await this.cleanup(r, true);
+          continue;
+        }
+        const assigned = remote.find((x) => x.name === r.name);
+        if (assigned?.busy)
+          this.store.patch(r.name, { status: "busy", githubId: assigned.id });
+        else if (
+          (startupExpired && assigned?.status !== "online") ||
+          age > this.c.scheduler.idle_timeout_seconds
+        )
+          await this.cleanup(r, true);
+        else if (assigned?.status === "online")
+          this.store.patch(r.name, { status: "online", githubId: assigned.id });
+      } catch {
+        failed = true;
+        log.warn({ runner: r.name }, "Runner reconciliation will retry");
       }
-      if (assigned?.busy)
-        this.store.patch(r.name, { status: "busy", githubId: assigned.id });
-      else if (assigned?.status === "online")
-        this.store.patch(r.name, { status: "online", githubId: assigned.id });
-      if (!assigned?.busy && age > this.c.scheduler.idle_timeout_seconds)
-        await this.cleanup(r, true);
     }
+    if (failed) throw new Error("Runner reconciliation incomplete");
+  }
+  async reconcileOrphans() {
     // Recover registrations even when the local database was lost.
     if (Date.now() - this.orphanScan < 60000) return;
-    for (const repo of this.store.orm.select().from(repositories).all()) {
+    const eligible = this.store.orm
+      .select()
+      .from(repositories)
+      .where(eq(repositories.eligible, 1))
+      .all();
+    const tracked = new Set(this.store.active().map((runner) => runner.name));
+    for (const repo of eligible) {
       const prefix = `personal-ci-${repo.id}-${this.c.instance.name}-`;
-      const remote = await this.github.runners(repo.name);
+      const remote = await this.github.runners(repo.name).catch((error) => {
+        if (error.status === 404) return [];
+        throw error;
+      });
       for (const runner of remote) {
         if (
           runner.name.startsWith(prefix) &&
           /-(amd64|arm64)-[a-f0-9]{12}$/.test(runner.name) &&
           runner.status === "offline" &&
           !runner.busy &&
-          !this.store.active().some((r) => r.name === runner.name)
+          !tracked.has(runner.name)
         )
           await this.github.remove(repo.name, runner.id);
       }
@@ -155,6 +196,7 @@ export class Manager {
     );
     const seen = new Set<string>();
     for (const job of ordered) {
+      if (this.stopping) return;
       const profile = job.profile!;
       const key = `${job.repoId}:${profile}`;
       if (seen.has(key)) continue;
@@ -271,11 +313,18 @@ export class Manager {
     this.store.db
       .prepare("INSERT OR REPLACE INTO system_metrics VALUES (?,?)")
       .run(Date.now(), JSON.stringify(h));
-    if (Date.now() - this.discovery > this.c.polling.discovery_seconds * 1000) {
-      await this.github.discover(this.store);
-      this.discovery = Date.now();
+    try {
+      if (
+        Date.now() - this.discovery >
+        this.c.polling.discovery_seconds * 1000
+      ) {
+        await this.github.discover(this.store);
+        this.discovery = Date.now();
+      }
+    } finally {
+      await this.reconcile();
     }
-    await this.reconcile();
+    await this.reconcileOrphans();
     await this.github.scan(this.store, h.architecture, capacity(this.c, h).low);
     await this.schedule(h);
     this.store.setState("heartbeat", String(Date.now()));
