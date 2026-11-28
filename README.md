@@ -20,14 +20,14 @@ Configuration, database and policy tests run on Windows. Execution and installat
 
 ## Install
 
-Read [installation](docs/installation.md) and [GitHub App setup](docs/github-app-setup.md). Review workflows and collaborators before opting in repositories. Publish checksum-verified runner images, replace example image digests, and supply credentials securely.
+Read [installation](docs/installation.md) and [GitHub App setup](docs/github-app-setup.md). Review workflows and collaborators before opting in repositories. The example configuration pins the published AMD64 and ARM64 runner images. Supply GitHub App credentials securely.
 
 ```bash
 sudo env \
   CI_CONFIG_FILE=/secure/config.yaml \
   GITHUB_APP_ID=123456 \
   GITHUB_KEY_FILE=/secure/github-app.pem \
-  PROBE_IMAGE=ghcr.io/swarupcs/self-hosted-ci/node@sha256:YOUR_DIGEST \
+  PROBE_IMAGE=ghcr.io/swarupcs/self-hosted-ci/node@sha256:417435a7d0ac95ae45d843738b777f423fdb4f866f6f7fc099aeda1e94327bcd \
   NODE_VERSION=24.x.y NODE_SHA256=YOUR_NATIVE_ARCHIVE_SHA256 \
   bash scripts/bootstrap.sh
 
@@ -54,7 +54,7 @@ jobs:
     uses: swarupcs/self-hosted-ci/.github/workflows/node-ci.yml@REVIEWED_COMMIT_SHA
 ```
 
-Enable reusable workflow access in the central private repository's Actions settings. Projects must declare their pnpm version and provide the selected scripts. Review **all** workflows capable of requesting matching labels; polling filters do not constrain GitHub job assignment.
+If your central workflow repository is private, enable reusable workflow access in its Actions settings. Projects must declare their pnpm version and provide the selected scripts. Review **all** workflows capable of requesting matching labels; polling filters do not constrain GitHub job assignment.
 
 ## Operations
 
