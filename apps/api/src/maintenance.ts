@@ -1,5 +1,9 @@
 import { createHmac } from "node:crypto";
-import type { DB } from "@self-hosted-ci/database";
+import { and, eq, gt, inArray, isNull, lt, ne, sql } from "drizzle-orm";
+import type { AnyPgColumn } from "drizzle-orm/pg-core";
+import { schema, type DB } from "@self-hosted-ci/database";
+
+const notifications = schema.notifications;
 
 /** Signs a notification body so receivers can verify it came from this control plane. */
 export function signNotification(
@@ -32,11 +36,25 @@ export async function deliverNotifications(
   const target = notificationTarget();
   const secret = process.env.NOTIFICATION_WEBHOOK_SECRET;
   if (!target || !secret) return 0;
-  const rows = (
-    await db.pool.query(
-      "SELECT id,event,target,detail,created_at FROM notifications WHERE delivered_at IS NULL AND delivery_attempts<5 AND created_at>now()-interval '1 day' ORDER BY id LIMIT 20",
+  // Bounded retries: at most five attempts within one day, served by notification_delivery.
+  const rows = await db.orm
+    .select({
+      id: notifications.id,
+      event: notifications.event,
+      target: notifications.target,
+      detail: notifications.detail,
+      created_at: notifications.createdAt,
+    })
+    .from(notifications)
+    .where(
+      and(
+        isNull(notifications.deliveredAt),
+        lt(notifications.deliveryAttempts, 5),
+        gt(notifications.createdAt, sql`now() - interval '1 day'`),
+      ),
     )
-  ).rows;
+    .orderBy(notifications.id)
+    .limit(20);
   let delivered = 0;
   for (const n of rows) {
     const body = JSON.stringify({
@@ -60,19 +78,23 @@ export async function deliverNotifications(
         signal: AbortSignal.timeout(10000),
       });
       if (!response.ok) throw new Error(String(response.status));
-      await db.pool.query(
-        "UPDATE notifications SET delivered_at=now(),delivery_attempts=delivery_attempts+1,delivery_error=NULL WHERE id=$1",
-        [n.id],
-      );
+      await db.orm
+        .update(notifications)
+        .set({
+          deliveredAt: sql`now()`,
+          deliveryAttempts: sql`${notifications.deliveryAttempts} + 1`,
+          deliveryError: null,
+        })
+        .where(eq(notifications.id, n.id));
       delivered++;
     } catch (e) {
-      await db.pool.query(
-        "UPDATE notifications SET delivery_attempts=delivery_attempts+1,delivery_error=$2 WHERE id=$1",
-        [
-          n.id,
-          `Delivery failed (${e instanceof Error ? e.message.slice(0, 40) : "error"})`,
-        ],
-      );
+      await db.orm
+        .update(notifications)
+        .set({
+          deliveryAttempts: sql`${notifications.deliveryAttempts} + 1`,
+          deliveryError: `Delivery failed (${e instanceof Error ? e.message.slice(0, 40) : "error"})`,
+        })
+        .where(eq(notifications.id, n.id));
     }
   }
   return delivered;
@@ -85,74 +107,69 @@ export async function maintain(db: DB) {
     metricDays: 7,
     logDays: 7,
     ...((
-      await db.pool.query(
-        "SELECT value FROM system_settings WHERE key='retention'",
-      )
-    ).rows[0]?.value ?? {}),
-  };
+      await db.orm.query.systemSettings.findFirst({
+        where: eq(schema.systemSettings.key, "retention"),
+      })
+    )?.value as Partial<Record<string, number>> | undefined),
+  } as Record<"auditDays" | "eventDays" | "metricDays" | "logDays", number>;
   await db.pool.query(
     `INSERT INTO server_metrics_hourly(server_id,hour,cpu,memory,disk,samples)
      SELECT server_id,date_trunc('hour',created_at),avg((data->>'cpuPercent')::real),avg((data->>'memoryPercent')::real),avg((data->>'diskGb')::real),count(*)
      FROM server_metrics WHERE created_at<date_trunc('hour',now()) AND created_at>=date_trunc('hour',now())-interval '2 days' GROUP BY 1,2
      ON CONFLICT(server_id,hour) DO UPDATE SET cpu=excluded.cpu,memory=excluded.memory,disk=excluded.disk,samples=excluded.samples`,
   );
-  const statements: [string, unknown[]][] = [
-    ["DELETE FROM authentication_limits WHERE reset_at<now()", []],
-    ["DELETE FROM server_credentials WHERE expires_at<now()", []],
-    ["DELETE FROM oauth_states WHERE expires_at<now()", []],
-    ["DELETE FROM sessions WHERE expires_at<now()", []],
-    [
-      "DELETE FROM server_enrollment_tokens WHERE expires_at<now()-interval '1 day'",
-      [],
-    ],
-    [
-      "DELETE FROM github_webhook_deliveries WHERE received_at<now()-interval '30 days'",
-      [],
-    ],
-    [
-      "DELETE FROM runner_log_chunks WHERE created_at<now()-$1::int*interval '1 day'",
-      [retention.logDays],
-    ],
-    [
-      "DELETE FROM server_metrics WHERE created_at<now()-$1::int*interval '1 day'",
-      [retention.metricDays],
-    ],
-    [
-      "DELETE FROM server_metrics_hourly WHERE hour<now()-interval '400 days'",
-      [],
-    ],
-    [
-      "DELETE FROM agent_events WHERE created_at<now()-$1::int*interval '1 day'",
-      [retention.eventDays],
-    ],
-    [
-      "DELETE FROM operational_events WHERE created_at<now()-$1::int*interval '1 day'",
-      [retention.eventDays],
-    ],
-    [
-      "DELETE FROM notifications WHERE created_at<now()-$1::int*interval '1 day'",
-      [retention.eventDays],
-    ],
-    [
-      "DELETE FROM job_status_events WHERE created_at<now()-$1::int*interval '1 day'",
-      [retention.eventDays],
-    ],
-    [
-      "DELETE FROM github_operations WHERE created_at<now()-$1::int*interval '1 day'",
-      [retention.eventDays],
-    ],
-    [
-      "DELETE FROM audit_logs WHERE created_at<now()-$1::int*interval '1 day'",
-      [retention.auditDays],
-    ],
-    [
-      "UPDATE agent_commands SET payload='' WHERE state IN ('completed','failed','expired') AND payload!=''",
-      [],
-    ],
-    [
-      "DELETE FROM agent_commands WHERE created_at<now()-$1::int*interval '1 day' AND state IN ('completed','failed','expired')",
-      [retention.eventDays],
-    ],
-  ];
-  for (const [sql, args] of statements) await db.pool.query(sql, args);
+  const t = schema;
+  const olderThan = (column: AnyPgColumn, days: number) =>
+    lt(column, sql`now() - ${days}::int * interval '1 day'`);
+  const expired = (column: AnyPgColumn) => lt(column, sql`now()`);
+  const finished = inArray(t.agentCommands.state, [
+    "completed",
+    "failed",
+    "expired",
+  ]);
+  // Each delete is independent and idempotent; a failure leaves the next run to continue.
+  await db.orm
+    .delete(t.authenticationLimits)
+    .where(expired(t.authenticationLimits.resetAt));
+  await db.orm
+    .delete(t.serverCredentials)
+    .where(expired(t.serverCredentials.expiresAt));
+  await db.orm.delete(t.oauthStates).where(expired(t.oauthStates.expiresAt));
+  await db.orm.delete(t.sessions).where(expired(t.sessions.expiresAt));
+  await db.orm
+    .delete(t.serverEnrollmentTokens)
+    .where(olderThan(t.serverEnrollmentTokens.expiresAt, 1));
+  await db.orm
+    .delete(t.githubWebhookDeliveries)
+    .where(olderThan(t.githubWebhookDeliveries.receivedAt, 30));
+  await db.orm
+    .delete(t.runnerLogChunks)
+    .where(olderThan(t.runnerLogChunks.createdAt, retention.logDays));
+  await db.orm
+    .delete(t.serverMetrics)
+    .where(olderThan(t.serverMetrics.createdAt, retention.metricDays));
+  await db.orm
+    .delete(t.serverMetricsHourly)
+    .where(olderThan(t.serverMetricsHourly.hour, 400));
+  for (const [table, column] of [
+    [t.agentEvents, t.agentEvents.createdAt],
+    [t.operationalEvents, t.operationalEvents.createdAt],
+    [t.notifications, t.notifications.createdAt],
+    [t.jobStatusEvents, t.jobStatusEvents.createdAt],
+    [t.githubOperations, t.githubOperations.createdAt],
+  ] as const)
+    await db.orm.delete(table).where(olderThan(column, retention.eventDays));
+  await db.orm
+    .delete(t.auditLogs)
+    .where(olderThan(t.auditLogs.createdAt, retention.auditDays));
+  // Sealed payloads (which may contain JIT configuration) are erased once a command ends.
+  await db.orm
+    .update(t.agentCommands)
+    .set({ payload: "" })
+    .where(and(finished, ne(t.agentCommands.payload, "")));
+  await db.orm
+    .delete(t.agentCommands)
+    .where(
+      and(finished, olderThan(t.agentCommands.createdAt, retention.eventDays)),
+    );
 }

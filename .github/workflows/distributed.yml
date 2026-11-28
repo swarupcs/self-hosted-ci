@@ -5,6 +5,47 @@ on:
 permissions:
   contents: read
 jobs:
+  database:
+    name: PostgreSQL ${{ matrix.postgres }} schema and migrations
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: ["16", "17", "18"]
+    services:
+      postgres:
+        image: postgres:${{ matrix.postgres }}-alpine
+        env:
+          POSTGRES_DB: ci_test
+          POSTGRES_USER: ci_test
+          POSTGRES_PASSWORD: isolated-test-only
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ci_test -d ci_test"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      TEST_DATABASE_URL: postgresql://ci_test:isolated-test-only@localhost:5432/ci_test
+      # Disposable service container only; never production credentials.
+      MIGRATION_DATABASE_URL: postgresql://ci_test:isolated-test-only@localhost:5432/ci_test
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: pnpm/action-setup@f40ffcd9367d9f12939873eb1018b921a783ffaa
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: "24"
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      # Drizzle Kit snapshot consistency, schema-relative SQL, model == latest snapshot.
+      - run: pnpm db:check
+      - run: pnpm build:engine && pnpm build:packages
+      # Fresh installation, then an idempotent second run.
+      - run: pnpm db:migrate
+      - run: pnpm db:migrate
+      # Live schema equals a scratch schema built from the migrations (rolled back).
+      - run: pnpm db:drift
+      # Drizzle model vs migrations, upgrades, locking, constraints, concurrency.
+      - run: pnpm test:postgres
   postgres-and-browser:
     runs-on: ubuntu-24.04
     services:
@@ -29,7 +70,11 @@ jobs:
           node-version: "24"
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      - run: pnpm db:check
       - run: pnpm typecheck
+      - run: pnpm lint
+      - run: pnpm format:check
       - run: pnpm test
+      - run: pnpm build
       - run: pnpm --filter @self-hosted-ci/web exec playwright install --with-deps chromium
       - run: pnpm test:e2e

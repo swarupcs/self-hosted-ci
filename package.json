@@ -24,7 +24,11 @@
     "dev:api": "pnpm --filter @self-hosted-ci/api dev",
     "dev:web": "pnpm --filter @self-hosted-ci/web dev",
     "db:migrate": "pnpm --filter @self-hosted-ci/database migrate",
-    "test:postgres": "vitest run tests/distributed/postgres.test.ts",
+    "db:generate": "pnpm --filter @self-hosted-ci/database generate",
+    "db:check": "pnpm --filter @self-hosted-ci/database check",
+    "db:drift": "pnpm --filter @self-hosted-ci/database drift",
+    "db:studio": "pnpm --filter @self-hosted-ci/database studio",
+    "test:postgres": "vitest run tests/distributed/postgres.test.ts tests/distributed/schema.test.ts tests/distributed/database.test.ts",
     "test:e2e": "pnpm --filter @self-hosted-ci/web exec playwright test --config ../../playwright.config.ts"
   },
   "dependencies": {

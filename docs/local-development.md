@@ -47,4 +47,14 @@ pnpm test:e2e
 pnpm build
 ```
 
+Database workflow (see [database](database.md)):
+
+```bash
+pnpm db:check                      # offline: model == latest Drizzle snapshot
+pnpm db:generate --name my_change  # after editing packages/database/src/schema
+pnpm db:migrate                    # MIGRATION_DATABASE_URL, falls back to DATABASE_URL locally
+pnpm db:drift                      # live schema vs migrations (rolled back)
+pnpm db:studio                     # http://127.0.0.1:4983, local databases only
+```
+
 PostgreSQL and browser tests create random schemas and drop only those schemas. `TEST_DATABASE_URL` is explicitly opt-in; use a disposable database, not production. Browser testing uses web port 3015 and API port 4015. Linux-only tests remain skipped on Windows. Browser tests use the real Express API and PostgreSQL with synthetic records; they do not register GitHub runners.

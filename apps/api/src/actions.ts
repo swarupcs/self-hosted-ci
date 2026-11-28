@@ -183,7 +183,7 @@ export function actions(db: DB, sync: GitHubSync | undefined): express.Router {
         input.action,
         String(id),
         run.repo_id,
-        res.locals.session.user_id,
+        res.locals.session.userId,
         { attempt: run.attempt, status: run.status },
         () =>
           s.github.api.request(
@@ -217,7 +217,7 @@ export function actions(db: DB, sync: GitHubSync | undefined): express.Router {
         "rerun",
         String(job.run_id),
         job.repo_id,
-        res.locals.session.user_id,
+        res.locals.session.userId,
         { attempt: job.run_attempt, jobId: id },
         () =>
           s.github.api.request(
@@ -265,7 +265,7 @@ export function actions(db: DB, sync: GitHubSync | undefined): express.Router {
         "dispatch",
         String(id),
         w.repo_id,
-        res.locals.session.user_id,
+        res.locals.session.userId,
         { ref: input.ref, since: Date.now() },
         () =>
           s.github.api.request(
@@ -302,7 +302,7 @@ export function actions(db: DB, sync: GitHubSync | undefined): express.Router {
         kind,
         String(id),
         w.repo_id,
-        res.locals.session.user_id,
+        res.locals.session.userId,
         {},
         () =>
           s.github.api.request(
@@ -393,7 +393,7 @@ export function actions(db: DB, sync: GitHubSync | undefined): express.Router {
     await transaction(db, (c) =>
       audit(
         c,
-        res.locals.session.user_id,
+        res.locals.session.userId,
         "artifact.download",
         String(artifact),
         { runId: id },
@@ -431,7 +431,7 @@ export function actions(db: DB, sync: GitHubSync | undefined): express.Router {
         },
       );
       await transaction(db, (c) =>
-        audit(c, res.locals.session.user_id, "logs.download", `${kind}:${id}`),
+        audit(c, res.locals.session.userId, "logs.download", `${kind}:${id}`),
       );
       res.json({ url });
     };

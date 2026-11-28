@@ -1,7 +1,8 @@
 import express from "express";
 import { createHash } from "node:crypto";
 import { z } from "zod";
-import { transaction, type DB } from "@self-hosted-ci/database";
+import { and, desc, eq, gt, isNull, sql } from "drizzle-orm";
+import { schema, transaction, type DB } from "@self-hosted-ci/database";
 import { hash, token, verifyPassword } from "../crypto.js";
 import { csrfToken, databaseRateLimit } from "../auth.js";
 import { audit } from "../queue.js";
@@ -24,11 +25,14 @@ export async function issueSession(
 ) {
   const session = token(),
     csrf = csrfToken(session, env.COMMAND_ENCRYPTION_KEY);
-  await transaction(db, async (c) => {
-    await c.query(
-      "INSERT INTO sessions(token_hash,user_id,csrf_hash,expires_at,method) VALUES($1,$2,$3,now()+interval '12 hours',$4)",
-      [hash(session), userId, hash(csrf), method],
-    );
+  await transaction(db, async (c, tx) => {
+    await tx.insert(schema.sessions).values({
+      tokenHash: hash(session),
+      userId,
+      csrfHash: hash(csrf),
+      expiresAt: sql`now() + interval '12 hours'`,
+      method,
+    });
     await audit(c, userId, "auth.login", undefined, { method });
   });
   res.cookie(cookie.name, session, {
@@ -43,7 +47,7 @@ export async function issueSession(
 /** Requires a password or GitHub sign-in within RECENT_AUTH_SECONDS for sensitive operations. */
 export function recentAuth(env: Environment): express.RequestHandler {
   return (_req, res, next) => {
-    const at = new Date(res.locals.session.authenticated_at).getTime();
+    const at = res.locals.session.authenticatedAt.getTime();
     if (Date.now() - at > env.RECENT_AUTH_SECONDS * 1000) {
       res.status(403).json({
         error:
@@ -75,15 +79,14 @@ export function publicAuth(
     const input = z
       .strictObject({ email: z.email(), password: z.string().min(1).max(256) })
       .parse(req.body);
-    const user = (
-      await db.pool.query("SELECT * FROM users WHERE email=$1", [
-        input.email.toLowerCase(),
-      ])
-    ).rows[0];
+    const user = await db.orm.query.users.findFirst({
+      columns: { id: true, passwordHash: true },
+      where: eq(schema.users.email, input.email.toLowerCase()),
+    });
     // Perform the expensive hash even for an unknown account.
     const valid = await verifyPassword(
       input.password,
-      user?.password_hash ?? dummyHash,
+      user?.passwordHash ?? dummyHash,
     );
     if (!user || !valid) {
       await transaction(db, (c) =>
@@ -115,10 +118,11 @@ export function publicAuth(
       const state = token(),
         verifier = token() + token(),
         challenge = createHash("sha256").update(verifier).digest("base64url");
-      await db.pool.query(
-        "INSERT INTO oauth_states(state_hash,verifier,expires_at) VALUES($1,$2,now()+interval '10 minutes')",
-        [hash(state), verifier],
-      );
+      await db.orm.insert(schema.oauthStates).values({
+        stateHash: hash(state),
+        verifier,
+        expiresAt: sql`now() + interval '10 minutes'`,
+      });
       // The state is bound to this browser so another site cannot complete a login for it.
       res.cookie("ci_oauth_state", state, {
         httpOnly: true,
@@ -163,12 +167,16 @@ export function publicAuth(
         fail("invalid");
         return;
       }
-      const row = (
-        await db.pool.query(
-          "DELETE FROM oauth_states WHERE state_hash=$1 AND expires_at>now() RETURNING verifier",
-          [hash(input.data.state)],
+      // Single use: the state row is consumed atomically.
+      const [row] = await db.orm
+        .delete(schema.oauthStates)
+        .where(
+          and(
+            eq(schema.oauthStates.stateHash, hash(input.data.state)),
+            gt(schema.oauthStates.expiresAt, sql`now()`),
+          ),
         )
-      ).rows[0];
+        .returning({ verifier: schema.oauthStates.verifier });
       if (!row) {
         fail("expired");
         return;
@@ -223,18 +231,26 @@ export function publicAuth(
         fail("denied");
         return;
       }
-      const user = await transaction(db, async (c) => {
-        const linked = (
-          await c.query("SELECT id FROM users WHERE github_id=$1", [account.id])
-        ).rows[0];
+      const githubId = account.id;
+      const user = await transaction(db, async (_c, tx) => {
+        const linked = await tx.query.users.findFirst({
+          columns: { id: true },
+          where: eq(schema.users.githubId, githubId),
+        });
         if (linked) return linked;
         // Single-administrator platform: link the allowlisted account to the initialized administrator.
-        return (
-          await c.query(
-            "UPDATE users SET github_id=$1 WHERE id=(SELECT id FROM users WHERE github_id IS NULL ORDER BY created_at LIMIT 1) RETURNING id",
-            [account.id],
-          )
-        ).rows[0];
+        const first = tx
+          .select({ id: schema.users.id })
+          .from(schema.users)
+          .where(isNull(schema.users.githubId))
+          .orderBy(schema.users.createdAt)
+          .limit(1);
+        const [updated] = await tx
+          .update(schema.users)
+          .set({ githubId })
+          .where(eq(schema.users.id, sql`(${first})`))
+          .returning({ id: schema.users.id });
+        return updated;
       });
       if (!user) {
         fail("uninitialized");
@@ -259,16 +275,16 @@ export function sessionRoutes(
       req.cookies[cookie.name],
       env.COMMAND_ENCRYPTION_KEY,
     );
-    if (hash(csrf) !== session.csrf_hash)
-      await db.pool.query(
-        "UPDATE sessions SET csrf_hash=$2 WHERE token_hash=$1",
-        [session.token_hash, hash(csrf)],
-      );
+    if (hash(csrf) !== session.csrfHash)
+      await db.orm
+        .update(schema.sessions)
+        .set({ csrfHash: hash(csrf) })
+        .where(eq(schema.sessions.tokenHash, session.tokenHash));
     res.json({
-      userId: session.user_id,
+      userId: session.userId,
       csrf,
-      expiresAt: session.expires_at,
-      authenticatedAt: session.authenticated_at,
+      expiresAt: session.expiresAt,
+      authenticatedAt: session.authenticatedAt,
       method: session.method,
       recentAuthSeconds: env.RECENT_AUTH_SECONDS,
     });
@@ -280,34 +296,33 @@ export function sessionRoutes(
       const input = z
         .strictObject({ password: z.string().min(1).max(256) })
         .parse(req.body);
-      const user = (
-        await db.pool.query("SELECT * FROM users WHERE id=$1", [
-          res.locals.session.user_id,
-        ])
-      ).rows[0];
+      const user = await db.orm.query.users.findFirst({
+        columns: { id: true, passwordHash: true },
+        where: eq(schema.users.id, res.locals.session.userId),
+      });
       if (
         !user ||
-        !(await verifyPassword(input.password, user.password_hash ?? dummyHash))
+        !(await verifyPassword(input.password, user.passwordHash ?? dummyHash))
       ) {
         await transaction(db, (c) =>
-          audit(c, res.locals.session.user_id, "auth.reauthenticate.failed"),
+          audit(c, res.locals.session.userId, "auth.reauthenticate.failed"),
         );
         throw new HttpError(401, "Password confirmation failed");
       }
-      await transaction(db, async (c) => {
-        await c.query(
-          "UPDATE sessions SET authenticated_at=now() WHERE token_hash=$1",
-          [res.locals.session.token_hash],
-        );
+      await transaction(db, async (c, tx) => {
+        await tx
+          .update(schema.sessions)
+          .set({ authenticatedAt: sql`now()` })
+          .where(eq(schema.sessions.tokenHash, res.locals.session.tokenHash));
         await audit(c, user.id, "auth.reauthenticated");
       });
       res.json({ ok: true });
     },
   );
   router.post("/auth/logout", async (_req, res) => {
-    await db.pool.query("DELETE FROM sessions WHERE token_hash=$1", [
-      res.locals.session.token_hash,
-    ]);
+    await db.orm
+      .delete(schema.sessions)
+      .where(eq(schema.sessions.tokenHash, res.locals.session.tokenHash));
     res.clearCookie(cookie.name, {
       httpOnly: true,
       secure: cookie.secure,
@@ -317,21 +332,32 @@ export function sessionRoutes(
     res.sendStatus(204);
   });
   router.get("/auth/sessions", async (_req, res) => {
-    res.json({
-      items: (
-        await db.pool.query(
-          "SELECT left(token_hash,12) AS id,method,authenticated_at,expires_at,token_hash=$2 AS current FROM sessions WHERE user_id=$1 AND expires_at>now() ORDER BY authenticated_at DESC",
-          [res.locals.session.user_id, res.locals.session.token_hash],
-        )
-      ).rows,
-    });
+    const { userId, tokenHash } = res.locals.session;
+    // Only a short prefix of the token hash is exposed as an identifier.
+    const items = await db.orm
+      .select({
+        id: sql<string>`left(${schema.sessions.tokenHash}, 12)`,
+        method: schema.sessions.method,
+        authenticated_at: schema.sessions.authenticatedAt,
+        expires_at: schema.sessions.expiresAt,
+        current: sql<boolean>`${schema.sessions.tokenHash} = ${tokenHash}`,
+      })
+      .from(schema.sessions)
+      .where(
+        and(
+          eq(schema.sessions.userId, userId),
+          gt(schema.sessions.expiresAt, sql`now()`),
+        ),
+      )
+      .orderBy(desc(schema.sessions.authenticatedAt));
+    res.json({ items });
   });
   router.post("/auth/revoke-sessions", recentAuth(env), async (_req, res) => {
-    await transaction(db, async (c) => {
-      await c.query("DELETE FROM sessions WHERE user_id=$1", [
-        res.locals.session.user_id,
-      ]);
-      await audit(c, res.locals.session.user_id, "auth.sessions.revoked");
+    await transaction(db, async (c, tx) => {
+      await tx
+        .delete(schema.sessions)
+        .where(eq(schema.sessions.userId, res.locals.session.userId));
+      await audit(c, res.locals.session.userId, "auth.sessions.revoked");
     });
     res.sendStatus(204);
   });

@@ -1,5 +1,5 @@
-import type { DB } from "@self-hosted-ci/database";
-import { transaction } from "@self-hosted-ci/database";
+import { and, eq, lte, ne, sql } from "drizzle-orm";
+import { ormFor, schema, transaction, type DB } from "@self-hosted-ci/database";
 import { GitHub } from "@self-hosted-ci/engine/github/github.client";
 /** Reasons a discovered repository may not execute on self-hosted infrastructure. */
 export function eligibilityReasons(
@@ -38,21 +38,31 @@ export class GitHubSync {
   ) {}
   async sync(force = false) {
     const lease = await this.db.pool.connect();
+    const orm = ormFor(lease);
+    const state = schema.githubSyncState;
+    const putState = (key: string, value: unknown) =>
+      orm
+        .insert(state)
+        .values({ key, value })
+        .onConflictDoUpdate({
+          target: state.key,
+          set: { value, updatedAt: sql`now()` },
+        });
     let leader = false;
     try {
+      // Session-level lock: only one API replica synchronizes at a time.
       leader = (
         await lease.query("SELECT pg_try_advisory_lock(192734,5) AS locked")
       ).rows[0].locked;
       if (!leader) return;
-      const discovery = (
-        await lease.query(
-          "SELECT updated_at FROM github_sync_state WHERE key='discovery'",
-        )
-      ).rows[0];
+      const discovery = await orm.query.githubSyncState.findFirst({
+        columns: { updatedAt: true },
+        where: eq(state.key, "discovery"),
+      });
       if (
         force ||
         !discovery ||
-        Date.now() - new Date(discovery.updated_at).getTime() > 300000
+        Date.now() - discovery.updatedAt.getTime() > 300000
       ) {
         const installation = (
           await this.github.api.request(
@@ -62,72 +72,86 @@ export class GitHubSync {
             },
           )
         ).data;
-        await lease.query(
-          "INSERT INTO github_sync_state(key,value) VALUES('permissions',$1) ON CONFLICT(key) DO UPDATE SET value=$1,updated_at=now()",
-          [JSON.stringify(installation.permissions ?? {})],
-        );
-        await lease.query(
-          "INSERT INTO github_sync_state(key,value) VALUES('installation',$1) ON CONFLICT(key) DO UPDATE SET value=$1,updated_at=now()",
-          [
-            JSON.stringify({
-              suspended: !!installation.suspended_at,
-              account:
-                installation.account && "login" in installation.account
-                  ? installation.account.login
-                  : null,
-              repositorySelection: installation.repository_selection,
-            }),
-          ],
-        );
+        await putState("permissions", installation.permissions ?? {});
+        await putState("installation", {
+          suspended: !!installation.suspended_at,
+          account:
+            installation.account && "login" in installation.account
+              ? installation.account.login
+              : null,
+          repositorySelection: installation.repository_selection,
+        });
         await this.github.checkInstallation();
         const repos = await this.github.api.paginate(
           "GET /installation/repositories",
           { per_page: 100 },
         );
-        await transaction(this.db, async (c) => {
+        await transaction(this.db, async (_c, tx) => {
+          const t = schema.repositories;
           // Repositories absent from the installation stay recorded but lose eligibility.
-          await c.query(
-            "UPDATE repositories SET eligible=false,metadata=metadata||'{\"installed\":false}'::jsonb",
-          );
+          await tx.update(t).set({
+            eligible: false,
+            metadata: sql`${t.metadata} || '{"installed":false}'::jsonb`,
+          });
           for (const r of repos) {
             const reasons = eligibilityReasons(r, this.github.c.github.owner);
-            const allowed = reasons.length === 0;
-            await c.query(
-              `INSERT INTO repositories(id,name,eligible,metadata) VALUES($1,$2,$3,$4) ON CONFLICT(id) DO UPDATE SET name=$2,eligible=$3,metadata=$4,updated_at=now()`,
-              [
-                r.id,
-                r.name,
-                allowed,
-                JSON.stringify({
-                  full_name: r.full_name,
-                  private: r.private,
-                  archived: r.archived,
-                  fork: r.fork,
-                  default_branch: r.default_branch,
-                  html_url: r.html_url,
-                  disabled: r.disabled,
-                  visibility:
-                    r.visibility ?? (r.private ? "private" : "public"),
-                  installed: true,
-                  eligibility: reasons,
-                }),
-              ],
-            );
+            const metadata = {
+              full_name: r.full_name,
+              private: r.private,
+              archived: r.archived,
+              fork: r.fork,
+              default_branch: r.default_branch,
+              html_url: r.html_url,
+              disabled: r.disabled,
+              visibility: r.visibility ?? (r.private ? "private" : "public"),
+              installed: true,
+              eligibility: reasons,
+            };
+            const eligible = reasons.length === 0;
+            // Discovery never touches the repository's trust policy.
+            await tx
+              .insert(t)
+              .values({ id: r.id, name: r.name, eligible, metadata })
+              .onConflictDoUpdate({
+                target: t.id,
+                set: {
+                  name: r.name,
+                  eligible,
+                  metadata,
+                  updatedAt: sql`now()`,
+                },
+              });
           }
         });
-        await lease.query(
-          "INSERT INTO github_sync_state(key,value) VALUES('discovery','true') ON CONFLICT(key) DO UPDATE SET updated_at=now()",
-        );
+        await orm
+          .insert(state)
+          .values({ key: "discovery", value: true })
+          .onConflictDoUpdate({
+            target: state.key,
+            set: { updatedAt: sql`now()` },
+          });
       }
-      const rows = await this.db.pool.query(
-        "SELECT * FROM repositories WHERE eligible AND ($1::boolean OR next_poll_at<=now()) ORDER BY next_poll_at,id LIMIT 25",
-        [force],
-      );
-      for (const r of rows.rows) {
-        await this.db.pool.query(
-          "UPDATE repositories SET next_poll_at=now()+interval '60 seconds' WHERE id=$1",
-          [r.id],
-        );
+      const repositories = schema.repositories;
+      const rows = await this.db.orm
+        .select({ id: repositories.id, name: repositories.name })
+        .from(repositories)
+        .where(
+          and(
+            eq(repositories.eligible, true),
+            force ? undefined : lte(repositories.nextPollAt, sql`now()`),
+          ),
+        )
+        .orderBy(repositories.nextPollAt, repositories.id)
+        .limit(25);
+      const pollIn = (id: number, seconds: number) =>
+        this.db.orm
+          .update(repositories)
+          .set({
+            nextPollAt: sql`now() + ${seconds}::int * interval '1 second'`,
+          })
+          .where(eq(repositories.id, id));
+      for (const r of rows) {
+        await pollIn(r.id, 60);
         const base = {
           owner: this.github.c.github.owner,
           repo: r.name,
@@ -138,10 +162,19 @@ export class GitHubSync {
           base,
         );
         for (const w of workflows)
-          await this.db.pool.query(
-            "INSERT INTO workflows(id,repo_id,name,path,state) VALUES($1,$2,$3,$4,$5) ON CONFLICT(id) DO UPDATE SET name=$3,path=$4,state=$5",
-            [w.id, r.id, w.name, w.path, w.state],
-          );
+          await this.db.orm
+            .insert(schema.workflows)
+            .values({
+              id: w.id,
+              repoId: r.id,
+              name: w.name,
+              path: w.path,
+              state: w.state,
+            })
+            .onConflictDoUpdate({
+              target: schema.workflows.id,
+              set: { name: w.name, path: w.path, state: w.state },
+            });
         // Include recent completed runs so outcomes do not remain stuck in progress.
         const recent = (
           await this.github.api.request(
@@ -157,51 +190,68 @@ export class GitHubSync {
           "GET /repos/{owner}/{repo}/actions/runs",
           { ...base, status: "queued" },
         );
-        const unfinished = await this.db.pool.query(
-          "SELECT id FROM workflow_runs WHERE repo_id=$1 AND status!='completed' ORDER BY updated_at LIMIT 100",
-          [r.id],
-        );
+        const runsTable = schema.workflowRuns;
+        const unfinished = await this.db.orm
+          .select({ id: runsTable.id })
+          .from(runsTable)
+          .where(
+            and(eq(runsTable.repoId, r.id), ne(runsTable.status, "completed")),
+          )
+          .orderBy(runsTable.updatedAt)
+          .limit(100);
         const runs = new Map(
           [...recent, ...live, ...queued].map((run) => [String(run.id), run]),
         );
-        for (const old of unfinished.rows)
+        for (const old of unfinished)
           if (!runs.has(String(old.id))) {
             const run = (
               await this.github.api.request(
                 "GET /repos/{owner}/{repo}/actions/runs/{run_id}",
-                { ...base, run_id: Number(old.id) },
+                { ...base, run_id: old.id },
               )
             ).data;
             runs.set(String(run.id), run);
           }
         for (const run of runs.values()) {
-          await this.db.pool.query(
-            `INSERT INTO workflow_runs(id,repo_id,workflow_id,attempt,status,conclusion,branch,event,head_repo_id,metadata) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT(id) DO UPDATE SET attempt=$4,status=$5,conclusion=$6,branch=$7,event=$8,head_repo_id=$9,metadata=$10,updated_at=now()`,
-            [
-              run.id,
-              r.id,
-              run.workflow_id,
-              run.run_attempt ?? 1,
-              run.status ?? "unknown",
-              run.conclusion,
-              run.head_branch,
-              run.event,
-              run.head_repository?.id,
-              JSON.stringify({
-                html_url: run.html_url,
-                name: run.name,
-                created_at: run.created_at,
-                updated_at: run.updated_at,
-              }),
-            ],
-          );
+          const runId = Number(run.id);
+          const values = {
+            attempt: run.run_attempt ?? 1,
+            status: run.status ?? "unknown",
+            conclusion: run.conclusion,
+            branch: run.head_branch,
+            event: run.event,
+            headRepoId:
+              run.head_repository?.id == null
+                ? null
+                : Number(run.head_repository.id),
+            metadata: {
+              html_url: run.html_url,
+              name: run.name,
+              created_at: run.created_at,
+              updated_at: run.updated_at,
+            },
+          };
+          // The run_attempt_history trigger records each attempt as it changes.
+          await this.db.orm
+            .insert(runsTable)
+            .values({
+              id: runId,
+              repoId: r.id,
+              workflowId: run.workflow_id,
+              ...values,
+            })
+            .onConflictDoUpdate({
+              target: runsTable.id,
+              set: { ...values, updatedAt: sql`now()` },
+            });
+          const attempts = schema.workflowRunAttempts;
           const known = new Set(
             (
-              await this.db.pool.query(
-                "SELECT attempt FROM workflow_run_attempts WHERE run_id=$1",
-                [run.id],
-              )
-            ).rows.map((a) => a.attempt),
+              await this.db.orm
+                .select({ attempt: attempts.attempt })
+                .from(attempts)
+                .where(eq(attempts.runId, runId))
+            ).map((a) => a.attempt),
           );
           let loaded = 0;
           for (
@@ -216,20 +266,20 @@ export class GitHubSync {
                   { ...base, run_id: Number(run.id), attempt_number: attempt },
                 )
               ).data;
-              await this.db.pool.query(
-                "INSERT INTO workflow_run_attempts(run_id,attempt,status,conclusion,metadata) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING",
-                [
-                  run.id,
+              await this.db.orm
+                .insert(attempts)
+                .values({
+                  runId,
                   attempt,
-                  historical.status ?? "unknown",
-                  historical.conclusion,
-                  JSON.stringify({
+                  status: historical.status ?? "unknown",
+                  conclusion: historical.conclusion,
+                  metadata: {
                     created_at: historical.created_at,
                     updated_at: historical.updated_at,
                     html_url: historical.html_url,
-                  }),
-                ],
-              );
+                  },
+                })
+                .onConflictDoNothing();
               loaded++;
             }
           const jobs = await this.github.api.paginate(
@@ -238,52 +288,46 @@ export class GitHubSync {
               owner: this.github.c.github.owner,
               repo: String(r.name),
               per_page: 100,
-              run_id: Number(run.id),
+              run_id: runId,
               filter: "all" as const,
             },
           );
-          for (const job of jobs)
-            await this.db.pool.query(
-              `INSERT INTO jobs(id,repo_id,run_id,attempt,status,conclusion,labels,runner_id,metadata) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT(id) DO UPDATE SET attempt=$4,status=$5,conclusion=$6,labels=$7,runner_id=$8,metadata=$9,updated_at=now()`,
-              [
-                job.id,
-                r.id,
-                run.id,
-                job.run_attempt ?? run.run_attempt ?? 1,
-                job.status,
-                job.conclusion,
-                JSON.stringify(job.labels),
-                job.runner_id || null,
-                JSON.stringify({
-                  name: job.name,
-                  html_url: job.html_url,
-                  started_at: job.started_at,
-                  completed_at: job.completed_at,
-                }),
-              ],
-            );
+          for (const job of jobs) {
+            const values = {
+              attempt: job.run_attempt ?? run.run_attempt ?? 1,
+              status: job.status,
+              conclusion: job.conclusion,
+              labels: job.labels,
+              runnerId: job.runner_id || null,
+              metadata: {
+                name: job.name,
+                html_url: job.html_url,
+                started_at: job.started_at,
+                completed_at: job.completed_at,
+              },
+            };
+            await this.db.orm
+              .insert(schema.jobs)
+              .values({ id: job.id, repoId: r.id, runId, ...values })
+              .onConflictDoUpdate({
+                target: schema.jobs.id,
+                set: { ...values, updatedAt: sql`now()` },
+              });
+          }
         }
         const active = [...runs.values()].some(
           (run) => run.status !== "completed",
         );
-        await this.db.pool.query(
-          "UPDATE repositories SET next_poll_at=now()+$2::int*interval '1 second' WHERE id=$1",
-          [r.id, active ? 30 : 300],
-        );
+        await pollIn(r.id, active ? 30 : 300);
       }
-      await this.db.pool.query(
-        `INSERT INTO github_sync_state(key,value) VALUES('health',$1) ON CONFLICT(key) DO UPDATE SET value=$1,updated_at=now()`,
-        [
-          JSON.stringify({
-            ok: true,
-            lastSuccess: Date.now(),
-            repositories: Number(
-              (await lease.query("SELECT count(*) FROM repositories")).rows[0]
-                .count,
-            ),
-          }),
-        ],
-      );
+      const [count] = await orm
+        .select({ n: sql<number>`count(*)::int` })
+        .from(repositories);
+      await putState("health", {
+        ok: true,
+        lastSuccess: Date.now(),
+        repositories: count?.n ?? 0,
+      });
     } finally {
       if (leader)
         await lease

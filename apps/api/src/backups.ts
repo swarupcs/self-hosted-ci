@@ -18,7 +18,11 @@ import {
   randomUUID,
 } from "node:crypto";
 import { pipeline } from "node:stream/promises";
-import { type DB, transaction } from "@self-hosted-ci/database";
+import { and, desc, eq, inArray, sql } from "drizzle-orm";
+import { ormFor, schema, transaction, type DB } from "@self-hosted-ci/database";
+
+const records = schema.backupRecords,
+  tasks = schema.operationalTasks;
 import { audit } from "./queue.js";
 import { s3Target, uploadS3 } from "./s3.js";
 function pgEnvironment(url: string) {
@@ -101,18 +105,18 @@ async function pruneLocal(db: DB, directory: string) {
     1,
     Number(process.env.BACKUP_RETENTION_COUNT ?? 14) || 14,
   );
-  const old = (
-    await db.pool.query(
-      "SELECT id FROM backup_records WHERE state='completed' ORDER BY created_at DESC OFFSET $1",
-      [keep],
-    )
-  ).rows;
+  const old = await db.orm
+    .select({ id: records.id })
+    .from(records)
+    .where(eq(records.state, "completed"))
+    .orderBy(desc(records.createdAt))
+    .offset(keep);
   for (const r of old) {
     await removeRegular(join(directory, r.id + ".dump.enc"));
-    await db.pool.query(
-      "UPDATE backup_records SET state='pruned' WHERE id=$1",
-      [r.id],
-    );
+    await db.orm
+      .update(records)
+      .set({ state: "pruned" })
+      .where(eq(records.id, r.id));
   }
 }
 export function validateRestoreTarget(source: string, target: string) {
@@ -130,6 +134,16 @@ export function validateRestoreTarget(source: string, target: string) {
 }
 export async function runOperationalTasks(db: DB) {
   const leader = await db.pool.connect();
+  const orm = ormFor(leader);
+  const finish = (
+    id: string,
+    state: "completed" | "failed",
+    error: string | null,
+  ) =>
+    orm
+      .update(tasks)
+      .set({ state, error, updatedAt: sql`now()` })
+      .where(eq(tasks.id, id));
   let locked = false;
   try {
     locked = (
@@ -137,53 +151,76 @@ export async function runOperationalTasks(db: DB) {
     ).rows[0].locked;
     if (!locked) return;
     // A running task can only be abandoned while this session lock is free.
-    await leader.query(
-      "UPDATE operational_tasks SET state='pending',updated_at=now() WHERE state='running'",
-    );
-    const schedule = (
-      await leader.query(
-        "SELECT value FROM system_settings WHERE key='backups'",
-      )
-    ).rows[0]?.value;
+    await orm
+      .update(tasks)
+      .set({ state: "pending", updatedAt: sql`now()` })
+      .where(eq(tasks.state, "running"));
+    const settings = await orm.query.systemSettings.findFirst({
+      where: eq(schema.systemSettings.key, "backups"),
+    });
+    const schedule = settings?.value as
+      | { enabled?: boolean; intervalHours?: number; lastRun?: number }
+      | undefined;
     if (
       schedule?.enabled &&
       Date.now() - Number(schedule.lastRun ?? 0) >=
-        schedule.intervalHours * 3600000
+        Number(schedule.intervalHours) * 3600000
     ) {
-      await transaction(db, async (c) => {
-        if (
-          !(
-            await c.query(
-              "SELECT 1 FROM operational_tasks WHERE type='backup' AND state IN ('pending','running')",
-            )
-          ).rowCount
-        ) {
+      await transaction(db, async (_c, tx) => {
+        const open = await tx
+          .select({ id: tasks.id })
+          .from(tasks)
+          .where(
+            and(
+              eq(tasks.type, "backup"),
+              inArray(tasks.state, ["pending", "running"]),
+            ),
+          )
+          .limit(1);
+        if (!open.length) {
           const id = randomUUID();
-          await c.query(
-            "INSERT INTO backup_records(id,kind,location) VALUES($1,'postgresql',$2)",
-            [id, id + ".dump.enc"],
-          );
-          await c.query(
-            "INSERT INTO operational_tasks(id,type,reference_id) VALUES($1,'backup',$2)",
-            [randomUUID(), id],
-          );
+          await tx
+            .insert(records)
+            .values({ id, kind: "postgresql", location: id + ".dump.enc" });
+          await tx
+            .insert(tasks)
+            .values({ id: randomUUID(), type: "backup", referenceId: id });
         }
-        await c.query(
-          "UPDATE system_settings SET value=jsonb_set(value,'{lastRun}',to_jsonb($1::bigint)) WHERE key='backups'",
-          [Date.now()],
-        );
+        await tx
+          .update(schema.systemSettings)
+          .set({
+            value: sql`jsonb_set(${schema.systemSettings.value}, '{lastRun}', to_jsonb(${Date.now()}::bigint))`,
+          })
+          .where(eq(schema.systemSettings.key, "backups"));
       });
     }
-    const task = (
-      await leader.query(
-        "UPDATE operational_tasks SET state='running',updated_at=now() WHERE id=(SELECT id FROM operational_tasks WHERE state='pending' ORDER BY created_at LIMIT 1) RETURNING *",
-      )
-    ).rows[0];
+    // Claim the oldest pending task. Only the advisory-lock holder runs tasks, so a plain
+    // atomic UPDATE ... WHERE id = (subquery) is sufficient.
+    const oldest = orm
+      .select({ id: tasks.id })
+      .from(tasks)
+      .where(eq(tasks.state, "pending"))
+      .orderBy(tasks.createdAt)
+      .limit(1);
+    const [task] = await orm
+      .update(tasks)
+      .set({ state: "running", updatedAt: sql`now()` })
+      .where(eq(tasks.id, sql`(${oldest})`))
+      .returning({
+        id: tasks.id,
+        type: tasks.type,
+        referenceId: tasks.referenceId,
+      });
     if (!task) return;
+    const reference = task.referenceId;
+    if (!reference) {
+      await finish(task.id, "failed", "Task has no backup reference");
+      return;
+    }
     let temporary: string | undefined;
     try {
       const storage = await ensureStorage(),
-        file = join(storage.directory, task.reference_id + ".dump.enc");
+        file = join(storage.directory, reference + ".dump.enc");
       if (task.type === "backup") {
         await removeRegular(file);
         const iv = randomBytes(12);
@@ -213,20 +250,22 @@ export async function runOperationalTasks(db: DB) {
         // Optional off-host copy of the already encrypted artifact; the encryption key never leaves the API.
         const remote = s3Target();
         const remoteLocation = remote
-          ? await uploadS3(remote, file, task.reference_id + ".dump.enc")
+          ? await uploadS3(remote, file, reference + ".dump.enc")
           : null;
-        await transaction(db, async (c) => {
-          await c.query(
-            "UPDATE backup_records SET state='completed',checksum=$2,bytes=$3,remote_location=$4 WHERE id=$1",
-            [task.reference_id, digest, bytes, remoteLocation],
-          );
-          await audit(
-            c,
-            "backup-worker",
-            "backup.completed",
-            task.reference_id,
-            { bytes, offHost: !!remoteLocation },
-          );
+        await transaction(db, async (c, tx) => {
+          await tx
+            .update(records)
+            .set({
+              state: "completed",
+              checksum: digest,
+              bytes,
+              remoteLocation,
+            })
+            .where(eq(records.id, reference));
+          await audit(c, "backup-worker", "backup.completed", reference, {
+            bytes,
+            offHost: !!remoteLocation,
+          });
         });
         await pruneLocal(db, storage.directory);
       } else {
@@ -234,11 +273,10 @@ export async function runOperationalTasks(db: DB) {
         if (!target)
           throw new Error("Restore validation database not configured");
         validateRestoreTarget(db.pool.options.connectionString!, target);
-        const record = (
-          await leader.query("SELECT * FROM backup_records WHERE id=$1", [
-            task.reference_id,
-          ])
-        ).rows[0];
+        const [record] = await orm
+          .select({ state: records.state, checksum: records.checksum })
+          .from(records)
+          .where(eq(records.id, reference));
         if (
           !record ||
           record.state !== "completed" ||
@@ -280,28 +318,27 @@ export async function runOperationalTasks(db: DB) {
         );
         command.processChild.stdout!.resume();
         await command.complete;
-        await transaction(db, async (c) => {
-          await c.query(
-            "UPDATE backup_records SET verified_at=now() WHERE id=$1",
-            [task.reference_id],
-          );
-          await audit(c, "backup-worker", "backup.verified", task.reference_id);
+        await transaction(db, async (c, tx) => {
+          await tx
+            .update(records)
+            .set({ verifiedAt: sql`now()` })
+            .where(eq(records.id, reference));
+          await audit(c, "backup-worker", "backup.verified", reference);
         });
       }
-      await leader.query(
-        "UPDATE operational_tasks SET state='completed',error=NULL,updated_at=now() WHERE id=$1",
-        [task.id],
-      );
+      await finish(task.id, "completed", null);
     } catch {
-      await leader.query(
-        "UPDATE operational_tasks SET state='failed',error='Backup or restore verification failed; inspect private storage, key, utility version and database connectivity',updated_at=now() WHERE id=$1",
-        [task.id],
+      // Error details stay out of the database; they may contain paths or connection data.
+      await finish(
+        task.id,
+        "failed",
+        "Backup or restore verification failed; inspect private storage, key, utility version and database connectivity",
       );
       if (task.type === "backup")
-        await leader.query(
-          "UPDATE backup_records SET state='failed' WHERE id=$1",
-          [task.reference_id],
-        );
+        await orm
+          .update(records)
+          .set({ state: "failed" })
+          .where(eq(records.id, reference));
     } finally {
       if (temporary) await removeRegular(temporary);
     }

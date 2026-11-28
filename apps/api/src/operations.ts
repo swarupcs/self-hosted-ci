@@ -1,7 +1,13 @@
 import express from "express";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
-import { transaction, type DB } from "@self-hosted-ci/database";
+import { and, desc, eq, gt, ilike, inArray, isNull, sql } from "drizzle-orm";
+import {
+  schema,
+  storedColumns,
+  transaction,
+  type DB,
+} from "@self-hosted-ci/database";
 import { image } from "@self-hosted-ci/shared";
 import type { cipher } from "./crypto.js";
 import { enqueue, audit } from "./queue.js";
@@ -29,50 +35,69 @@ export function operations(
   });
   router.post("/servers/:id/configure", async (req, res) => {
     const id = z.uuid().parse(req.params.id);
-    const result = await transaction(db, async (c) => {
+    const result = await transaction(db, async (c, tx) => {
+      // Serializes policy versions across API replicas.
       await c.query("SELECT pg_advisory_xact_lock(192734,2)");
-      const s = (
-        await c.query("SELECT * FROM servers WHERE id=$1 FOR UPDATE", [id])
-      ).rows[0];
+      const [s] = await tx
+        .select({
+          state: schema.servers.state,
+          generation: schema.servers.generation,
+          capabilities: schema.servers.capabilities,
+          configuration: schema.servers.configuration,
+        })
+        .from(schema.servers)
+        .where(eq(schema.servers.id, id))
+        .for("update");
       if (!s || !["paused", "maintenance", "standby"].includes(s.state))
         throw conflict("Pause or drain server before configuration");
-      if (
-        (
-          await c.query("SELECT 1 FROM job_reservations WHERE server_id=$1", [
-            id,
-          ])
-        ).rowCount
-      )
-        throw conflict("Wait for confirmed runner cleanup");
-      const profiles = (
-        await c.query(
-          "SELECT * FROM runner_profiles WHERE approved AND architecture=$1",
-          [s.capabilities.architecture],
-        )
-      ).rows;
+      const reserved = await tx
+        .select({ jobId: schema.jobReservations.jobId })
+        .from(schema.jobReservations)
+        .where(eq(schema.jobReservations.serverId, id))
+        .limit(1);
+      if (reserved.length) throw conflict("Wait for confirmed runner cleanup");
+      const architecture = s.capabilities.architecture;
+      if (architecture !== "amd64" && architecture !== "arm64")
+        throw conflict("Server has not reported a supported architecture");
+      const profiles = await tx
+        .select()
+        .from(schema.runnerProfiles)
+        .where(
+          and(
+            eq(schema.runnerProfiles.approved, true),
+            eq(schema.runnerProfiles.architecture, architecture),
+          ),
+        );
       if (!profiles.length) throw conflict("Approve native profiles first");
-      const version = Number(
-        (
-          await c.query(
-            "SELECT coalesce(max(version),0)+1 AS version FROM server_configuration_versions WHERE server_id=$1",
-            [id],
-          )
-        ).rows[0].version,
-      );
-      const cfg = s.configuration,
+      const versions = schema.serverConfigurationVersions;
+      const [next] = await tx
+        .select({
+          version: sql<number>`coalesce(max(${versions.version}),0)+1`,
+        })
+        .from(versions)
+        .where(eq(versions.serverId, id));
+      const version = Number(next?.version ?? 1);
+      const cfg = s.configuration as {
+          reserveCpu: number;
+          reserveMemoryMb: number;
+          minimumFreeDiskGb: number;
+          maxCpuPercent: number;
+          maxMemoryPercent: number;
+          maximum: number;
+        },
         policy = signPolicy({
           version,
           serverId: id,
-          architecture: s.capabilities.architecture,
+          architecture,
           profiles: Object.fromEntries(
             profiles.map((p) => [
               p.name,
               {
                 image: p.image,
                 cpu: p.cpu,
-                memory_mb: p.memory_mb,
-                disk_gb: p.disk_gb,
-                timeout_minutes: p.timeout_minutes,
+                memory_mb: p.memoryMb,
+                disk_gb: p.diskGb,
+                timeout_minutes: p.timeoutMinutes,
               },
             ]),
           ),
@@ -89,13 +114,15 @@ export function operations(
         type: "UPDATE_CONFIGURATION",
         policy,
       });
-      await c.query(
-        "INSERT INTO server_configuration_versions(server_id,version,configuration,command_id) VALUES($1,$2,$3,$4)",
-        [id, version, JSON.stringify(policy.document), commandId],
-      );
+      await tx.insert(versions).values({
+        serverId: id,
+        version,
+        configuration: policy.document as Record<string, unknown>,
+        commandId,
+      });
       await audit(
         c,
-        res.locals.session.user_id,
+        res.locals.session.userId,
         "server.configuration.deployed",
         id,
         { version, commandId },
@@ -106,43 +133,52 @@ export function operations(
   });
   router.get("/servers/:id/configuration-versions", async (req, res) =>
     res.json({
-      items: (
-        await db.pool.query(
-          "SELECT * FROM server_configuration_versions WHERE server_id=$1 ORDER BY version DESC LIMIT 50",
-          [z.uuid().parse(req.params.id)],
+      items: await db.orm
+        .select(storedColumns(schema.serverConfigurationVersions))
+        .from(schema.serverConfigurationVersions)
+        .where(
+          eq(
+            schema.serverConfigurationVersions.serverId,
+            z.uuid().parse(req.params.id),
+          ),
         )
-      ).rows,
+        .orderBy(desc(schema.serverConfigurationVersions.version))
+        .limit(50),
     }),
   );
   router.post("/servers/:id/preload", async (req, res) => {
     const id = z.uuid().parse(req.params.id),
       input = z.strictObject({ image }).parse(req.body);
-    const commandId = await transaction(db, async (c) => {
-      const s = (
-        await c.query(
-          "SELECT * FROM servers WHERE id=$1 AND state NOT IN ('revoked','decommissioned') FOR UPDATE",
-          [id],
+    const commandId = await transaction(db, async (c, tx) => {
+      const [s] = await tx
+        .select({ generation: schema.servers.generation })
+        .from(schema.servers)
+        .where(
+          and(
+            eq(schema.servers.id, id),
+            sql`${schema.servers.state} NOT IN ('revoked','decommissioned')`,
+          ),
         )
-      ).rows[0];
+        .for("update");
       if (!s) throw conflict("Unknown server");
-      const current = (
-        await c.query(
-          "SELECT configuration FROM server_configuration_versions WHERE server_id=$1 AND state='completed' ORDER BY version DESC LIMIT 1",
-          [id],
-        )
-      ).rows[0];
-      if (
-        !current ||
-        !Object.values(current.configuration.profiles).some(
-          (p: any) => p.image === input.image,
-        )
-      )
+      const versions = schema.serverConfigurationVersions;
+      const [current] = await tx
+        .select({ configuration: versions.configuration })
+        .from(versions)
+        .where(and(eq(versions.serverId, id), eq(versions.state, "completed")))
+        .orderBy(desc(versions.version))
+        .limit(1);
+      const approved = (current?.configuration.profiles ?? {}) as Record<
+        string,
+        { image?: string }
+      >;
+      if (!Object.values(approved).some((p) => p.image === input.image))
         throw conflict("Deploy a signed policy approving this image first");
       const command = await enqueue(c, crypt, id, s.generation, {
         type: "PRELOAD_IMAGE",
         image: input.image,
       });
-      await audit(c, res.locals.session.user_id, "image.preload", id, {
+      await audit(c, res.locals.session.userId, "image.preload", id, {
         image: input.image,
       });
       return command;
@@ -151,43 +187,65 @@ export function operations(
   });
   router.get("/profiles/:id/versions", async (req, res) =>
     res.json({
-      items: (
-        await db.pool.query(
-          "SELECT * FROM runner_profile_versions WHERE profile_id=$1 ORDER BY created_at DESC LIMIT 50",
-          [z.uuid().parse(req.params.id)],
+      items: await db.orm
+        .select(storedColumns(schema.runnerProfileVersions))
+        .from(schema.runnerProfileVersions)
+        .where(
+          eq(
+            schema.runnerProfileVersions.profileId,
+            z.uuid().parse(req.params.id),
+          ),
         )
-      ).rows,
+        .orderBy(desc(schema.runnerProfileVersions.createdAt))
+        .limit(50),
     }),
   );
   router.post("/profiles/:id/rollback", async (req, res) => {
     const id = z.uuid().parse(req.params.id),
       input = z.strictObject({ versionId: z.uuid() }).parse(req.body);
-    await transaction(db, async (c) => {
-      const version = (
-        await c.query(
-          "SELECT config FROM runner_profile_versions WHERE id=$1 AND profile_id=$2",
-          [input.versionId, id],
-        )
-      ).rows[0];
+    // Stored versions are rows of runner_profiles captured with to_jsonb (snake_case).
+    const stored = z.object({
+      image: z.string(),
+      cpu: z.number(),
+      memory_mb: z.number().int(),
+      disk_gb: z.number(),
+      timeout_minutes: z.number().int(),
+      approved: z.boolean(),
+    });
+    await transaction(db, async (c, tx) => {
+      const profiles = schema.runnerProfiles,
+        versions = schema.runnerProfileVersions;
+      const [version] = await tx
+        .select({ config: versions.config })
+        .from(versions)
+        .where(
+          and(eq(versions.id, input.versionId), eq(versions.profileId, id)),
+        );
       if (!version) throw conflict("Unknown profile version");
-      const p = version.config;
-      await c.query(
-        "INSERT INTO runner_profile_versions(id,profile_id,config) SELECT $1,id,to_jsonb(p) FROM runner_profiles p WHERE id=$2",
-        [randomUUID(), id],
-      );
-      await c.query(
-        "UPDATE runner_profiles SET image=$2,cpu=$3,memory_mb=$4,disk_gb=$5,timeout_minutes=$6,approved=$7 WHERE id=$1",
-        [
-          id,
-          p.image,
-          p.cpu,
-          p.memory_mb,
-          p.disk_gb,
-          p.timeout_minutes,
-          p.approved,
-        ],
-      );
-      await audit(c, res.locals.session.user_id, "profile.rollback", id, {
+      const p = stored.parse(version.config);
+      const [currentRow] = await tx
+        .select({ config: sql<Record<string, unknown>>`to_jsonb(${profiles})` })
+        .from(profiles)
+        .where(eq(profiles.id, id))
+        .for("update");
+      if (currentRow)
+        await tx.insert(versions).values({
+          id: randomUUID(),
+          profileId: id,
+          config: currentRow.config,
+        });
+      await tx
+        .update(profiles)
+        .set({
+          image: p.image,
+          cpu: p.cpu,
+          memoryMb: p.memory_mb,
+          diskGb: p.disk_gb,
+          timeoutMinutes: p.timeout_minutes,
+          approved: p.approved,
+        })
+        .where(eq(profiles.id, id));
+      await audit(c, res.locals.session.userId, "profile.rollback", id, {
         versionId: input.versionId,
       });
     });
@@ -208,36 +266,64 @@ export function operations(
       .int()
       .nonnegative()
       .parse(req.query.after ?? 0);
+    const chunks = schema.runnerLogChunks;
     res.json({
-      items: (
-        await db.pool.query(
-          "SELECT id,sequence,text,created_at FROM runner_log_chunks WHERE runner_name=$1 AND id>$2 ORDER BY id LIMIT 100",
-          [req.params.name, after],
+      items: await db.orm
+        .select({
+          id: chunks.id,
+          sequence: chunks.sequence,
+          text: chunks.text,
+          created_at: chunks.createdAt,
+        })
+        .from(chunks)
+        .where(
+          and(
+            eq(chunks.runnerName, z.string().max(120).parse(req.params.name)),
+            gt(chunks.id, after),
+          ),
         )
-      ).rows,
+        .orderBy(chunks.id)
+        .limit(100),
     });
   });
   router.post("/runners/:name/logs", async (req, res) => {
-    await transaction(db, async (c) => {
-      const r = (
-        await c.query(
-          "SELECT r.*,s.generation FROM runner_instances r JOIN servers s ON s.id=r.server_id WHERE r.name=$1 AND r.state IN ('online','busy') FOR UPDATE OF r",
-          [req.params.name],
+    await transaction(db, async (c, tx) => {
+      const runners = schema.runnerInstances,
+        commands = schema.agentCommands;
+      const [r] = await tx
+        .select({
+          name: runners.name,
+          serverId: runners.serverId,
+          generation: schema.servers.generation,
+        })
+        .from(runners)
+        .innerJoin(schema.servers, eq(schema.servers.id, runners.serverId))
+        .where(
+          and(
+            eq(runners.name, z.string().max(120).parse(req.params.name)),
+            inArray(runners.state, ["online", "busy"]),
+          ),
         )
-      ).rows[0];
+        .for("update", { of: runners });
       if (!r) throw conflict("Runner is not active");
-      if (
-        !(
-          await c.query(
-            "SELECT 1 FROM agent_commands WHERE runner_name=$1 AND type='COLLECT_RUNNER_LOGS' AND state IN ('pending','delivered') AND expires_at>now()",
-            [r.name],
-          )
-        ).rowCount
-      )
+      // At most one outstanding collection request per runner.
+      const outstanding = await tx
+        .select({ id: commands.id })
+        .from(commands)
+        .where(
+          and(
+            eq(commands.runnerName, r.name),
+            eq(commands.type, "COLLECT_RUNNER_LOGS"),
+            inArray(commands.state, ["pending", "delivered"]),
+            gt(commands.expiresAt, sql`now()`),
+          ),
+        )
+        .limit(1);
+      if (!outstanding.length)
         await enqueue(
           c,
           crypt,
-          r.server_id,
+          r.serverId,
           r.generation,
           { type: "COLLECT_RUNNER_LOGS", name: r.name },
           r.name,
@@ -250,24 +336,32 @@ export function operations(
       .string()
       .max(100)
       .parse(req.query.q ?? "");
-    const rows = await db.pool.query(
-      "SELECT id,server_id,type,detail,created_at FROM agent_events WHERE detail ILIKE $1 ORDER BY created_at DESC LIMIT 1000",
-      ["%" + q + "%"],
-    );
+    const ev = schema.agentEvents;
+    const rows = await db.orm
+      .select({
+        id: ev.id,
+        server_id: ev.serverId,
+        type: ev.type,
+        detail: ev.detail,
+        created_at: ev.createdAt,
+      })
+      .from(ev)
+      .where(ilike(ev.detail, "%" + q.replace(/[\\%_]/g, "\\$&") + "%"))
+      .orderBy(desc(ev.createdAt))
+      .limit(1000);
     res.setHeader("Content-Type", "application/x-ndjson");
     res.setHeader(
       "Content-Disposition",
       'attachment; filename="ci-events.ndjson"',
     );
-    res.send(rows.rows.map((r) => JSON.stringify(r)).join("\n"));
+    res.send(rows.map((r) => JSON.stringify(r)).join("\n"));
   });
   router.get("/notification-preferences", async (_req, res) =>
     res.json(
-      (
-        await db.pool.query(
-          "SELECT enabled,events FROM notification_preferences WHERE id=1",
-        )
-      ).rows[0],
+      await db.orm.query.notificationPreferences.findFirst({
+        columns: { enabled: true, events: true },
+        where: eq(schema.notificationPreferences.id, 1),
+      }),
     ),
   );
   router.patch("/notification-preferences", async (req, res) => {
@@ -277,28 +371,29 @@ export function operations(
         events: z.array(z.string().min(1).max(100)).max(50),
       })
       .parse(req.body);
-    await transaction(db, async (c) => {
-      await c.query(
-        "UPDATE notification_preferences SET enabled=$1,events=$2 WHERE id=1",
-        [p.enabled, JSON.stringify(p.events)],
-      );
-      await audit(c, res.locals.session.user_id, "notifications.preferences");
+    await transaction(db, async (c, tx) => {
+      await tx
+        .update(schema.notificationPreferences)
+        .set({ enabled: p.enabled, events: p.events })
+        .where(eq(schema.notificationPreferences.id, 1));
+      await audit(c, res.locals.session.userId, "notifications.preferences");
     });
     res.json({ ok: true });
   });
   router.get("/notifications", async (_req, res) =>
     res.json({
-      items: (
-        await db.pool.query(
-          "SELECT * FROM notifications ORDER BY id DESC LIMIT 100",
-        )
-      ).rows,
+      items: await db.orm
+        .select(storedColumns(schema.notifications))
+        .from(schema.notifications)
+        .orderBy(desc(schema.notifications.id))
+        .limit(100),
     }),
   );
   router.post("/notifications/read", async (_req, res) => {
-    await db.pool.query(
-      "UPDATE notifications SET read_at=now() WHERE read_at IS NULL",
-    );
+    await db.orm
+      .update(schema.notifications)
+      .set({ readAt: sql`now()` })
+      .where(isNull(schema.notifications.readAt));
     res.sendStatus(204);
   });
   router.post("/backups", async (_req, res) => {
@@ -310,16 +405,14 @@ export function operations(
     }
     const id = randomUUID(),
       task = randomUUID();
-    await transaction(db, async (c) => {
-      await c.query(
-        "INSERT INTO backup_records(id,kind,location) VALUES($1,'postgresql',$2)",
-        [id, id + ".dump.enc"],
-      );
-      await c.query(
-        "INSERT INTO operational_tasks(id,type,reference_id) VALUES($1,'backup',$2)",
-        [task, id],
-      );
-      await audit(c, res.locals.session.user_id, "backup.requested", id);
+    await transaction(db, async (c, tx) => {
+      await tx
+        .insert(schema.backupRecords)
+        .values({ id, kind: "postgresql", location: id + ".dump.enc" });
+      await tx
+        .insert(schema.operationalTasks)
+        .values({ id: task, type: "backup", referenceId: id });
+      await audit(c, res.locals.session.userId, "backup.requested", id);
     });
     res.status(202).json({ id, taskId: task });
   });
@@ -332,23 +425,23 @@ export function operations(
     }
     const id = z.uuid().parse(req.params.id),
       task = randomUUID();
-    await transaction(db, async (c) => {
-      if (
-        !(
-          await c.query(
-            "SELECT 1 FROM backup_records WHERE id=$1 AND state='completed'",
-            [id],
-          )
-        ).rowCount
-      )
-        throw conflict("Backup is not complete");
-      await c.query(
-        "INSERT INTO operational_tasks(id,type,reference_id) VALUES($1,'restore-validation',$2)",
-        [task, id],
-      );
+    await transaction(db, async (c, tx) => {
+      const completed = await tx
+        .select({ id: schema.backupRecords.id })
+        .from(schema.backupRecords)
+        .where(
+          and(
+            eq(schema.backupRecords.id, id),
+            eq(schema.backupRecords.state, "completed"),
+          ),
+        );
+      if (!completed.length) throw conflict("Backup is not complete");
+      await tx
+        .insert(schema.operationalTasks)
+        .values({ id: task, type: "restore-validation", referenceId: id });
       await audit(
         c,
-        res.locals.session.user_id,
+        res.locals.session.userId,
         "backup.verification.requested",
         id,
       );
@@ -357,11 +450,11 @@ export function operations(
   });
   router.get("/tasks", async (_req, res) =>
     res.json({
-      items: (
-        await db.pool.query(
-          "SELECT * FROM operational_tasks ORDER BY created_at DESC LIMIT 100",
-        )
-      ).rows,
+      items: await db.orm
+        .select(storedColumns(schema.operationalTasks))
+        .from(schema.operationalTasks)
+        .orderBy(desc(schema.operationalTasks.createdAt))
+        .limit(100),
     }),
   );
   router.patch("/backup-schedule", async (req, res) => {
@@ -380,14 +473,21 @@ export function operations(
       });
       return;
     }
-    await transaction(db, async (c) => {
-      await c.query(
-        "INSERT INTO system_settings(key,value) VALUES('backups',$1) ON CONFLICT(key) DO UPDATE SET value=system_settings.value||$1::jsonb",
-        [JSON.stringify(input)],
-      );
+    await transaction(db, async (c, tx) => {
+      const settings = schema.systemSettings;
+      // Merge so keys written by the backup worker (for example lastRunAt) are preserved.
+      await tx
+        .insert(settings)
+        .values({ key: "backups", value: input })
+        .onConflictDoUpdate({
+          target: settings.key,
+          set: {
+            value: sql`${settings.value} || ${JSON.stringify(input)}::jsonb`,
+          },
+        });
       await audit(
         c,
-        res.locals.session.user_id,
+        res.locals.session.userId,
         "backup.schedule.updated",
         undefined,
         input,
@@ -397,20 +497,29 @@ export function operations(
   });
   router.post("/jobs/:id/retry-provision", async (req, res) => {
     const id = z.coerce.number().int().positive().parse(req.params.id);
-    await transaction(db, async (c) => {
-      if (
-        (await c.query("SELECT 1 FROM job_reservations WHERE job_id=$1", [id]))
-          .rowCount
-      )
+    await transaction(db, async (c, tx) => {
+      const reserved = await tx
+        .select({ jobId: schema.jobReservations.jobId })
+        .from(schema.jobReservations)
+        .where(eq(schema.jobReservations.jobId, id));
+      if (reserved.length)
         throw conflict("Existing reservation must be reconciled first");
-      await c.query("DELETE FROM registration_failures WHERE job_id=$1", [id]);
-      await c.query(
-        "UPDATE runner_instances SET updated_at=now()-interval '11 minutes' WHERE job_id=$1 AND state='failed'",
-        [id],
-      );
+      await tx
+        .delete(schema.registrationFailures)
+        .where(eq(schema.registrationFailures.jobId, id));
+      // Moves failed runners past the scheduler's 10-minute retry back-off.
+      await tx
+        .update(schema.runnerInstances)
+        .set({ updatedAt: sql`now() - interval '11 minutes'` })
+        .where(
+          and(
+            eq(schema.runnerInstances.jobId, id),
+            eq(schema.runnerInstances.state, "failed"),
+          ),
+        );
       await audit(
         c,
-        res.locals.session.user_id,
+        res.locals.session.userId,
         "job.provisioning.retry",
         String(id),
       );

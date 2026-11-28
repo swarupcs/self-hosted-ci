@@ -32,3 +32,12 @@ Optional off-host copy (S3, Cloudflare R2, MinIO over HTTPS): `BACKUP_S3_BUCKET`
 3. Set **Scheduling → paused** immediately; review servers, reservations and runner states.
 4. Let workers heartbeat; run **Reconcile** on each server. Use **Rotate credentials** if identities may be stale.
 5. Resume scheduling only after reservations match reality.
+
+## Migration recovery and rollback
+
+- **Before every migration**, take a backup (`pg_dump --format=custom`) with the migration or backup role, and keep the command encryption key alongside it.
+- **A failed migration needs no cleanup.** All pending migrations run in one transaction, so a failure leaves the schema and `schema_migrations` exactly as they were. The previous API release keeps serving. Fix the cause and run it again.
+- **`checksum mismatch`** means an applied migration file was edited. Restore the original file from version control; never edit applied migrations.
+- **`Database requires a newer application`** means a newer release already migrated this database. Deploy that release or newer; do not downgrade.
+- **Rolling back a deployed schema change** is a forward fix: generate a new migration that reverts it (`pnpm db:generate`). Never delete ledger rows. Migrations are additive by policy, so the previous API version can usually run against the newer schema while you fix forward.
+- **Last resort (destructive change gone wrong):** stop the API, restore the pre-migration backup into a new database, run `pnpm db:drift` against it, point `DATABASE_URL` at it and redeploy the previous image. Data written after the backup is lost, so prefer a forward fix.

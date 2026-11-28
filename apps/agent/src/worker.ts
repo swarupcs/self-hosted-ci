@@ -25,16 +25,10 @@ export class Worker {
     ) => Promise<{ id: string; version: string }> = prepareUpgrade,
   ) {}
   meta(key: string) {
-    return (
-      this.state.db
-        .prepare("SELECT value FROM metadata WHERE key=?")
-        .get(key) as { value: string } | undefined
-    )?.value;
+    return this.state.meta(key);
   }
   setMeta(key: string, value: string) {
-    this.state.db
-      .prepare("INSERT OR REPLACE INTO metadata VALUES(?,?)")
-      .run(key, value);
+    this.state.setMeta(key, value);
   }
   /** Local scheduling gate. It survives restarts so a drained worker never resumes on its own. */
   scheduling(): SchedulingState {
