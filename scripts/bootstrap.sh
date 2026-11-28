@@ -1,36 +1,97 @@
 #!/bin/bash
 set -euo pipefail
+check_only=false
+mode=
+original_directory=$PWD
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --check-only) check_only=true; shift ;;
+    --config) CI_CONFIG_FILE=${2:?Supply a config path}; shift 2 ;;
+    --mode)
+      case "${2:-}" in auto) mode=auto ;; low-resource) mode=always ;; *) echo 'Use --mode auto or --mode low-resource' >&2; exit 2 ;; esac
+      shift 2
+      ;;
+    *) echo "Unknown bootstrap option: $1" >&2; exit 2 ;;
+  esac
+done
 cd "$(dirname "$0")/.."
 bash scripts/preflight.sh
+if "$check_only"; then
+  echo 'Host preflight passed. Runtime enforcement is tested during installation.'
+  exit 0
+fi
+for unit in self-hosted-ci.service self-hosted-ci-runtime.service; do
+  if systemctl is-active --quiet "$unit"; then
+    echo "Drain and stop $unit before reinstalling." >&2
+    exit 1
+  fi
+done
+export CI_BOOTSTRAP_MODE="$mode"
 : "${CI_CONFIG_FILE:?Supply reviewed YAML with image digests and trusted repositories}"
 : "${PROBE_IMAGE:?Supply an approved node image digest}"
+[[ "$CI_CONFIG_FILE" == /* ]] || CI_CONFIG_FILE="$original_directory/$CI_CONFIG_FILE"
+[[ -f "$CI_CONFIG_FILE" ]] || { echo 'Configuration file missing' >&2; exit 1; }
+[[ "$PROBE_IMAGE" =~ ^[a-z0-9./:_-]+@sha256:[a-f0-9]{64}$ ]] || { echo 'Use an immutable probe image digest' >&2; exit 1; }
+: "${GITHUB_APP_ID:?Set GITHUB_APP_ID}"
+: "${GITHUB_KEY_FILE:?Set path to GitHub App PEM}"
+[[ "$GITHUB_KEY_FILE" == /* ]] || GITHUB_KEY_FILE="$original_directory/$GITHUB_KEY_FILE"
+export GITHUB_APP_ID GITHUB_KEY_FILE
+[[ "$GITHUB_APP_ID" =~ ^[0-9]+$ && -s "$GITHUB_KEY_FILE" ]] || { echo 'Invalid GitHub App ID or key path' >&2; exit 1; }
 bash scripts/install-dependencies.sh
 bash scripts/setup-users.sh
 bash scripts/setup-runtime.sh
-install -m 0640 -o root -g ci-broker "$CI_CONFIG_FILE" /etc/self-hosted-ci/config.yaml
+stage=$(mktemp -d)
+trap 'rm -rf -- "$stage"' EXIT
+cp -- "$CI_CONFIG_FILE" "$stage/config.yaml"
+export CI_STAGED_CONFIG="$stage/config.yaml"
 export CI_RUNTIME_UID
 CI_RUNTIME_UID=$(id -u ci-runtime)
 pnpm install --frozen-lockfile
 node --input-type=module - <<'JS'
 import fs from 'node:fs';
 import YAML from 'yaml';
-const path='/etc/self-hosted-ci/config.yaml';
+const path=process.env.CI_STAGED_CONFIG;
 const config=YAML.parse(fs.readFileSync(path,'utf8'));
+if (process.env.CI_BOOTSTRAP_MODE) {
+  config.scheduler ??= {};
+  config.scheduler.low_resource = process.env.CI_BOOTSTRAP_MODE;
+}
 config.runtime??={};
 config.runtime.docker_host=`unix:///run/user/${process.env.CI_RUNTIME_UID}/docker.sock`;
 fs.writeFileSync(path,YAML.stringify(config));
 JS
 export CONFIG_PATH=/etc/self-hosted-ci/config.yaml
 pnpm build
-node dist/cli.js validate
+node dist/cli.js --config "$CI_STAGED_CONFIG" validate
+install -m 0400 "$GITHUB_KEY_FILE" "$stage/github-app.pem"
+GITHUB_PRIVATE_KEY_PATH="$stage/github-app.pem" node dist/cli.js --config "$CI_STAGED_CONFIG" check-auth
+images=$(node --input-type=module - <<'JS'
+import fs from 'node:fs';
+import YAML from 'yaml';
+const { profiles } = YAML.parse(fs.readFileSync(process.env.CI_STAGED_CONFIG, 'utf8'));
+console.log([...new Set(Object.values(profiles).map(profile => profile.image))].join('\n'));
+JS
+)
+case "$(uname -m)" in x86_64) arch=amd64 ;; aarch64) arch=arm64 ;; esac
+docker_ci() { runuser -u ci-runtime -- docker --host "unix:///run/user/$CI_RUNTIME_UID/docker.sock" "$@"; }
+bash scripts/setup-security.sh
+while IFS= read -r image; do
+  if ! docker_ci image inspect "$image" >/dev/null 2>&1; then
+    docker_ci pull --platform "linux/$arch" "$image"
+  fi
+  [[ "$(docker_ci image inspect --format '{{.Os}}/{{.Architecture}} {{.Config.User}}' "$image")" == "linux/$arch 1000:1000" ]] || {
+    echo "Image must be native and run as 1000:1000: $image" >&2
+    exit 1
+  }
+done <<< "$PROBE_IMAGE"$'\n'"$images"
+bash scripts/verify-runtime.sh
+install -m 0640 -o root -g ci-broker "$CI_STAGED_CONFIG" "$CONFIG_PATH"
 printf 'PROBE_IMAGE=%s\n' "$PROBE_IMAGE" > /etc/self-hosted-ci/runtime.env
 chmod 0600 /etc/self-hosted-ci/runtime.env
-bash scripts/setup-security.sh
-bash scripts/verify-runtime.sh
-bash scripts/setup-credentials.sh
+GITHUB_KEY_FILE="$stage/github-app.pem" bash scripts/setup-credentials.sh
 install -d -m 0755 /opt/self-hosted-ci
 cp -a dist node_modules package.json pnpm-lock.yaml scripts systemd /opt/self-hosted-ci/
 chown -R root:root /opt/self-hosted-ci
-chmod -R go-w /opt/self-hosted-ci
+chmod -R a+rX,go-w /opt/self-hosted-ci
 bash scripts/install-services.sh
-echo 'Installed paused. Run sudo -u ci-manager self-hosted-ci doctor, then resume.'
+echo 'Run sudo -u ci-manager self-hosted-ci doctor. Resume scheduling after verification.'

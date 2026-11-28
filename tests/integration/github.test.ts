@@ -143,3 +143,42 @@ it("honors a global API budget and suppresses secret-bearing error bodies", asyn
     g.api.request("GET /installation/repositories"),
   ).rejects.not.toThrow("secret-token-value");
 });
+
+it("validates the installation owner and required runner permissions", async () => {
+  let administration = "write";
+  const github = new GitHub(
+    config(),
+    api((url) =>
+      url.includes("/app/installations/")
+        ? json({
+            account: { login: "swarupcs" },
+            permissions: { actions: "read", administration },
+            suspended_at: null,
+          })
+        : json({ repositories: [] }),
+    ),
+  );
+  await expect(github.checkInstallation()).resolves.toBeUndefined();
+  administration = "read";
+  await expect(github.checkInstallation()).rejects.toThrow("permissions");
+});
+
+it("backs off secondary throttles without a retry header", async () => {
+  const github = new GitHub(
+    config(),
+    api(
+      () =>
+        new Response('{"message":"You have exceeded a secondary rate limit"}', {
+          status: 403,
+          headers: {
+            "content-type": "application/json",
+            "x-ratelimit-remaining": "4096",
+          },
+        }),
+    ),
+  );
+  await expect(
+    github.api.request("GET /installation/repositories"),
+  ).rejects.toThrow("403");
+  expect(github.blockedUntil).toBeGreaterThan(Date.now());
+});

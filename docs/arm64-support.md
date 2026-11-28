@@ -6,4 +6,4 @@ Native CI/image matrices are provided but must execute successfully before relea
 
 Portable job labels survive migration. ARM64 artifacts with native dependencies are not automatically deployable to AMD64 production. Existing Vercel/Dokploy builds remain independent.
 
-Playwright libraries are installed at image build for an explicit version; projects download matching Chromium without sudo/--with-deps. Validate sandbox compatibility on the actual kernel/seccomp profile. Do not disable browser controls to bypass acceptance failures.
+The Playwright image includes Chromium and system libraries for an explicit Playwright version. The reusable workflow downloads a browser into the ephemeral home when the project pins a different version. Validate sandbox compatibility on the actual kernel/seccomp profile. Do not disable browser controls to bypass acceptance failures.

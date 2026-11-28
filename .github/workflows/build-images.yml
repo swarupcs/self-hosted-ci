@@ -2,8 +2,11 @@ name: Native runner images
 on:
   workflow_dispatch:
     inputs:
+      publish:
+        type: boolean
+        default: false
+        description: Publish verified images and their multi-architecture manifests
       release:
-        required: true
         description: Reviewed image tag (for example v0.1.0)
       runner-version:
         required: true
@@ -26,11 +29,15 @@ on:
       playwright-version:
         required: true
         description: Playwright version matching your projects
+concurrency:
+  group: native-runner-images-${{ inputs.release || github.ref }}
 permissions:
   contents: read
-  packages: write
 jobs:
   build:
+    permissions:
+      contents: read
+      packages: write
     strategy:
       fail-fast: false
       matrix:
@@ -42,31 +49,40 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9
+      - if: inputs.publish
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Build and publish native images
+      - name: Build and verify native images
         env:
           RUNNER_VERSION: ${{ inputs.runner-version }}
           RUNNER_SHA256: ${{ matrix.arch == 'amd64' && inputs.runner-sha-amd64 || inputs.runner-sha-arm64 }}
           NODE_VERSION: ${{ inputs.node-version }}
           NODE_SHA256: ${{ matrix.arch == 'amd64' && inputs.node-sha-amd64 || inputs.node-sha-arm64 }}
           PLAYWRIGHT_VERSION: ${{ inputs.playwright-version }}
+          PUBLISH: ${{ inputs.publish }}
           RELEASE: ${{ inputs.release }}
           ARCH: ${{ matrix.arch }}
           REPOSITORY: ${{ github.repository }}
         run: |
-          [[ "$RELEASE" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if [[ "$PUBLISH" == true ]]; then
+            [[ "$RELEASE" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          fi
           export IMAGE_PREFIX="ghcr.io/${REPOSITORY,,}"
           bash scripts/build-images.sh
+          if [[ "$PUBLISH" != true ]]; then exit 0; fi
           for profile in base node playwright monorepo; do
             docker tag "$IMAGE_PREFIX/$profile:build" "$IMAGE_PREFIX/$profile:$RELEASE-$ARCH"
             docker push "$IMAGE_PREFIX/$profile:$RELEASE-$ARCH"
           done
   manifests:
+    if: inputs.publish
     needs: build
+    permissions:
+      contents: read
+      packages: write
     runs-on: ubuntu-24.04
     steps:
       - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9
@@ -81,6 +97,23 @@ jobs:
         run: |
           [[ "$RELEASE" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           prefix="ghcr.io/${REPOSITORY,,}"
+          digest() {
+            local manifest
+            manifest=$(docker buildx imagetools inspect "$1")
+            awk '$1 == "Digest:" { print $2; exit }' <<< "$manifest"
+          }
           for profile in base node playwright monorepo; do
-            docker buildx imagetools create --tag "$prefix/$profile:$RELEASE" "$prefix/$profile:$RELEASE-amd64" "$prefix/$profile:$RELEASE-arm64"
+            image="$prefix/$profile"
+            amd64=$(digest "$image:$RELEASE-amd64")
+            arm64=$(digest "$image:$RELEASE-arm64")
+            [[ "$amd64" =~ ^sha256:[a-f0-9]{64}$ && "$arm64" =~ ^sha256:[a-f0-9]{64}$ ]]
+            docker buildx imagetools create --tag "$image:$RELEASE" "$image@$amd64" "$image@$arm64"
+            published=$(digest "$image:$RELEASE")
+            [[ "$published" =~ ^sha256:[a-f0-9]{64}$ ]]
+            docker buildx imagetools inspect --raw "$image@$published" | jq -e \
+              --arg amd64 "$amd64" --arg arm64 "$arm64" '
+              (.manifests | sort_by(.platform.architecture) | map([.platform.os, .platform.architecture, .digest]))
+              == [["linux", "amd64", $amd64], ["linux", "arm64", $arm64]]
+              ' >/dev/null
+            printf '\x60%s@%s\x60\n\n' "$image" "$published" >> "$GITHUB_STEP_SUMMARY"
           done

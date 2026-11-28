@@ -46,10 +46,21 @@ export class GitHub {
     this.api.hook.error("request", (error) => {
       const e = error as {
         status?: number;
-        response?: { headers: Record<string, string> };
+        response?: {
+          headers: Record<string, string>;
+          data?: { message?: string };
+        };
       };
-      if (e.status === 429 || e.status === 403) {
-        const headers = e.response?.headers ?? {};
+      const headers = e.response?.headers ?? {};
+      if (
+        e.status === 429 ||
+        (e.status === 403 &&
+          (headers["x-ratelimit-remaining"] === "0" ||
+            headers["retry-after"] ||
+            /secondary rate limit|abuse detection/i.test(
+              e.response?.data?.message ?? "",
+            )))
+      ) {
         this.blockedUntil = Math.max(
           Date.now() + 60000,
           Number(headers["x-ratelimit-reset"] ?? 0) * 1000,
@@ -63,6 +74,24 @@ export class GitHub {
         { status: e.status },
       );
     });
+  }
+  async checkInstallation() {
+    const { data } = await this.api.request(
+      "GET /app/installations/{installation_id}",
+      { installation_id: this.c.github.installation_id },
+    );
+    if (
+      !data.account ||
+      !("login" in data.account) ||
+      data.account.login.toLowerCase() !== this.c.github.owner.toLowerCase() ||
+      data.suspended_at ||
+      data.permissions.administration !== "write" ||
+      !["read", "write"].includes(data.permissions.actions ?? "")
+    )
+      throw new Error(
+        "GitHub App installation owner, status or permissions are invalid",
+      );
+    await this.api.request("GET /installation/repositories", { per_page: 1 });
   }
   async discover(store: Store) {
     const repos = await this.api.paginate("GET /installation/repositories", {
