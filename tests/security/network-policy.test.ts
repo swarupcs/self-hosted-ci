@@ -188,58 +188,125 @@ describe.skipIf(process.platform !== "linux")(
   },
 );
 
-it.skipIf(process.platform !== "linux")(
-  "invalidates network attestation when resolver settings change",
+describe.skipIf(process.platform !== "linux")(
+  "network attestation diagnostics",
   () => {
-    const dir = mkdtempSync(join(tmpdir(), "ci-network-fingerprint-"));
-    try {
-      const script = readFileSync("scripts/check-network.sh", "utf8")
-        .replaceAll("/etc/self-hosted-ci", dir)
-        .replaceAll("/etc/resolv.conf", join(dir, "resolv.conf"))
-        .replaceAll(
-          "/run/systemd/resolve/resolv.conf",
-          join(dir, "resolved.conf"),
+    it.each([
+      [
+        "firewall",
+        "nft.json",
+        '{"nftables":[{"table":{"name":"self_hosted_ci"}}]}',
+      ],
+      ["firewall", "blocked-networks.txt", "203.0.113.0/24"],
+      ["routes", "ipv6.json", '[{"dst":"default","gateway":"fe80::1"}]'],
+      [
+        "addresses",
+        "addresses.json",
+        '[{"addr_info":[{"family":"inet","local":"192.0.2.1","prefixlen":24}]}]',
+      ],
+      ["dns", "resolv.conf", "nameserver 9.9.9.9\n"],
+      ["dns", "runner-dns.txt", "9.9.9.9\n"],
+      ["unreadable", "nft.json", null],
+      ["legacy", "resolv.conf", "nameserver 9.9.9.9\n"],
+    ])("reports %s after a change to %s", (input, file, content) => {
+      const dir = mkdtempSync(join(tmpdir(), "ci-network-fingerprint-"));
+      try {
+        const scriptPath = join(dir, "check.sh");
+        const state = join(dir, "runtime-verified.json");
+        const failure = join(dir, "runtime-verification-failure.json");
+        writeFileSync(
+          scriptPath,
+          readFileSync("scripts/check-network.sh", "utf8")
+            .replaceAll("/etc/self-hosted-ci", dir)
+            .replaceAll("/etc/resolv.conf", join(dir, "resolv.conf"))
+            .replaceAll(
+              "/run/systemd/resolve/resolv.conf",
+              join(dir, "resolved.conf"),
+            ),
         );
-      const scriptPath = join(dir, "check.sh");
-      const run = (argument: string) =>
-        spawnSync(
+        for (const [name, data] of Object.entries({
+          "nft.json": "{}",
+          "addresses.json": "[]",
+          "ipv4.json": "[]",
+          "ipv6.json": "[]",
+          "resolv.conf": "nameserver 127.0.0.53\n",
+          "network-dns.json": '{"runnerDns":["1.1.1.1"]}',
+        })) {
+          writeFileSync(join(dir, name), data + "\n");
+        }
+        const run = (argument = "") =>
+          spawnSync(
+            "bash",
+            [
+              "-c",
+              `
+              nft() { cat "$FIXTURE/nft.json"; }
+              ip() {
+                case "$2" in
+                  address) cat "$FIXTURE/addresses.json" ;;
+                  -4) cat "$FIXTURE/ipv4.json" ;;
+                  -6) cat "$FIXTURE/ipv6.json" ;;
+                esac
+              }
+              export -f nft ip
+              bash "$1" "$2"
+            `,
+              "probe",
+              scriptPath,
+              argument,
+            ],
+            { encoding: "utf8", env: { ...process.env, FIXTURE: dir } },
+          );
+
+        const snapshot = run("--snapshot");
+        expect(snapshot.status, snapshot.stderr).toBe(0);
+        const attestation = JSON.parse(snapshot.stdout);
+        const legacyFingerprint = spawnSync(
           "bash",
           [
             "-c",
-            `
-        nft() { echo '{}'; }
-        ip() { echo '[]'; }
-        export -f nft ip
-        bash "$1" "$2"
-      `,
+            `{
+        cat "$1/nft.json" "$1/addresses.json" "$1/ipv4.json" "$1/ipv6.json"
+        sha256sum "$1/resolv.conf" "$1/network-dns.json"
+      } | sha256sum | cut -d' ' -f1`,
             "probe",
-            scriptPath,
-            argument,
+            dir,
           ],
           { encoding: "utf8" },
         );
+        expect(attestation.networkFingerprint).toBe(
+          legacyFingerprint.stdout.trim(),
+        );
+        if (input === "legacy") delete attestation.networkInputs;
+        writeFileSync(state, JSON.stringify(attestation));
+        expect(run().status).toBe(0);
 
-      writeFileSync(scriptPath, script);
-      writeFileSync(join(dir, "resolv.conf"), "nameserver 127.0.0.53\n");
-      writeFileSync(join(dir, "network-dns.json"), '{"runnerDns":["1.1.1.1"]}');
-      const fingerprint = run("--fingerprint");
-      expect(fingerprint.status, fingerprint.stderr).toBe(0);
-      writeFileSync(
-        join(dir, "runtime-verified.json"),
-        JSON.stringify({
-          networkFingerprint: fingerprint.stdout.trim(),
-        }),
-      );
-      expect(run("--verify-only").status).toBe(0);
-      writeFileSync(join(dir, "resolv.conf"), "nameserver 9.9.9.9\n");
-      const changed = run("--verify-only");
-      expect(changed.status).toBe(1);
-      expect(changed.stderr).toContain("CI network state changed");
-      expect(
-        readFileSync(join(dir, "runtime-verified.json"), "utf8"),
-      ).toContain(fingerprint.stdout.trim());
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
+        if (content === null) rmSync(join(dir, file));
+        else writeFileSync(join(dir, file), content);
+        const readOnly = run("--verify-only");
+        expect(readOnly.status).toBe(1);
+        expect(readOnly.stderr).toContain("CI network state changed");
+        expect(readFileSync(state, "utf8")).toBe(JSON.stringify(attestation));
+        expect(() => readFileSync(failure, "utf8")).toThrow();
+
+        expect(run().status).toBe(1);
+        expect(() => readFileSync(state, "utf8")).toThrow();
+        const recorded = readFileSync(failure, "utf8");
+        expect(JSON.parse(recorded)).toEqual({
+          invalidatedAt: expect.stringMatching(
+            /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/,
+          ),
+          changedInputs:
+            input === "unreadable" || input === "legacy" ? [] : [input],
+          unreadableInputs: input === "unreadable" ? ["firewall"] : [],
+        });
+        expect(run().stderr).toContain(
+          "Runtime network verification is missing",
+        );
+        expect(readFileSync(failure, "utf8")).toBe(recorded);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
   },
 );

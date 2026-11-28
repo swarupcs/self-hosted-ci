@@ -68,3 +68,11 @@ Run these recovery commands only while the CI manager and worker are stopped and
 For systemd-resolved, the CI user can reach the configured stub at `127.0.0.53` or `127.0.0.54` over UDP and TCP port 53. Conventional public resolvers are detected from `/etc/resolv.conf`. For an independently reviewed conventional private resolver, add its exact IP to `/etc/self-hosted-ci/host-dns.txt`. Use private upstreams only when necessary. The UID-based host exception can allow DNS queries to that listener, and its responses can disclose private names. Runner containers use one to three public resolvers from `/etc/self-hosted-ci/runner-dns.txt` (default `1.1.1.1`) with search domains disabled. Custom private runner resolvers and non-stub loopback resolvers are rejected. An explicit `blocked-networks.txt` rule and metadata-address restrictions take priority over DNS opt-ins.
 
 If registry checks fail, inspect `sudo journalctl -u self-hosted-ci-network.service -u self-hosted-ci-runtime.service` and the ci-runtime Docker user-service logs. A failed probe leaves isolation applied and invalidates the runtime attestation. Review the resolver settings and retry verification before resuming.
+
+## Diagnose network verification invalidation
+
+On the worker's **Health** tab, **Last network verification invalidation** shows the UTC time when the periodic check removed the attestation. It lists changed inputs and inputs the checker could not read. The last invalidation remains visible after a successful verification. The dashboard receives only the timestamp and categories, such as firewall rules, routes, addresses, and DNS.
+
+Inspect the affected inputs on the worker and the journal for `self-hosted-ci-network-check.service`. Drain CI work before restarting `self-hosted-ci-network.service` to rerun the full isolation probes. A failed check still removes the attestation and blocks provisioning. The periodic timer cannot restore it on its own.
+
+Deploy the API before upgrading enrolled agents so the API accepts the optional heartbeat field. Run full verification with the upgraded worker to capture a baseline for each category. Attestations from older versions still work, but the first invalidation of such an attestation may have no changed-input details.

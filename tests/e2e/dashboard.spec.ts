@@ -115,6 +115,13 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
         linux: true,
         cgroupV2: true,
         verified,
+        runtimeVerificationFailure: verified
+          ? undefined
+          : {
+              invalidatedAt: "2026-06-10T15:37:41Z",
+              changedInputs: ["routes", "dns"],
+              unreadableInputs: ["firewall"],
+            },
         images: [{ image, verified }],
       });
     const active = randomUUID(),
@@ -188,6 +195,16 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
     await page.getByRole("tab", { name: "Health" }).click();
     await expect(
       page.getByText("Runtime and isolation verified"),
+    ).toBeVisible();
+    await expect(
+      page.getByText("Last network verification invalidation"),
+    ).toBeVisible();
+    await expect(
+      page.locator('time[datetime="2026-06-10T15:37:41Z"]'),
+    ).toContainText("15:37:41 UTC");
+    await expect(page.getByText("Routes, DNS", { exact: true })).toBeVisible();
+    await expect(
+      page.getByText("Firewall rules", { exact: true }),
     ).toBeVisible();
     await page.getByRole("button", { name: "Switch active VPS" }).click();
     await expect(page.getByText("Target is not ready")).toBeVisible();

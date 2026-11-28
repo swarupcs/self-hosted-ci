@@ -220,6 +220,46 @@ describe.skipIf(!url)(
         ).status,
       ).toBe(403);
     });
+    it("accepts bounded runtime verification diagnostics from an enrolled worker", async () => {
+      const server = servers.arm!;
+      const runtimeVerificationFailure = {
+        invalidatedAt: "2026-06-10T15:37:41Z",
+        changedInputs: ["firewall", "dns"],
+        unreadableInputs: ["routes"],
+      };
+      const report = (failure: unknown) =>
+        request(app)
+          .post("/api/v1/agent/heartbeat")
+          .set("Authorization", "Bearer " + server.credential)
+          .send({
+            version: 1,
+            capabilities: {
+              ...capabilities("arm64"),
+              verified: false,
+              runtimeVerificationFailure: failure,
+            },
+            events: [],
+            runners: [],
+          });
+      try {
+        expect((await report(runtimeVerificationFailure)).status).toBe(200);
+        const detail = await get("/api/v1/servers/" + server.id);
+        expect(detail.body.capabilities).toMatchObject({
+          verified: false,
+          runtimeVerificationFailure,
+        });
+        expect(
+          (
+            await report({
+              ...runtimeVerificationFailure,
+              changedInputs: ["nameserver 192.0.2.10"],
+            })
+          ).status,
+        ).toBe(400);
+      } finally {
+        expect((await heartbeat("arm")).status).toBe(200);
+      }
+    });
     it("records why jobs wait and never provisions untrusted, paused or unmatched work", async () => {
       await queueJob(10);
       await scheduler.tick();
