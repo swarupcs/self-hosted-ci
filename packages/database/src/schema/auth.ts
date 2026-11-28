@@ -16,7 +16,43 @@ export const users = pgTable("users", {
   passwordHash: text("password_hash").notNull(),
   createdAt: createdAt(),
   githubId: int8("github_id").unique("users_github_id_key"),
+  /** Two-step sign-in: authenticator secrets are AES-GCM sealed with COMMAND_ENCRYPTION_KEY. */
+  totpSecret: text("totp_secret"),
+  totpPendingSecret: text("totp_pending_secret"),
+  totpEnabledAt: tz("totp_enabled_at"),
+  /** Highest accepted time step; a code is never accepted twice. */
+  totpLastStep: int8("totp_last_step"),
 });
+
+/** One-time recovery codes for two-step sign-in, stored only as SHA-256 hashes. */
+export const recoveryCodes = pgTable(
+  "recovery_codes",
+  {
+    codeHash: text("code_hash").primaryKey(),
+    userId: uuid("user_id").notNull(),
+    createdAt: createdAt(),
+    usedAt: tz("used_at"),
+  },
+  (t) => [
+    fkey(t.userId, users.id).onDelete("cascade"),
+    index("recovery_codes_user").on(t.userId),
+  ],
+);
+
+/** A password accepted but awaiting the second factor. Tokens are stored only as hashes. */
+export const signInChallenges = pgTable(
+  "sign_in_challenges",
+  {
+    tokenHash: text("token_hash").primaryKey(),
+    userId: uuid("user_id").notNull(),
+    expiresAt: tz("expires_at").notNull(),
+    attempts: integer("attempts").notNull().default(0),
+  },
+  (t) => [
+    fkey(t.userId, users.id).onDelete("cascade"),
+    index("sign_in_challenges_expiration").on(t.expiresAt),
+  ],
+);
 
 /** Session tokens and CSRF secrets are stored only as SHA-256 hashes. */
 export const sessions = pgTable(

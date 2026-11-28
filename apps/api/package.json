@@ -12,6 +12,7 @@
     "start:local": "node --env-file-if-exists=.env dist/index.js",
     "setup-admin": "tsx --env-file-if-exists=.env src/setup.ts",
     "reset-admin-password": "tsx --env-file-if-exists=.env src/reset-password.ts",
+    "reset-admin-two-step": "tsx --env-file-if-exists=.env src/reset-two-step.ts",
     "seed:profiles": "tsx --env-file-if-exists=.env src/seed-profiles.ts"
   },
   "dependencies": {

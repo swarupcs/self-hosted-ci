@@ -3,11 +3,24 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 import { and, desc, eq, gt, isNull, sql } from "drizzle-orm";
 import { schema, transaction, type DB } from "@self-hosted-ci/database";
-import { hash, token, verifyPassword } from "../crypto.js";
+import { cipher, hash, token, verifyPassword } from "../crypto.js";
 import { csrfToken, databaseRateLimit } from "../auth.js";
 import { audit } from "../queue.js";
 import { oauthConfigured, type Environment } from "../config.js";
-import { HttpError } from "../errors.js";
+import { HttpError, conflict } from "../errors.js";
+import {
+  checkSecondFactor,
+  clearSecondFactor,
+  liveChallenge,
+  remainingRecoveryCodes,
+  replaceRecoveryCodes,
+  type Factor,
+} from "../mfa.js";
+import { newSecret, otpauthUri, verify } from "../totp.js";
+
+/** Wrong codes allowed for one password sign-in before it must start again. */
+const challengeAttempts = 5;
+const codeInput = z.string().trim().min(6).max(32);
 
 export interface SessionCookie {
   name: string;
@@ -22,6 +35,7 @@ export async function issueSession(
   cookie: SessionCookie,
   userId: string,
   method: "password" | "github",
+  factor?: Factor,
 ) {
   const session = token(),
     csrf = csrfToken(session, env.COMMAND_ENCRYPTION_KEY);
@@ -33,7 +47,10 @@ export async function issueSession(
       expiresAt: sql`now() + interval '12 hours'`,
       method,
     });
-    await audit(c, userId, "auth.login", undefined, { method });
+    await audit(c, userId, "auth.login", undefined, {
+      method,
+      ...(factor ? { secondFactor: factor } : {}),
+    });
   });
   res.cookie(cookie.name, session, {
     httpOnly: true,
@@ -67,6 +84,7 @@ export function publicAuth(
   cookie: SessionCookie,
 ): express.Router {
   const router = express.Router();
+  const crypt = cipher(env.COMMAND_ENCRYPTION_KEY);
   const loginLimit = databaseRateLimit(db, "login", 10);
   router.get("/providers", (_req, res) =>
     res.json({ password: true, github: oauthConfigured(env) }),
@@ -80,7 +98,7 @@ export function publicAuth(
       .strictObject({ email: z.email(), password: z.string().min(1).max(256) })
       .parse(req.body);
     const user = await db.orm.query.users.findFirst({
-      columns: { id: true, passwordHash: true },
+      columns: { id: true, passwordHash: true, totpEnabledAt: true },
       where: eq(schema.users.email, input.email.toLowerCase()),
     });
     // Perform the expensive hash even for an unknown account.
@@ -97,10 +115,90 @@ export function publicAuth(
       res.status(401).json({ error: "Invalid credentials" });
       return;
     }
+    if (user.totpEnabledAt) {
+      // The password is correct; no session exists until the second factor is checked.
+      const challenge = token();
+      await db.orm.insert(schema.signInChallenges).values({
+        tokenHash: hash(challenge),
+        userId: user.id,
+        expiresAt: sql`now() + interval '5 minutes'`,
+      });
+      res.json({ mfaRequired: true, challenge });
+      return;
+    }
     res.json({
       csrf: await issueSession(db, res, env, cookie, user.id, "password"),
     });
   });
+  router.post(
+    "/login/second-factor",
+    databaseRateLimit(db, "second-factor", 20),
+    async (req, res) => {
+      if (!origins.includes(req.get("origin") ?? "")) {
+        res.status(403).json({ error: "Origin required" });
+        return;
+      }
+      const input = z
+        .strictObject({
+          challenge: z.string().min(20).max(100),
+          code: codeInput,
+        })
+        .parse(req.body);
+      const result = await transaction(db, async (c, tx) => {
+        const [challenge] = await tx
+          .select()
+          .from(schema.signInChallenges)
+          .where(liveChallenge(hash(input.challenge)))
+          .for("update");
+        if (!challenge) return { kind: "expired" as const };
+        const factor = await checkSecondFactor(
+          tx,
+          crypt,
+          challenge.userId,
+          input.code,
+        );
+        if (factor) {
+          await tx
+            .delete(schema.signInChallenges)
+            .where(eq(schema.signInChallenges.tokenHash, challenge.tokenHash));
+          return { kind: "ok" as const, userId: challenge.userId, factor };
+        }
+        await audit(c, challenge.userId, "auth.second_factor.failed");
+        if (challenge.attempts + 1 >= challengeAttempts) {
+          await tx
+            .delete(schema.signInChallenges)
+            .where(eq(schema.signInChallenges.tokenHash, challenge.tokenHash));
+          return { kind: "expired" as const };
+        }
+        await tx
+          .update(schema.signInChallenges)
+          .set({ attempts: challenge.attempts + 1 })
+          .where(eq(schema.signInChallenges.tokenHash, challenge.tokenHash));
+        return { kind: "invalid" as const };
+      });
+      if (result.kind === "expired") {
+        res
+          .status(401)
+          .json({ error: "Sign-in expired. Enter your password again." });
+        return;
+      }
+      if (result.kind === "invalid") {
+        res.status(401).json({ error: "That code is not valid. Try again." });
+        return;
+      }
+      res.json({
+        csrf: await issueSession(
+          db,
+          res,
+          env,
+          cookie,
+          result.userId,
+          "password",
+          result.factor,
+        ),
+      });
+    },
+  );
   const allowed = new Set(
     (env.ADMIN_GITHUB_IDS ?? "")
       .split(",")
@@ -269,8 +367,14 @@ export function sessionRoutes(
   cookie: SessionCookie,
 ): express.Router {
   const router = express.Router();
+  const crypt = cipher(env.COMMAND_ENCRYPTION_KEY);
+  const codeLimit = databaseRateLimit(db, "second-factor", 20);
   router.get("/auth/session", async (req, res) => {
     const session = res.locals.session;
+    const user = await db.orm.query.users.findFirst({
+      columns: { totpEnabledAt: true },
+      where: eq(schema.users.id, session.userId),
+    });
     const csrf = csrfToken(
       req.cookies[cookie.name],
       env.COMMAND_ENCRYPTION_KEY,
@@ -287,6 +391,7 @@ export function sessionRoutes(
       authenticatedAt: session.authenticatedAt,
       method: session.method,
       recentAuthSeconds: env.RECENT_AUTH_SECONDS,
+      twoStep: !!user?.totpEnabledAt,
     });
   });
   router.post(
@@ -294,10 +399,13 @@ export function sessionRoutes(
     databaseRateLimit(db, "reauth", 10),
     async (req, res) => {
       const input = z
-        .strictObject({ password: z.string().min(1).max(256) })
+        .strictObject({
+          password: z.string().min(1).max(256),
+          code: codeInput.optional(),
+        })
         .parse(req.body);
       const user = await db.orm.query.users.findFirst({
-        columns: { id: true, passwordHash: true },
+        columns: { id: true, passwordHash: true, totpEnabledAt: true },
         where: eq(schema.users.id, res.locals.session.userId),
       });
       if (
@@ -308,6 +416,27 @@ export function sessionRoutes(
           audit(c, res.locals.session.userId, "auth.reauthenticate.failed"),
         );
         throw new HttpError(401, "Password confirmation failed");
+      }
+      if (user.totpEnabledAt) {
+        const factor = input.code
+          ? await transaction(db, (_c, tx) =>
+              checkSecondFactor(tx, crypt, user.id, input.code!),
+            )
+          : null;
+        if (!factor) {
+          await transaction(db, (c) =>
+            audit(c, user.id, "auth.second_factor.failed", undefined, {
+              during: "reauthenticate",
+            }),
+          );
+          res.status(401).json({
+            error: input.code
+              ? "That code is not valid. Try again."
+              : "Enter the code from your authenticator app",
+            secondFactor: true,
+          });
+          return;
+        }
       }
       await transaction(db, async (c, tx) => {
         await tx
@@ -352,6 +481,124 @@ export function sessionRoutes(
       .orderBy(desc(schema.sessions.authenticatedAt));
     res.json({ items });
   });
+  router.get("/auth/two-step", async (_req, res) => {
+    const { userId } = res.locals.session;
+    const user = await db.orm.query.users.findFirst({
+      columns: { totpEnabledAt: true },
+      where: eq(schema.users.id, userId),
+    });
+    res.json({
+      enabled: !!user?.totpEnabledAt,
+      enabledAt: user?.totpEnabledAt ?? null,
+      recoveryCodesRemaining: user?.totpEnabledAt
+        ? await remainingRecoveryCodes(db.orm, userId)
+        : 0,
+    });
+  });
+  // Starting setup stores a pending secret; nothing changes for sign-in until it is confirmed.
+  router.post("/auth/two-step/setup", recentAuth(env), async (_req, res) => {
+    const { userId } = res.locals.session;
+    const user = await db.orm.query.users.findFirst({
+      columns: { email: true, totpEnabledAt: true },
+      where: eq(schema.users.id, userId),
+    });
+    if (!user) throw new HttpError(404, "Account not found");
+    if (user.totpEnabledAt)
+      throw conflict("Two-step sign-in is already on. Turn it off first.");
+    const secret = newSecret();
+    await db.orm
+      .update(schema.users)
+      .set({ totpPendingSecret: crypt.seal(secret) })
+      .where(eq(schema.users.id, userId));
+    res.json({ secret, uri: otpauthUri(secret, user.email) });
+  });
+  router.post(
+    "/auth/two-step/enable",
+    recentAuth(env),
+    codeLimit,
+    async (req, res) => {
+      const { userId, tokenHash } = res.locals.session;
+      const input = z.strictObject({ code: codeInput }).parse(req.body);
+      const codes = await transaction(db, async (c, tx) => {
+        const [user] = await tx
+          .select({
+            pending: schema.users.totpPendingSecret,
+            enabledAt: schema.users.totpEnabledAt,
+          })
+          .from(schema.users)
+          .where(eq(schema.users.id, userId))
+          .for("update");
+        if (user?.enabledAt) throw conflict("Two-step sign-in is already on");
+        if (!user?.pending)
+          throw new HttpError(400, "Start setup again to get a new key");
+        const step = verify(String(crypt.open(user.pending)), input.code, null);
+        if (step === null)
+          throw new HttpError(
+            400,
+            "That code is not valid. Check the time on your device and try again.",
+          );
+        await tx
+          .update(schema.users)
+          .set({
+            totpSecret: user.pending,
+            totpPendingSecret: null,
+            totpEnabledAt: sql`now()`,
+            totpLastStep: step,
+          })
+          .where(eq(schema.users.id, userId));
+        // Other browsers signed in with the password alone must sign in again.
+        await tx
+          .delete(schema.sessions)
+          .where(
+            and(
+              eq(schema.sessions.userId, userId),
+              sql`${schema.sessions.tokenHash} <> ${tokenHash}`,
+            ),
+          );
+        const codes = await replaceRecoveryCodes(tx, userId);
+        await audit(c, userId, "auth.two_step.enabled");
+        return codes;
+      });
+      res.json({ recoveryCodes: codes });
+    },
+  );
+  router.post(
+    "/auth/two-step/disable",
+    recentAuth(env),
+    codeLimit,
+    async (req, res) => {
+      const { userId } = res.locals.session;
+      const input = z.strictObject({ code: codeInput }).parse(req.body);
+      const done = await transaction(db, async (c, tx) => {
+        if (!(await checkSecondFactor(tx, crypt, userId, input.code)))
+          return false;
+        await clearSecondFactor(tx, userId);
+        await audit(c, userId, "auth.two_step.disabled");
+        return true;
+      });
+      if (!done) throw new HttpError(400, "That code is not valid. Try again.");
+      res.sendStatus(204);
+    },
+  );
+  router.post(
+    "/auth/two-step/recovery-codes",
+    recentAuth(env),
+    codeLimit,
+    async (req, res) => {
+      const { userId } = res.locals.session;
+      const input = z.strictObject({ code: codeInput }).parse(req.body);
+      const codes = await transaction(db, async (c, tx) => {
+        if (!(await checkSecondFactor(tx, crypt, userId, input.code)))
+          return null;
+        const codes = await replaceRecoveryCodes(tx, userId);
+        await audit(c, userId, "auth.two_step.recovery_codes_replaced");
+        return codes;
+      });
+      if (!codes)
+        throw new HttpError(400, "That code is not valid. Try again.");
+      res.json({ recoveryCodes: codes });
+    },
+  );
   router.post("/auth/revoke-sessions", recentAuth(env), async (_req, res) => {
     await transaction(db, async (c, tx) => {
       await tx

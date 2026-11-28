@@ -135,6 +135,9 @@ export async function maintain(db: DB) {
     .delete(t.serverCredentials)
     .where(expired(t.serverCredentials.expiresAt));
   await db.orm.delete(t.oauthStates).where(expired(t.oauthStates.expiresAt));
+  await db.orm
+    .delete(t.signInChallenges)
+    .where(expired(t.signInChallenges.expiresAt));
   await db.orm.delete(t.sessions).where(expired(t.sessions.expiresAt));
   await db.orm
     .delete(t.serverEnrollmentTokens)

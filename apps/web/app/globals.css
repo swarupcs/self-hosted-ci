@@ -989,6 +989,31 @@ kbd {
   padding: 1px 5px;
 }
 
+/* Two-step sign-in */
+.qr {
+  display: block;
+  margin: 14px 0;
+  border-radius: 10px;
+  background: #fff;
+  padding: 6px;
+}
+.recovery-codes {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 16px;
+  padding: 16px 16px 16px 36px;
+  margin: 14px 0;
+  background: var(--sunken);
+  border: 1px dashed var(--gold);
+  border-radius: 10px;
+  font-variant-numeric: tabular-nums;
+}
+.login-card > button {
+  width: 100%;
+  justify-content: center;
+  margin-bottom: 18px;
+}
+
 /* Detail pages */
 .tablist {
   display: flex;

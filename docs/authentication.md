@@ -8,6 +8,21 @@ Single administrator, no public registration. Initialize once by piping an 11–
 $p = Read-Host -AsSecureString "New password"; [System.Net.NetworkCredential]::new("", $p).Password | pnpm reset-admin-password you@example.com; Remove-Variable p
 ```
 
+## Two-step sign-in
+
+Turn it on in **Settings → Two-step sign-in**: scan the QR code with an authenticator app (or type the key), enter the 6-digit code, then save the 10 recovery codes, which are shown only once. Turning it on signs out every other browser.
+
+- With it on, password sign-in and identity confirmation also need a code from the app or an unused recovery code. Sign-in with GitHub is not affected; it relies on your GitHub account's own two-step settings.
+- Codes follow RFC 6238 (SHA-1, 30 seconds, 6 digits) and allow one step of clock drift. Each code and each recovery code is accepted once, enforced by a conditional database update.
+- After the password, the browser receives a five-minute single-use challenge, not a session. Five wrong codes end it; code attempts are rate limited and failures are audited as `auth.second_factor.failed`.
+- The authenticator secret is sealed with `COMMAND_ENCRYPTION_KEY`; changing that key turns codes off in practice, so keep it stable. Recovery codes are stored as SHA-256 hashes.
+- **New recovery codes** and **Turn off** each need a current code or a recovery code.
+- Lost the authenticator and every recovery code? With shell and database access, run `pnpm reset-admin-two-step you@example.com`. It turns two-step sign-in off, ends all sessions and writes `auth.two_step.reset` to the audit log. Then sign in with the password and set it up again.
+
+Migration `0001_two_step_sign_in` adds the columns and tables. It only adds, so the previous API keeps working while it is applied.
+
+## Sessions and security
+
 - Passwords use salted scrypt. Sessions are random 32-byte tokens stored as SHA-256 hashes, 12-hour expiry, `HttpOnly`; `Secure` and `__Host-` prefix in production. CSRF tokens are HMAC-bound to the session; mutations require an allowlisted `Origin` and `X-CSRF-Token`.
 - Login, re-authentication, OAuth and enrollment are rate limited in PostgreSQL, so limits hold across API replicas. Failed logins are audited without storing the address. Set `trust proxy` correctly (production trusts one proxy hop) so limits use the client address.
 - **Recent authentication**: revoking or decommissioning servers, rotating agent credentials, forced cutovers, agent upgrades, terminating runners, revoking all sessions and bulk trust changes require a sign-in within `RECENT_AUTH_SECONDS` (default 600). The dashboard prompts for the password and retries automatically.

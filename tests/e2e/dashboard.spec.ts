@@ -10,6 +10,7 @@ import { createApp } from "../../apps/api/src/app.js";
 import { passwordHash, cipher } from "../../apps/api/src/crypto.js";
 import { Scheduler } from "../../apps/api/src/scheduler.js";
 import type { GitHub } from "../../src/github/github.client.js";
+import { code, timeStep } from "../../apps/api/src/totp.js";
 test.describe("dashboard with real isolated PostgreSQL API", () => {
   test.skip(
     !process.env.TEST_DATABASE_URL,
@@ -312,5 +313,79 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
     await expect(branches).toHaveValue("main, release");
     await dialog.getByRole("button", { name: "Cancel" }).click();
     await expect(dialog).toBeHidden();
+  });
+
+  test("sets up two-step sign-in and signs in with a recovery code", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1280, height: 900 });
+    const signInWithPassword = async () => {
+      await page
+        .getByLabel("Email", { exact: true })
+        .fill("browser@example.com");
+      await page
+        .getByLabel("Password", { exact: true })
+        .fill("browser-test-password-only");
+      await page.getByRole("button", { name: "Sign in", exact: true }).click();
+    };
+    await page.goto("/settings");
+    const email = page.getByLabel("Email", { exact: true });
+    await email
+      .or(page.getByRole("heading", { name: "Settings", exact: true }))
+      .first()
+      .waitFor();
+    if (await email.isVisible()) await signInWithPassword();
+    await page.getByRole("button", { name: "Set up two-step sign-in" }).click();
+    const dialog = page.getByRole("dialog");
+    await expect(
+      dialog.getByRole("img", { name: "QR code for your authenticator app" }),
+    ).toBeVisible();
+    const secret = (await dialog.locator("code.secret").innerText()).replace(
+      /s/g,
+      "",
+    );
+    await dialog
+      .getByLabel("Code from your app")
+      .fill(code(secret, timeStep()));
+    await dialog.getByRole("button", { name: "Turn on" }).click();
+    await expect(
+      dialog.getByRole("heading", { name: "Save your recovery codes" }),
+    ).toBeVisible();
+    const recovery = await dialog
+      .getByRole("list", { name: "Recovery codes" })
+      .locator("code")
+      .allInnerTexts();
+    expect(recovery).toHaveLength(10);
+    await dialog.getByRole("button", { name: "I saved them" }).click();
+    await expect(page.getByText("10 of 10 recovery codes left.")).toBeVisible();
+
+    await page.getByRole("button", { name: "Sign out" }).click();
+    await signInWithPassword();
+    await expect(
+      page.getByRole("heading", { name: "Two-step sign-in", exact: true }),
+    ).toBeVisible();
+    await page.getByLabel("Authentication code").fill("000000");
+    await page.getByRole("button", { name: "Verify" }).click();
+    await expect(page.getByText("That code is not valid")).toBeVisible();
+    await page.getByLabel("Authentication code").fill(recovery[0]!);
+    await page.getByRole("button", { name: "Verify" }).click();
+    await expect(
+      page.getByRole("heading", { name: "Settings", exact: true }),
+    ).toBeVisible();
+    await expect(page.getByText("9 of 10 recovery codes left.")).toBeVisible();
+
+    // Turn it off again so the account is left as it was.
+    await page.getByRole("button", { name: "Turn off" }).click();
+    await page
+      .getByRole("dialog")
+      .getByLabel("Authentication code")
+      .fill(recovery[1]!);
+    await page
+      .getByRole("dialog")
+      .getByRole("button", { name: "Confirm" })
+      .click();
+    await expect(
+      page.getByRole("button", { name: "Set up two-step sign-in" }),
+    ).toBeVisible();
   });
 });

@@ -10,6 +10,7 @@ import {
   Loading,
   timeAgo,
 } from "../ui";
+import { TwoStep } from "./two-step";
 
 export function Settings() {
   const q = useQuery({
@@ -84,6 +85,7 @@ export function Settings() {
           submit={(v) => request("settings/retention", "PATCH", v)}
         />
       </article>
+      <TwoStep />
       <article className="panel">
         <h2>Sessions</h2>
         <ul className="list">

@@ -52,7 +52,7 @@ import {
   ClipboardList,
 } from "lucide-react";
 import { toast, Toaster } from "sonner";
-import { api, onReauthenticate, request, setCsrf } from "../lib/api";
+import { api, ApiError, onReauthenticate, request, setCsrf } from "../lib/api";
 import {
   Badge,
   Confirm,
@@ -178,6 +178,10 @@ function Login({ onLogin }: { onLogin: () => void }) {
     retry: false,
   });
   const [error, setError] = useState<string | null>(null);
+  // Set when the password was accepted and an authenticator code is still needed.
+  const [challenge, setChallenge] = useState<string | null>(null),
+    [code, setCode] = useState(""),
+    [verifying, setVerifying] = useState(false);
   useEffect(() => {
     const code = new URLSearchParams(window.location.search).get("login");
     if (code) setError(loginErrors[code] ?? "Sign-in failed.");
@@ -215,66 +219,142 @@ function Login({ onLogin }: { onLogin: () => void }) {
         </ul>
       </section>
       <div className="login-panel">
-        <div className="login-card">
-          <h2>Welcome back</h2>
-          <p className="muted">Sign in to manage private CI workloads.</p>
-          {error && (
-            <p className="notice error" role="alert">
-              {error}
+        {challenge ? (
+          <div className="login-card">
+            <h2>Two-step sign-in</h2>
+            <p className="muted">
+              Enter the 6-digit code from your authenticator app, or one of your
+              recovery codes.
             </p>
-          )}
-          <form
-            onSubmit={form.handleSubmit(async (values) => {
-              try {
-                const v = await request("auth/login", "POST", values);
-                setCsrf(v.csrf);
-                onLogin();
-              } catch (e) {
-                toast.error((e as Error).message);
-              }
-            })}
-          >
-            <label>
-              Email
-              <input
-                type="email"
-                autoComplete="username"
-                {...form.register("email")}
-                required
-              />
-            </label>
-            <label>
-              Password
-              <input
-                type="password"
-                autoComplete="current-password"
-                {...form.register("password")}
-                required
-              />
-            </label>
-            <button className="primary" disabled={form.formState.isSubmitting}>
-              Sign in
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                setVerifying(true);
+                try {
+                  const v = await request("auth/login/second-factor", "POST", {
+                    challenge,
+                    code,
+                  });
+                  setCsrf(v.csrf);
+                  onLogin();
+                } catch (e) {
+                  const message = (e as Error).message;
+                  toast.error(message);
+                  setCode("");
+                  if (/expired/i.test(message)) setChallenge(null);
+                } finally {
+                  setVerifying(false);
+                }
+              }}
+            >
+              <label>
+                Authentication code
+                <input
+                  value={code}
+                  onChange={(e) => setCode(e.target.value)}
+                  autoComplete="one-time-code"
+                  autoFocus
+                  spellCheck={false}
+                  maxLength={32}
+                  required
+                />
+              </label>
+              <button className="primary" disabled={verifying}>
+                Verify
+              </button>
+            </form>
+            <button
+              type="button"
+              onClick={() => {
+                setChallenge(null);
+                setCode("");
+              }}
+            >
+              Back to password
             </button>
-          </form>
-          {providers.data?.github && (
-            <a className="button" href={api + "/api/v1/auth/github/start"}>
-              Sign in with GitHub
-            </a>
-          )}
-          <p className="muted">
-            Accounts are initialized with the administrator setup CLI. Public
-            registration is disabled.
-          </p>
-        </div>
+            <p className="muted">
+              Lost your authenticator and recovery codes? Run{" "}
+              <code>pnpm reset-admin-two-step</code> on the server.
+            </p>
+          </div>
+        ) : (
+          <div className="login-card">
+            <h2>Welcome back</h2>
+            <p className="muted">Sign in to manage private CI workloads.</p>
+            {error && (
+              <p className="notice error" role="alert">
+                {error}
+              </p>
+            )}
+            <form
+              onSubmit={form.handleSubmit(async (values) => {
+                try {
+                  const v = await request("auth/login", "POST", values);
+                  if (v.mfaRequired) {
+                    setChallenge(v.challenge);
+                    return;
+                  }
+                  setCsrf(v.csrf);
+                  onLogin();
+                } catch (e) {
+                  toast.error((e as Error).message);
+                }
+              })}
+            >
+              <label>
+                Email
+                <input
+                  type="email"
+                  autoComplete="username"
+                  {...form.register("email")}
+                  required
+                />
+              </label>
+              <label>
+                Password
+                <input
+                  type="password"
+                  autoComplete="current-password"
+                  {...form.register("password")}
+                  required
+                />
+              </label>
+              <button
+                className="primary"
+                disabled={form.formState.isSubmitting}
+              >
+                Sign in
+              </button>
+            </form>
+            {providers.data?.github && (
+              <a className="button" href={api + "/api/v1/auth/github/start"}>
+                Sign in with GitHub
+              </a>
+            )}
+            <p className="muted">
+              Accounts are initialized with the administrator setup CLI. Public
+              registration is disabled.
+            </p>
+          </div>
+        )}
       </div>
     </main>
   );
 }
 /** Confirms identity before sensitive operations, then retries the original request. */
-function Reauthenticate({ method }: { method: string }) {
+function Reauthenticate({
+  method,
+  twoStep,
+}: {
+  method: string;
+  twoStep: boolean;
+}) {
   const [open, setOpen] = useState(false),
     [password, setPassword] = useState(""),
-    [busy, setBusy] = useState(false);
+    [code, setCode] = useState(""),
+    [busy, setBusy] = useState(false),
+    // Also true when the server asks for a code, for example after setup in this session.
+    [needsCode, setNeedsCode] = useState(twoStep);
   const resolver = useRef<((ok: boolean) => void) | null>(null);
   useEffect(() => {
     onReauthenticate(
@@ -282,6 +362,7 @@ function Reauthenticate({ method }: { method: string }) {
         new Promise<boolean>((resolve) => {
           resolver.current = resolve;
           setPassword("");
+          setCode("");
           setOpen(true);
         }),
     );
@@ -315,9 +396,15 @@ function Reauthenticate({ method }: { method: string }) {
                 e.preventDefault();
                 setBusy(true);
                 try {
-                  await request("auth/reauthenticate", "POST", { password });
+                  await request(
+                    "auth/reauthenticate",
+                    "POST",
+                    needsCode || twoStep ? { password, code } : { password },
+                  );
                   finish(true);
                 } catch (error) {
+                  if ((error as ApiError).body?.secondFactor)
+                    setNeedsCode(true);
                   toast.error((error as Error).message);
                 } finally {
                   setBusy(false);
@@ -334,6 +421,19 @@ function Reauthenticate({ method }: { method: string }) {
                   required
                 />
               </label>
+              {(needsCode || twoStep) && (
+                <label>
+                  Authentication code
+                  <input
+                    value={code}
+                    onChange={(e) => setCode(e.target.value)}
+                    autoComplete="one-time-code"
+                    spellCheck={false}
+                    maxLength={32}
+                    required
+                  />
+                </label>
+              )}
               <div className="actions">
                 <button type="button" onClick={() => finish(false)}>
                   Cancel
@@ -1192,7 +1292,7 @@ function Shell({ section, id }: { section: string; id?: string }) {
           <span>PostgreSQL backed · Outbound worker protocol v1</span>
         </footer>
       </div>
-      <Reauthenticate method={session.method} />
+      <Reauthenticate method={session.method} twoStep={!!session.twoStep} />
     </div>
   );
 }

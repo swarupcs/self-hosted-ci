@@ -33,6 +33,7 @@
     "agent:enroll": "pnpm --filter @self-hosted-ci/agent enroll:local",
     "setup-admin": "pnpm --filter @self-hosted-ci/api setup-admin",
     "reset-admin-password": "pnpm --filter @self-hosted-ci/api reset-admin-password",
+    "reset-admin-two-step": "pnpm --filter @self-hosted-ci/api reset-admin-two-step",
     "seed:profiles": "pnpm --filter @self-hosted-ci/api seed:profiles",
     "db:migrate": "pnpm --filter @self-hosted-ci/database migrate",
     "db:migrate:local": "pnpm --filter @self-hosted-ci/database migrate:local",
@@ -42,7 +43,7 @@
     "db:check": "pnpm --filter @self-hosted-ci/database check",
     "db:drift": "pnpm --filter @self-hosted-ci/database drift",
     "db:studio": "pnpm --filter @self-hosted-ci/database studio",
-    "test:postgres": "vitest run tests/distributed/postgres.test.ts tests/distributed/schema.test.ts tests/distributed/database.test.ts tests/distributed/profile-seed.test.ts",
+    "test:postgres": "vitest run tests/distributed/postgres.test.ts tests/distributed/schema.test.ts tests/distributed/database.test.ts tests/distributed/profile-seed.test.ts tests/distributed/two-step.test.ts",
     "test:e2e": "pnpm --filter @self-hosted-ci/web exec playwright test --config ../../playwright.config.ts"
   },
   "dependencies": {
