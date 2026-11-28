@@ -162,3 +162,23 @@ it("validates the installation owner and required runner permissions", async () 
   administration = "read";
   await expect(github.checkInstallation()).rejects.toThrow("permissions");
 });
+
+it("backs off secondary throttles without a retry header", async () => {
+  const github = new GitHub(
+    config(),
+    api(
+      () =>
+        new Response('{"message":"You have exceeded a secondary rate limit"}', {
+          status: 403,
+          headers: {
+            "content-type": "application/json",
+            "x-ratelimit-remaining": "4096",
+          },
+        }),
+    ),
+  );
+  await expect(
+    github.api.request("GET /installation/repositories"),
+  ).rejects.toThrow("403");
+  expect(github.blockedUntil).toBeGreaterThan(Date.now());
+});
