@@ -122,7 +122,7 @@ export class Docker {
       "no-new-privileges:true",
       "--read-only",
       "--tmpfs",
-      `/runner:rw,nosuid,nodev,uid=1000,gid=1000,size=${r.diskGb}g`,
+      `/runner:rw,exec,nosuid,nodev,uid=1000,gid=1000,size=${r.diskGb}g`,
       "--tmpfs",
       "/tmp:rw,nosuid,nodev,noexec,size=256m",
       "--shm-size",
