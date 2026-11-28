@@ -45,13 +45,13 @@ export default function Chart({
       <ResponsiveContainer width="100%" height={260}>
         {kind === "bar" ? (
           <BarChart data={data}>
-            <CartesianGrid strokeDasharray="3 3" opacity={0.3} />
+            <CartesianGrid vertical={false} />
             <XAxis dataKey={x} tickFormatter={tick} />
             <YAxis allowDecimals={false} unit={unit} />
             <Tooltip
               labelFormatter={(v) => new Date(String(v)).toLocaleString()}
             />
-            <Legend />
+            <Legend iconType="circle" iconSize={8} />
             {series.map((s) => (
               <Bar
                 key={s.key}
@@ -59,25 +59,27 @@ export default function Chart({
                 name={s.name}
                 fill={s.color}
                 stackId={stacked ? "a" : undefined}
-                radius={stacked ? 0 : [4, 4, 0, 0]}
+                radius={stacked ? 0 : [5, 5, 0, 0]}
+                maxBarSize={34}
               />
             ))}
           </BarChart>
         ) : (
           <LineChart data={data}>
-            <CartesianGrid strokeDasharray="3 3" opacity={0.3} />
+            <CartesianGrid vertical={false} />
             <XAxis dataKey={x} tickFormatter={tick} />
             <YAxis unit={unit} />
             <Tooltip
               labelFormatter={(v) => new Date(String(v)).toLocaleString()}
             />
-            <Legend />
+            <Legend iconType="circle" iconSize={8} />
             {series.map((s) => (
               <Line
                 key={s.key}
                 dataKey={s.key}
                 name={s.name}
                 stroke={s.color}
+                strokeWidth={2}
                 dot={false}
                 type="monotone"
                 connectNulls={false}

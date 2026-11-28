@@ -111,9 +111,9 @@ export function Overview() {
               stacked
               data={d.charts.jobs}
               series={[
-                { key: "success", name: "Success", color: "#22c55e" },
-                { key: "failure", name: "Failure", color: "#ef4444" },
-                { key: "other", name: "Other", color: "#a3a3a3" },
+                { key: "success", name: "Success", color: "var(--chart-ok)" },
+                { key: "failure", name: "Failure", color: "var(--chart-bad)" },
+                { key: "other", name: "Other", color: "var(--chart-other)" },
               ]}
             />
           ) : (
@@ -131,8 +131,8 @@ export function Overview() {
               label="Average CPU and memory utilization"
               data={d.charts.utilization}
               series={[
-                { key: "cpu", name: "CPU", color: "#60a5fa" },
-                { key: "memory", name: "Memory", color: "#34d399" },
+                { key: "cpu", name: "CPU", color: "var(--chart-1)" },
+                { key: "memory", name: "Memory", color: "var(--chart-2)" },
               ]}
             />
           ) : (

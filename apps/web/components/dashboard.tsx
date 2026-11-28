@@ -35,10 +35,20 @@ import {
   RefreshCw,
   Terminal,
   Box,
-  Clock,
   Database,
   X,
   Bell,
+  Workflow,
+  History,
+  ListChecks,
+  Boxes,
+  CalendarClock,
+  SlidersHorizontal,
+  Layers,
+  Gauge,
+  ScrollText,
+  BarChart3,
+  ClipboardList,
 } from "lucide-react";
 import { toast, Toaster } from "sonner";
 import { api, onReauthenticate, request, setCsrf } from "../lib/api";
@@ -68,28 +78,28 @@ const groups: { label: string; items: [string, string, LucideIcon][] }[] = [
     label: "GitHub",
     items: [
       ["repositories", "Repositories", GitBranch],
-      ["workflows", "Workflows", GitBranch],
-      ["runs", "Workflow runs", Clock],
-      ["jobs", "Jobs", Terminal],
+      ["workflows", "Workflows", Workflow],
+      ["runs", "Workflow runs", History],
+      ["jobs", "Jobs", ListChecks],
     ],
   },
   {
     label: "Infrastructure",
     items: [
       ["servers", "Servers", Server],
-      ["runners", "Runners", Box],
-      ["scheduling", "Scheduling", Clock],
-      ["profiles", "Runner profiles", Box],
-      ["images", "Runner images", Box],
+      ["runners", "Runners", Boxes],
+      ["scheduling", "Scheduling", CalendarClock],
+      ["profiles", "Runner profiles", SlidersHorizontal],
+      ["images", "Runner images", Layers],
     ],
   },
   {
     label: "Monitoring",
     items: [
       ["activity", "Live activity", Activity],
-      ["metrics", "Metrics", Activity],
-      ["logs", "Logs", Terminal],
-      ["analytics", "Analytics", Activity],
+      ["metrics", "Metrics", Gauge],
+      ["logs", "Logs", ScrollText],
+      ["analytics", "Analytics", BarChart3],
     ],
   },
   {
@@ -97,7 +107,7 @@ const groups: { label: string; items: [string, string, LucideIcon][] }[] = [
     items: [
       ["security", "Security", Shield],
       ["backups", "Backups", Database],
-      ["audit", "Audit logs", Clock],
+      ["audit", "Audit logs", ClipboardList],
       ["settings", "Settings", SettingsIcon],
     ],
   },
@@ -164,63 +174,88 @@ function Login({ onLogin }: { onLogin: () => void }) {
   }, []);
   return (
     <main className="login">
-      <div className="login-card">
+      <section className="login-art">
         <div className="brand">
-          <Terminal /> Self-Hosted CI
+          <span className="brand-icon">
+            <Terminal size={20} />
+          </span>
+          Self-Hosted CI
         </div>
-        <h1>
-          Your infrastructure.
-          <br />
-          One control plane.
-        </h1>
-        <p className="muted">Sign in to manage private CI workloads.</p>
-        {error && (
-          <p className="notice error" role="alert">
-            {error}
+        <div>
+          <h1>
+            Your infrastructure.
+            <br />
+            One control plane.
+          </h1>
+          <p>
+            Run private GitHub Actions workloads on servers you own, and see
+            every job, runner and decision in one place.
           </p>
-        )}
-        <form
-          onSubmit={form.handleSubmit(async (values) => {
-            try {
-              const v = await request("auth/login", "POST", values);
-              setCsrf(v.csrf);
-              onLogin();
-            } catch (e) {
-              toast.error((e as Error).message);
-            }
-          })}
-        >
-          <label>
-            Email
-            <input
-              type="email"
-              autoComplete="username"
-              {...form.register("email")}
-              required
-            />
-          </label>
-          <label>
-            Password
-            <input
-              type="password"
-              autoComplete="current-password"
-              {...form.register("password")}
-              required
-            />
-          </label>
-          <button className="primary" disabled={form.formState.isSubmitting}>
-            Sign in
-          </button>
-        </form>
-        {providers.data?.github && (
-          <a className="button" href={api + "/api/v1/auth/github/start"}>
-            Sign in with GitHub
-          </a>
-        )}
-        <p className="muted">
-          Accounts are initialized with the administrator setup CLI. Public
-          registration is disabled.
-        </p>
+        </div>
+        <ul>
+          <li>
+            <Box size={17} /> A fresh, single-use runner for every job
+          </li>
+          <li>
+            <Server size={17} /> Workers connect outbound, with no open ports
+          </li>
+          <li>
+            <Shield size={17} /> Trusted repositories only, with an audit trail
+          </li>
+        </ul>
+      </section>
+      <div className="login-panel">
+        <div className="login-card">
+          <h2>Welcome back</h2>
+          <p className="muted">Sign in to manage private CI workloads.</p>
+          {error && (
+            <p className="notice error" role="alert">
+              {error}
+            </p>
+          )}
+          <form
+            onSubmit={form.handleSubmit(async (values) => {
+              try {
+                const v = await request("auth/login", "POST", values);
+                setCsrf(v.csrf);
+                onLogin();
+              } catch (e) {
+                toast.error((e as Error).message);
+              }
+            })}
+          >
+            <label>
+              Email
+              <input
+                type="email"
+                autoComplete="username"
+                {...form.register("email")}
+                required
+              />
+            </label>
+            <label>
+              Password
+              <input
+                type="password"
+                autoComplete="current-password"
+                {...form.register("password")}
+                required
+              />
+            </label>
+            <button className="primary" disabled={form.formState.isSubmitting}>
+              Sign in
+            </button>
+          </form>
+          {providers.data?.github && (
+            <a className="button" href={api + "/api/v1/auth/github/start"}>
+              Sign in with GitHub
+            </a>
+          )}
+          <p className="muted">
+            Accounts are initialized with the administrator setup CLI. Public
+            registration is disabled.
+          </p>
+        </div>
       </div>
     </main>
   );
@@ -922,7 +957,7 @@ function Notifications() {
 function Shell({ section, id }: { section: string; id?: string }) {
   const [session, setSession] = useState<any | null | false>(null),
     [menu, setMenu] = useState(false),
-    [dark, setDark] = useState(true),
+    [dark, setDark] = useState<boolean | null>(null),
     [live, setLive] = useState(false);
   const client = useQueryClient();
   useEffect(() => {
@@ -946,20 +981,17 @@ function Shell({ section, id }: { section: string; id?: string }) {
     void load();
     let theme: string | null = null;
     try {
-      theme = localStorage.getItem("theme");
+      theme = localStorage.getItem("ci-theme");
     } catch {
       /* storage may be unavailable */
     }
-    setDark(
-      theme
-        ? theme !== "light"
-        : !window.matchMedia?.("(prefers-color-scheme: light)").matches,
-    );
+    setDark(theme === "dark");
   }, []);
   useEffect(() => {
+    if (dark === null) return;
     document.documentElement.dataset.theme = dark ? "dark" : "light";
     try {
-      localStorage.setItem("theme", dark ? "dark" : "light");
+      localStorage.setItem("ci-theme", dark ? "dark" : "light");
     } catch {
       /* storage may be unavailable */
     }
@@ -999,7 +1031,7 @@ function Shell({ section, id }: { section: string; id?: string }) {
     current = all.find((i) => i[0] === section);
   if (session === null)
     return (
-      <main className="login">
+      <main className="session-check">
         <p>Checking session…</p>
       </main>
     );
@@ -1039,7 +1071,7 @@ function Shell({ section, id }: { section: string; id?: string }) {
                   key={key}
                   href={"/" + key}
                 >
-                  <Icon size={18} />
+                  <Icon size={17} />
                   {label}
                 </Link>
               ))}
@@ -1147,7 +1179,7 @@ export function Dashboard({ section, id }: { section: string; id?: string }) {
   return (
     <QueryClientProvider client={client}>
       <Shell section={section} id={id} />
-      <Toaster richColors position="bottom-right" />
+      <Toaster position="bottom-right" />
     </QueryClientProvider>
   );
 }

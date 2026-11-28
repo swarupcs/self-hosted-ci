@@ -133,9 +133,13 @@ function AnalyticsBody({ d }: { d: any }) {
               label="Job outcomes over time"
               data={d.series}
               series={[
-                { key: "success", name: "Success", color: "#22c55e" },
-                { key: "failure", name: "Failure", color: "#ef4444" },
-                { key: "cancelled", name: "Cancelled", color: "#a3a3a3" },
+                { key: "success", name: "Success", color: "var(--chart-ok)" },
+                { key: "failure", name: "Failure", color: "var(--chart-bad)" },
+                {
+                  key: "cancelled",
+                  name: "Cancelled",
+                  color: "var(--chart-other)",
+                },
               ]}
             />
           ) : (
@@ -151,8 +155,16 @@ function AnalyticsBody({ d }: { d: any }) {
               label="Average execution and queue seconds"
               data={d.series}
               series={[
-                { key: "avg_seconds", name: "Execution", color: "#60a5fa" },
-                { key: "queue_seconds", name: "Queue wait", color: "#f59e0b" },
+                {
+                  key: "avg_seconds",
+                  name: "Execution",
+                  color: "var(--chart-1)",
+                },
+                {
+                  key: "queue_seconds",
+                  name: "Queue wait",
+                  color: "var(--chart-2)",
+                },
               ]}
             />
           ) : (
@@ -169,8 +181,8 @@ function AnalyticsBody({ d }: { d: any }) {
             label="Average CPU and memory"
             data={d.utilization}
             series={[
-              { key: "cpu", name: "CPU", color: "#60a5fa" },
-              { key: "memory", name: "Memory", color: "#34d399" },
+              { key: "cpu", name: "CPU", color: "var(--chart-1)" },
+              { key: "memory", name: "Memory", color: "var(--chart-2)" },
             ]}
           />
         ) : (
@@ -518,8 +530,8 @@ export function Metrics() {
           label="CPU and memory utilization"
           data={q.data.items}
           series={[
-            { key: "cpu", name: "CPU", color: "#60a5fa" },
-            { key: "memory", name: "Memory", color: "#34d399" },
+            { key: "cpu", name: "CPU", color: "var(--chart-1)" },
+            { key: "memory", name: "Memory", color: "var(--chart-2)" },
           ]}
         />
       ) : (

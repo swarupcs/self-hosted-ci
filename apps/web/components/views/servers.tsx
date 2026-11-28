@@ -653,8 +653,8 @@ export function ServerDetail({ id }: { id: string }) {
                   label="CPU and memory utilization"
                   data={metrics.data.items}
                   series={[
-                    { key: "cpu", name: "CPU", color: "#60a5fa" },
-                    { key: "memory", name: "Memory", color: "#34d399" },
+                    { key: "cpu", name: "CPU", color: "var(--chart-1)" },
+                    { key: "memory", name: "Memory", color: "var(--chart-2)" },
                   ]}
                 />
               ) : (
