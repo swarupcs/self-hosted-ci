@@ -18,3 +18,18 @@ Existing light, Node, Express, Next.js, Playwright and monorepo profiles remain 
 Replace the image placeholder with a real reviewed digest. The backend validates digest syntax. The worker must have the identical image/profile locally approved, and the broker verifies actual Linux/native architecture, user 1000:1000 and absence of image-declared volumes. Central configuration cannot replace broker enforcement. A profile update currently requires a reviewed local YAML change and controlled broker/agent upgrade; dashboard-to-broker configuration promotion is not yet implemented.
 
 Workspaces retain the existing bounded tmpfs strategy. Workspace writes and browser downloads count toward memory. `diskGb` is a conservative scheduling reservation, not a writable overlay disk quota. `workspace_mb` must leave 25% of memory available. Do not create shared writable caches. Keep GitHub cache keys architecture-, runtime- and lockfile-aware.
+
+## Seeding the reviewed AMD64 profiles
+
+The scheduler only uses profiles stored in the database. A worker can verify an image locally while the switch preview still reports "No approved runner profiles", because the two lists are separate. `pnpm seed:profiles` adds the reviewed AMD64 profiles from `config/config.example.yaml` (`monorepo`, `node`, `playwright`, and `light`, `express`, `nextjs` when the worker approves them). It reads `DATABASE_URL` from `apps/api/.env`.
+
+1. Copy only the `profiles:` block from the worker's `/etc/self-hosted-ci/config.yaml` into a local file outside the repository.
+2. Dry run (writes nothing):
+
+   ```bash
+   pnpm seed:profiles --worker-config /path/to/worker-profiles.yaml --server <enrolled server name>
+   ```
+
+3. Apply with `--apply` added. Applying requires both options.
+
+A profile is inserted, approved, only when the worker's local profile has the same image, memory and disk, and CPU and timeout at or above the seed values, and when the named server reports the image as verified. Existing rows are never changed: a matching row is preserved, and a row that differs in image, resources, timeout or approval is reported as a conflict for review. Inserts run in one transaction and are audited as `profile.seeded`; reruns insert nothing. The command exits with status 2 when a required profile is skipped or conflicted.
