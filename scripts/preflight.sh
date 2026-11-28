@@ -1,5 +1,6 @@
 #!/bin/bash
 set -euo pipefail
+export PATH=/opt/self-hosted-ci-tools/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 [[ $EUID == 0 ]] || { echo 'Run as root'; exit 1; }
 # shellcheck source=/dev/null
 . /etc/os-release
@@ -25,11 +26,11 @@ case "${1:-}" in
     find /etc/apt -maxdepth 2 -type f -exec grep -l 'download.docker.com' {} + 2>/dev/null || true
     ;;
   --reuse-existing-runtime)
-    for binary in docker node pnpm nft jq python3 age sqlite3 loginctl runuser; do
-      command -v "$binary" >/dev/null || { echo "Missing prerequisite: $binary. Reuse mode leaves system packages untouched." >&2; exit 1; }
+    for binary in docker node pnpm nft jq python3 age sqlite3 loginctl runuser ip; do
+      command -v "$binary" >/dev/null || { echo "Missing prerequisite: $binary. Bootstrap could not safely provision it. Review the package plan." >&2; exit 1; }
     done
-    [[ "$(node -p 'process.versions.node.split(".")[0]')" == 24 && "$(pnpm --version)" == 10.* ]] ||
-      { echo 'Reuse mode requires Node 24 and pnpm 10' >&2; exit 1; }
+    [[ "$(node -p 'process.versions.node.split(".")[0]')" == 24 && "$(pnpm --version)" == 10.28.1 ]] ||
+      { echo 'Reuse mode requires Node 24 and pnpm 10.28.1' >&2; exit 1; }
     for identity in ci-manager ci-runtime; do
       id -nG "$identity" | tr ' ' '\n' | grep -qx ci-broker ||
         { echo "$identity must belong to ci-broker" >&2; exit 1; }

@@ -24,6 +24,4 @@ jobs:
       - run: pnpm test
       - run: pnpm build
       - if: runner.os == 'Linux'
-        run: |
-          for f in scripts/*.sh runner-images/base/entrypoint.sh; do bash -n "$f"; done
-          shellcheck scripts/*.sh runner-images/base/entrypoint.sh
+        run: bash scripts/check-shell.sh

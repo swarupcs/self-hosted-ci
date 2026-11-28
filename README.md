@@ -28,7 +28,6 @@ sudo env \
   GITHUB_APP_ID=123456 \
   GITHUB_KEY_FILE=/secure/github-app.pem \
   PROBE_IMAGE=ghcr.io/swarupcs/self-hosted-ci/node@sha256:417435a7d0ac95ae45d843738b777f423fdb4f866f6f7fc099aeda1e94327bcd \
-  NODE_VERSION=24.x.y NODE_SHA256=YOUR_NATIVE_ARCHIVE_SHA256 \
   bash scripts/bootstrap.sh --fresh-install
 
 sudo -u ci-manager self-hosted-ci doctor
