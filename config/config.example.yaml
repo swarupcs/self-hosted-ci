@@ -11,18 +11,18 @@ repositories:
   # Explicit opt-in after reviewing every workflow and collaborator.
   trusted: []
 scheduler:
-  maximum: 3
+  maximum: 1
   max_jobs_per_repository: 1
   low_resource: auto
   idle_timeout_seconds: 300
   startup_timeout_seconds: 120
   max_attempts: 3
 resources:
-  reserve_cpu: 0.5
-  reserve_memory_mb: 1536
-  minimum_free_disk_gb: 15
-  max_cpu_percent: 90
-  max_memory_percent: 85
+  reserve_cpu: 2
+  reserve_memory_mb: 6144
+  minimum_free_disk_gb: 20
+  max_cpu_percent: 75
+  max_memory_percent: 80
 polling:
   active_seconds: 30
   idle_seconds: 300
@@ -32,7 +32,7 @@ security:
   allowed_events: [push, workflow_dispatch]
 runtime:
   socket: /run/self-hosted-ci-runtime/broker.sock
-  docker_host: unix:///run/user/1001/docker.sock
+  docker_host: auto
   pids_limit: 512
 profiles:
   light:

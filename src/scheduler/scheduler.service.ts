@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomInt } from "node:crypto";
 import { and, eq, asc } from "drizzle-orm";
 import type { Config } from "../config/config.schema.js";
 import {
@@ -20,6 +20,7 @@ export const log = pino({
 export class Manager {
   discovery = 0;
   orphanScan = 0;
+  maintenance = 0;
   stopping = false;
   constructor(
     readonly c: Config,
@@ -51,33 +52,64 @@ export class Manager {
     const containers = await this.broker.list();
     if (containers.some((x) => x.name === r.name))
       await this.broker.call({ op: "remove", name: r.name });
-    // Re-fetch by name as registration may have succeeded before a crash saved its ID.
-    const repo = this.repo(r.repoId);
-    const remote = await this.github.runners(repo.name).catch((error) => {
-      // The repository may have been renamed, deleted, or removed from the App.
-      // Discovery will retry orphan cleanup if access becomes available again.
-      if (error.status === 404) return [];
-      throw error;
-    });
-    for (const runner of remote.filter((x) => x.name === r.name))
-      await this.github.remove(repo.name, runner.id);
-    this.store.release(r.name, failed ? "failed" : "destroyed");
-    this.store.audit(failed ? "runner.failed" : "runner.destroyed", r.name);
-    if (failed) {
-      const key = `failure:${r.repoId}:${r.profile}`;
-      const old = JSON.parse(this.store.state(key) ?? '{"count":0}');
-      this.store.setState(
-        key,
-        JSON.stringify({
-          count: old.count + 1,
-          after: Date.now() + 60000 * Math.min(10, old.count + 1),
-        }),
-      );
-    } else
-      this.store.setState(
-        `failure:${r.repoId}:${r.profile}`,
-        JSON.stringify({ count: 0, after: 0 }),
-      );
+    // Persist remote cleanup before returning local capacity. A restart can retry it.
+    this.store.db
+      .transaction(() => {
+        this.store.setState(
+          `cleanup:${r.name}`,
+          JSON.stringify({
+            repoId: r.repoId,
+            attempt: 0,
+            after: 0,
+          }),
+        );
+        this.store.release(r.name, failed ? "failed" : "destroyed");
+        this.store.audit(failed ? "runner.failed" : "runner.destroyed", r.name);
+        const key = `failure:${r.repoId}:${r.profile}`;
+        const old = JSON.parse(this.store.state(key) ?? '{"count":0}');
+        const count = failed ? old.count + 1 : 0;
+        const after = failed
+          ? Date.now() +
+            Math.min(600_000, 60_000 * 2 ** Math.min(10, count - 1)) +
+            randomInt(5_000)
+          : 0;
+        this.store.setState(key, JSON.stringify({ count, after }));
+      })
+      .immediate();
+    await this.retryRemoteCleanup();
+  }
+  async retryRemoteCleanup() {
+    const remove = this.store.db.prepare(
+      "DELETE FROM system_state WHERE key=?",
+    );
+    const pending = this.store.db
+      .prepare("SELECT key,value FROM system_state WHERE key LIKE 'cleanup:%'")
+      .all() as { key: string; value: string }[];
+    for (const { key, value } of pending) {
+      const state = JSON.parse(value) as {
+        repoId: number;
+        attempt: number;
+        after: number;
+      };
+      if (state.after > Date.now()) continue;
+      const repo = this.repo(state.repoId);
+      try {
+        const remote = await this.github.runners(repo.name);
+        const runner = remote.find(
+          (item) => item.name === key.slice("cleanup:".length),
+        );
+        if (runner) await this.github.remove(repo.name, runner.id);
+        remove.run(key);
+      } catch {
+        state.attempt++;
+        state.after =
+          Date.now() +
+          Math.min(3_600_000, 60_000 * 2 ** Math.min(8, state.attempt - 1)) +
+          randomInt(5_000);
+        this.store.setState(key, JSON.stringify(state));
+        log.warn({ repository: repo.name }, "Remote runner cleanup deferred");
+      }
+    }
   }
   async reconcile() {
     let failed = false;
@@ -170,7 +202,10 @@ export class Manager {
     this.orphanScan = Date.now();
   }
   async schedule(h: Hardware) {
-    if (this.store.state("paused") !== "false") return;
+    if (this.store.state("paused") !== "false") {
+      this.store.setState("scheduler.waiting", "paused");
+      return;
+    }
     const budget = capacity(this.c, h);
     if (
       !h.linux ||
@@ -179,8 +214,14 @@ export class Manager {
       h.cpuPercent > this.c.resources.max_cpu_percent ||
       h.memoryPercent > this.c.resources.max_memory_percent ||
       h.diskGb < this.c.resources.minimum_free_disk_gb
-    )
+    ) {
+      this.store.setState(
+        "scheduler.waiting",
+        "host limits, pressure or free disk",
+      );
       return;
+    }
+    this.store.setState("scheduler.waiting", "none");
     const queue = this.store.orm
       .select()
       .from(jobs)
@@ -251,7 +292,8 @@ export class Manager {
       if (
         !this.store.reserve(r, {
           ...budget,
-          diskGb: h.diskGb - this.c.resources.minimum_free_disk_gb,
+          // The workspace is tmpfs, charged to the runner's memory limit.
+          diskGb: Number.MAX_SAFE_INTEGER,
           memoryMb: Math.min(
             budget.memoryMb,
             h.availableMemoryMb -
@@ -260,8 +302,13 @@ export class Manager {
           ),
           perRepo: this.c.scheduler.max_jobs_per_repository,
         })
-      )
+      ) {
+        this.store.setState(
+          "scheduler.waiting",
+          "capacity, repository limit or approval",
+        );
         continue;
+      }
       this.store.setState(`served:${job.repoId}`, String(Date.now()));
       try {
         this.store.patch(r.name, { status: "registering" });
@@ -276,6 +323,8 @@ export class Manager {
           githubId: jit.runner.id,
           status: "provisioning",
         });
+        if (!this.repo(r.repoId).eligible)
+          throw new Error("Repository approval revoked");
         const containerId = await this.broker.call<string>({
           op: "create",
           name: r.name,
@@ -286,6 +335,8 @@ export class Manager {
           low: budget.low,
         });
         this.store.patch(r.name, { containerId, status: "starting" });
+        if (!this.repo(r.repoId).eligible)
+          throw new Error("Repository approval revoked");
         await this.broker.call({
           op: "start",
           name: r.name,
@@ -302,17 +353,6 @@ export class Manager {
     }
   }
   async tick() {
-    const h = detectHardware(this.storage);
-    const runtime = await this.broker.call<{ diskGb: number }>({
-      op: "doctor",
-    });
-    h.diskGb = runtime.diskGb;
-    this.store.db
-      .prepare("INSERT OR REPLACE INTO host_capabilities VALUES (1,?)")
-      .run(JSON.stringify({ ...h, ...capacity(this.c, h) }));
-    this.store.db
-      .prepare("INSERT OR REPLACE INTO system_metrics VALUES (?,?)")
-      .run(Date.now(), JSON.stringify(h));
     try {
       if (
         Date.now() - this.discovery >
@@ -324,19 +364,31 @@ export class Manager {
     } finally {
       await this.reconcile();
     }
+    await this.retryRemoteCleanup();
     await this.reconcileOrphans();
+    let h = detectHardware(this.storage);
     await this.github.scan(this.store, h.architecture, capacity(this.c, h).low);
+    const runtime = await this.broker.call<{ diskGb: number }>({
+      op: "doctor",
+    });
+    const refreshed = detectHardware(this.storage);
+    h = {
+      ...refreshed,
+      cpuPercent: Math.max(h.cpuPercent, refreshed.cpuPercent),
+      diskGb: runtime.diskGb,
+    };
+    this.store.db
+      .prepare("INSERT OR REPLACE INTO host_capabilities VALUES (1,?)")
+      .run(JSON.stringify({ ...h, ...capacity(this.c, h) }));
+    this.store.db
+      .prepare("INSERT OR REPLACE INTO system_metrics VALUES (?,?)")
+      .run(Date.now(), JSON.stringify(h));
     await this.schedule(h);
     this.store.setState("heartbeat", String(Date.now()));
-    this.store.db
-      .prepare("DELETE FROM system_metrics WHERE time<?")
-      .run(Date.now() - 86400000);
-    this.store.db
-      .prepare("DELETE FROM audit_events WHERE time<?")
-      .run(Date.now() - 90 * 86400000);
-    this.store.db
-      .prepare("DELETE FROM jobs WHERE status='completed' AND seen<?")
-      .run(Date.now() - 30 * 86400000);
+    if (Date.now() - this.maintenance >= 3600_000) {
+      this.store.maintain(this.c.retention);
+      this.maintenance = Date.now();
+    }
   }
   async run() {
     await this.broker.call({ op: "doctor" });
@@ -345,6 +397,11 @@ export class Manager {
         await this.tick();
       } catch {
         log.error("Manager iteration failed; scheduling deferred");
+      } finally {
+        this.store.setState(
+          "github.lastSuccess",
+          String(this.github.lastSuccess),
+        );
       }
       if (!this.stopping) await new Promise((r) => setTimeout(r, 10000));
     }

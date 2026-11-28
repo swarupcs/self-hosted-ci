@@ -18,7 +18,7 @@ const matches = (pattern: string, name: string) =>
       "$",
     "i",
   ).test(name);
-export function eligible(c: Config, r: Repository) {
+export function eligible(c: Config, r: Repository, trusted?: boolean) {
   return (
     r.owner.login.toLowerCase() === c.github.owner.toLowerCase() &&
     r.private &&
@@ -27,7 +27,10 @@ export function eligible(c: Config, r: Repository) {
     !r.fork &&
     c.repositories.include.some((p) => matches(p, r.name)) &&
     !c.repositories.exclude.some((p) => matches(p, r.name)) &&
-    c.repositories.trusted.some((p) => p.toLowerCase() === r.name.toLowerCase())
+    (trusted ??
+      c.repositories.trusted.some(
+        (p) => p.toLowerCase() === r.name.toLowerCase(),
+      ))
   );
 }
 export function trustedRun(

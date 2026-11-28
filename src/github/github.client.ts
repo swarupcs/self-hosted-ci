@@ -1,6 +1,6 @@
 import { Octokit } from "octokit";
 import { createAppAuth } from "@octokit/auth-app";
-import { privateKey } from "../config/config.loader.js";
+import { positiveId, privateKey } from "../config/config.loader.js";
 import type { Config } from "../config/config.schema.js";
 import {
   eligible,
@@ -14,6 +14,7 @@ import type { Store } from "../database/client.js";
 export class GitHub {
   api: Octokit;
   blockedUntil = 0;
+  lastSuccess = 0;
   constructor(
     readonly c: Config,
     api?: Octokit,
@@ -23,7 +24,7 @@ export class GitHub {
       new Octokit({
         authStrategy: createAppAuth,
         auth: {
-          appId: Number(process.env.GITHUB_APP_ID),
+          appId: positiveId(process.env.GITHUB_APP_ID, "GITHUB_APP_ID"),
           installationId: c.github.installation_id,
           privateKey: privateKey(
             process.env.GITHUB_PRIVATE_KEY_PATH ??
@@ -31,6 +32,7 @@ export class GitHub {
           ),
         },
         request: { timeout: 30000 },
+        headers: { "X-GitHub-Api-Version": "2022-11-28" },
         throttle: { enabled: false },
         retry: { enabled: false },
       });
@@ -39,9 +41,11 @@ export class GitHub {
         throw new Error("GitHub API budget temporarily exhausted");
     });
     this.api.hook.after("request", (response) => {
+      this.lastSuccess = Date.now();
       if (Number(response.headers["x-ratelimit-remaining"] ?? 9999) < 100)
         this.blockedUntil =
-          Number(response.headers["x-ratelimit-reset"]) * 1000 + 1000;
+          (Number(response.headers["x-ratelimit-reset"]) * 1000 ||
+            Date.now() + 60_000) + 1000;
     });
     this.api.hook.error("request", (error) => {
       const e = error as {
@@ -52,6 +56,11 @@ export class GitHub {
         };
       };
       const headers = e.response?.headers ?? {};
+      if (e.status === 401 || e.status === undefined || e.status >= 500)
+        this.blockedUntil = Math.max(
+          this.blockedUntil,
+          Date.now() + (e.status === 401 ? 60_000 : 15_000),
+        );
       if (
         e.status === 429 ||
         (e.status === 403 &&
@@ -99,17 +108,37 @@ export class GitHub {
     });
     store.db.transaction(() => {
       store.db.prepare("UPDATE repositories SET eligible=0").run();
+      store.db
+        .prepare(
+          "DELETE FROM system_state WHERE key LIKE 'repo-installation:%'",
+        )
+        .run();
       for (const r of repos) {
+        const override = store.state(
+          `repo-trust:${r.id}:${r.name.toLowerCase()}`,
+        );
+        const allowed = eligible(
+          this.c,
+          r,
+          override === undefined ? undefined : override === "true",
+        )
+          ? 1
+          : 0;
+        const eligibleForApproval = eligible(this.c, r, true);
+        store.setState(
+          `repo-installation:${r.id}`,
+          eligibleForApproval ? "eligible" : "ineligible",
+        );
         store.orm
           .insert(repositories)
           .values({
             id: r.id,
             name: r.name,
-            eligible: eligible(this.c, r as any) ? 1 : 0,
+            eligible: allowed,
           })
           .onConflictDoUpdate({
             target: repositories.id,
-            set: { name: r.name, eligible: eligible(this.c, r as any) ? 1 : 0 },
+            set: { name: r.name, eligible: allowed },
           })
           .run();
       }

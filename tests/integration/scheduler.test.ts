@@ -129,9 +129,17 @@ describe("demand and failure recovery", () => {
       s.db.prepare("UPDATE runners SET created=?").run(Date.now() - 7200000);
       broker.list.mockResolvedValue([{ name: r.name, running: true }]);
       github.runners.mockRejectedValue(new Error("API unavailable"));
-      await expect(m.reconcile()).rejects.toThrow("reconciliation incomplete");
+      await m.reconcile();
       expect(broker.call).toHaveBeenCalledWith({ op: "remove", name: r.name });
-      expect(s.active()[0]?.status).toBe("terminating");
+      expect(s.active()).toHaveLength(0);
+      const key = `cleanup:${r.name}`;
+      const pending = JSON.parse(s.state(key)!);
+      expect(pending.attempt).toBe(1);
+      s.setState(key, JSON.stringify({ ...pending, after: 0 }));
+      github.runners.mockResolvedValue([{ name: r.name, id: 123 }]);
+      await m.retryRemoteCleanup();
+      expect(github.remove).toHaveBeenCalledWith("app", 123);
+      expect(s.state(key)).toBeUndefined();
     } finally {
       s.close();
     }

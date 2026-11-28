@@ -5,6 +5,18 @@ on:
       node-version:
         type: string
         default: "24"
+      pnpm-version:
+        type: string
+        default: ""
+      working-directory:
+        type: string
+        default: "."
+      lockfile-path:
+        type: string
+        default: pnpm-lock.yaml
+      run-typecheck:
+        type: boolean
+        default: false
       run-lint:
         type: boolean
         default: true
@@ -21,18 +33,36 @@ jobs:
     if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     runs-on: [self-hosted, linux, personal-ci, express]
     timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - uses: pnpm/action-setup@f40ffcd9367d9f12939873eb1018b921a783ffaa # v4
+        with:
+          version: ${{ inputs.pnpm-version }}
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: ${{ inputs.node-version }}
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
+      - name: Identify dependency cache
+        shell: bash
+        id: dependency-cache
+        env:
+          LOCKFILE_HASH: ${{ hashFiles(inputs.lockfile-path) }}
+        run: |
+          [[ -n "$LOCKFILE_HASH" ]]
+          printf 'manager=%s\nnode=%s\n' "$(pnpm --version)" "$(node --version)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/self-hosted-ci-pnpm
+          key: ci-pnpm-v1-${{ github.repository }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.dependency-cache.outputs.manager }}-${{ steps.dependency-cache.outputs.node }}-${{ hashFiles(inputs.lockfile-path) }}
+      - run: pnpm install --frozen-lockfile --store-dir "$HOME/.cache/self-hosted-ci-pnpm"
       - if: inputs.run-lint
         run: pnpm lint
+      - if: inputs.run-typecheck
+        run: pnpm typecheck
       - if: inputs.run-tests
         run: pnpm test
       - if: inputs.run-build

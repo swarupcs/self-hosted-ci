@@ -1,5 +1,5 @@
 import { it, expect, vi } from "vitest";
-import { mkdtempSync, rmSync, statSync } from "node:fs";
+import { chmodSync, mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { serveBroker } from "../../src/runtime/broker.server.js";
@@ -31,6 +31,21 @@ it.skipIf(process.platform !== "linux")(
       );
       doctor.mockRestore();
       list.mockRestore();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  },
+);
+
+it.skipIf(process.platform !== "linux")(
+  "refuses a socket in a writable shared directory",
+  async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ci-broker-shared-"));
+    try {
+      chmodSync(dir, 0o770);
+      const c = config();
+      c.runtime.socket = join(dir, "broker.sock");
+      await expect(serveBroker(c)).rejects.toThrow("non-group-writable");
+    } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   },

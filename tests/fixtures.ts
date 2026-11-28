@@ -6,6 +6,15 @@ export function config() {
   const c = configSchema.parse(
     parse(readFileSync("config/config.example.yaml", "utf8")),
   );
+  // Scheduler tests model an explicitly configured dedicated CI host.
+  c.scheduler.maximum = 3;
+  c.resources = {
+    reserve_cpu: 0.5,
+    reserve_memory_mb: 1536,
+    minimum_free_disk_gb: 15,
+    max_cpu_percent: 90,
+    max_memory_percent: 85,
+  };
   c.repositories.trusted = ["app", "other"];
   return c;
 }

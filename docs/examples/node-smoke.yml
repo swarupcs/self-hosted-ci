@@ -1,0 +1,31 @@
+name: Disposable runner smoke
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  smoke:
+    runs-on: [self-hosted, linux, personal-ci, node]
+    timeout-minutes: 10
+    steps:
+      - name: Check runtime
+        shell: bash
+        run: |
+          test "$(id -u)" = 1000
+          test "$(id -g)" = 1000
+          case "$(uname -m):$(node -p process.arch)" in
+            x86_64:x64|aarch64:arm64) ;;
+            *) exit 1 ;;
+          esac
+          node --version
+          npm --version
+          pnpm --version
+          git --version
+          for controller in cpu.max memory.max pids.max; do
+            read -r limit _ < "/sys/fs/cgroup/$controller"
+            [[ "$limit" =~ ^[1-9][0-9]*$ ]]
+          done
+          for path in /etc/self-hosted-ci/github-app.pem /var/run/docker.sock /run/self-hosted-ci-runtime/broker.sock; do
+            test ! -e "$path"
+          done
+          curl -fsS --max-time 20 https://github.com/ >/dev/null

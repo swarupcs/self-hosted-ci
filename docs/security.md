@@ -10,8 +10,10 @@ Host nftables output rules apply to ci-runtime, including rootless outbound netw
 
 The runtime requires a root-owned boot-specific attestation. The root network unit reapplies rules and probes real cgroups/connectivity on boot. This is a startup gate, not continuous proof that administrators never change the firewall. Keep nftables protected and reverify after changes.
 
-The root filesystem is read-only. /runner is bounded tmpfs charging against memory; /tmp is capped at 256 MB and /dev/shm at 512 MB. OOM may occur before the disk ceiling. No persistent writable local caches are mounted. Reusable workflows use GitHub caches via setup-node, including architecture in its generated cache key.
+The root filesystem is read-only. /runner is bounded tmpfs charging against memory; /tmp is capped at 256 MB and /dev/shm at 512 MB. OOM may occur before the disk ceiling. No persistent writable local caches are mounted. Reusable workflows cache only the dedicated pnpm store. The key includes repository, OS, architecture, pnpm and Node.js versions, lockfile hash and a format version.
 
 The installer leaves SSH policy to the administrator. Verify key access before disabling passwords/root login. Configure security updates and journald limits. Rotate App/registry credentials after suspected compromise.
 
 References: [Docker rootless](https://docs.docker.com/engine/security/rootless/), [resource constraints](https://docs.docker.com/engine/containers/resource_constraints/).
+
+The CI network monitor compares the live CI-owned nftables table, local addresses, routes and blocked-network input against the last successful probe. Changes invalidate the network attestation and stop new provisioning. The timer detects drift on its next check and cannot enforce arbitrary upstream routing or firewall policy. The bootstrap network probe includes a temporary loopback listener verified from the host and denied from the runner via RootlessKit's default host gateway. Verify your routed private networks, metadata paths and any custom NAT64 prefixes separately on the live host. Keep sensitive workloads on a separate host if rootless Docker isolation is insufficient for your threat model.
