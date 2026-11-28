@@ -18,7 +18,7 @@ build() {
   docker buildx build --builder default "${trust[@]}" --load --platform "$platform" "$@" -t "$prefix/$profile:build" "runner-images/$profile"
 }
 smoke() {
-  docker run --rm --network none --read-only --tmpfs /runner:uid=1000,gid=1000,size=2g --entrypoint /bin/bash "$prefix/$1:build" -euc "$2"
+  docker run --rm --network none --read-only --tmpfs /runner:rw,exec,nosuid,nodev,uid=1000,gid=1000,size=2g --entrypoint /bin/bash "$prefix/$1:build" -euc "$2"
 }
 build base --build-arg RUNNER_VERSION --build-arg RUNNER_SHA256
 # Runner.Listener writes diagnostics adjacent to the installation, like a live runner.
