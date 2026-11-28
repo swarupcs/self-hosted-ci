@@ -4,7 +4,7 @@ Create a private App owned by your personal account. Disable webhooks. Grant rep
 
 Administration write is required by repository JIT registration and is broad. Start with selected private test repositories. Record App ID and installation ID. Keep the PEM outside the checkout; installation gives it mode 0400 owned by ci-manager. Never commit or deliver it to jobs.
 
-Octokit handles installation authentication and token renewal. Requests paginate and share a safety reserve of 100 calls, honoring reset/retry headers with conservative 403/429 backoff. Scans never overlap. Installation tokens carry permissions granted to the App; per-repository token scoping remains a future tightening.
+Octokit handles installation authentication and token renewal. Requests paginate and share a safety reserve of 100 calls, honoring reset/retry headers when GitHub reports throttling. Bootstrap and doctor check the installation owner, suspension status and required Actions and Administration grants. Scans never overlap. Installation tokens carry permissions granted to the App; per-repository token scoping remains a future tightening.
 
 Eligibility requires owner match, private visibility, active/nonfork status, include/exclude match and an exact trusted name. Numeric repository IDs survive renames; review trusted names after renaming.
 

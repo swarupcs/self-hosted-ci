@@ -1,4 +1,5 @@
 import { describe, it, expect } from "vitest";
+import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -31,6 +32,7 @@ describe("persistent transactional reservations", () => {
     const s = setup();
     try {
       expect(s.state("paused")).toBe("true");
+      expect(s.reserve(runner("one"), limits)).toBe(false);
       expect(
         s.db
           .prepare("PRAGMA table_info(runners)")
@@ -44,6 +46,7 @@ describe("persistent transactional reservations", () => {
   it("enforces per-repository and global mixed budgets", () => {
     const s = setup();
     try {
+      s.setState("paused", "false");
       expect(s.reserve(runner("one"), limits)).toBe(true);
       expect(s.reserve(runner("two"), limits)).toBe(false);
       expect(s.reserve(runner("three", 2), limits)).toBe(true);
@@ -58,6 +61,7 @@ describe("persistent transactional reservations", () => {
   it("retains reservations during termination and releases after confirmation", () => {
     const s = setup();
     try {
+      s.setState("paused", "false");
       s.reserve(runner("one"), limits);
       s.patch("one", { status: "terminating" });
       expect(s.active()).toHaveLength(1);
@@ -74,6 +78,7 @@ describe("persistent transactional reservations", () => {
     const a = setup(path),
       b = setup(path);
     try {
+      a.setState("paused", "false");
       expect(a.reserve(runner("one"), { ...limits, maximum: 1 })).toBe(true);
       expect(b.reserve(runner("two", 2), { ...limits, maximum: 1 })).toBe(
         false,
@@ -94,4 +99,52 @@ describe("persistent transactional reservations", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+  it("restores a snapshot taken during a job as paused cleanup state", () => {
+    const dir = mkdtempSync(join(tmpdir(), "ci-restore-"));
+    const source = join(dir, "snapshot.db");
+    const target = join(dir, "target.db");
+    try {
+      const original = setup(source);
+      original.setState("paused", "false");
+      original.reserve(runner("in-flight"), limits);
+      original.patch("in-flight", { status: "busy" });
+      original.close();
+
+      execFileSync(
+        process.execPath,
+        [
+          "--import",
+          "tsx",
+          "src/cli.ts",
+          "--config",
+          "config/config.example.yaml",
+          "--database",
+          target,
+          "restore",
+          "--file",
+          source,
+        ],
+        { timeout: 25_000 },
+      );
+
+      const restored = new Store(target);
+      try {
+        expect(restored.state("paused")).toBe("true");
+        expect(restored.active()[0]?.status).toBe("terminating");
+        expect(
+          restored.db.prepare("SELECT * FROM reservations").all(),
+        ).toHaveLength(1);
+      } finally {
+        restored.close();
+      }
+      const unchanged = new Store(source);
+      try {
+        expect(unchanged.active()[0]?.status).toBe("busy");
+      } finally {
+        unchanged.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
 });

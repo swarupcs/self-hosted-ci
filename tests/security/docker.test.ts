@@ -34,6 +34,10 @@ it("restricts container options and keeps credentials out of creation metadata",
   expect(args).toContain("no-new-privileges:true");
   expect(args).toContain("--memory-swap");
   expect(args).toContain("--pids-limit");
+  expect(args).toContain(
+    "/runner:rw,exec,nosuid,nodev,uid=1000,gid=1000,size=8g",
+  );
+  expect(args).toContain("/tmp:rw,nosuid,nodev,noexec,size=256m");
   expect(args).not.toContain("--privileged");
   expect(args).not.toContain("--volume");
   expect(args.join(" ")).not.toMatch(
