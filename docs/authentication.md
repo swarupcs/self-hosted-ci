@@ -1,6 +1,12 @@
 # Authentication
 
-Single administrator, no public registration. Initialize once by piping a 16–256 character password to `pnpm --filter @self-hosted-ci/api setup-admin you@example.com`.
+Single administrator, no public registration. Initialize once by piping an 11–256 character password to `pnpm --filter @self-hosted-ci/api setup-admin you@example.com`.
+
+`setup-admin` never changes an existing account. To change a forgotten password, pipe the new one (11–256 characters) to `pnpm reset-admin-password you@example.com`; it updates that account, ends all of its sessions and writes an `auth.password.reset` audit event. On Windows PowerShell:
+
+```powershell
+$p = Read-Host -AsSecureString "New password"; [System.Net.NetworkCredential]::new("", $p).Password | pnpm reset-admin-password you@example.com; Remove-Variable p
+```
 
 - Passwords use salted scrypt. Sessions are random 32-byte tokens stored as SHA-256 hashes, 12-hour expiry, `HttpOnly`; `Secure` and `__Host-` prefix in production. CSRF tokens are HMAC-bound to the session; mutations require an allowlisted `Origin` and `X-CSRF-Token`.
 - Login, re-authentication, OAuth and enrollment are rate limited in PostgreSQL, so limits hold across API replicas. Failed logins are audited without storing the address. Set `trust proxy` correctly (production trusts one proxy hop) so limits use the client address.

@@ -17,6 +17,7 @@ The API scripts, `setup-admin` and `db:migrate:local` load `apps/api/.env`, then
 | `pnpm db:up` / `pnpm db:down`           | Disposable PostgreSQL 18 container on `127.0.0.1:55439`           |
 | `pnpm db:migrate:local`                 | Migrations using `apps/api/.env` (+ `.env.local` override)        |
 | `pnpm setup-admin <email>`              | First administrator (password on stdin)                           |
+| `pnpm reset-admin-password <email>`     | New password for an existing account (stdin); ends its sessions   |
 | `pnpm dev:api` / `pnpm start:api`       | Control-plane API on :4000 (watch / built `dist`)                 |
 | `pnpm dev:web` / `pnpm start:web`       | Dashboard on :3000 (`start` needs `pnpm build`)                   |
 | `pnpm agent:enroll`                     | Enrolls a local worker using `apps/agent/.local/enrollment-token` |
@@ -42,7 +43,7 @@ The trust-authenticated database above is for disposable local testing and binds
 Initialize the only administrator without passing the password in process arguments:
 
 ```bash
-read -rsp 'New administrator password (16+ characters): ' CI_ADMIN_PASSWORD; echo
+read -rsp 'New administrator password (11+ characters): ' CI_ADMIN_PASSWORD; echo
 printf '%s' "$CI_ADMIN_PASSWORD" | pnpm --filter @self-hosted-ci/api setup-admin admin@example.com
 unset CI_ADMIN_PASSWORD
 pnpm dev:api

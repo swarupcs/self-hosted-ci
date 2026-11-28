@@ -31,6 +31,7 @@
     "dev:agent": "pnpm --filter @self-hosted-ci/agent dev:local",
     "agent:enroll": "pnpm --filter @self-hosted-ci/agent enroll:local",
     "setup-admin": "pnpm --filter @self-hosted-ci/api setup-admin",
+    "reset-admin-password": "pnpm --filter @self-hosted-ci/api reset-admin-password",
     "db:migrate": "pnpm --filter @self-hosted-ci/database migrate",
     "db:migrate:local": "pnpm --filter @self-hosted-ci/database migrate:local",
     "db:up": "docker start self-hosted-ci-dev-postgres || docker run -d --name self-hosted-ci-dev-postgres -p 127.0.0.1:55439:5432 -e POSTGRES_HOST_AUTH_METHOD=trust -e POSTGRES_DB=ci_dev postgres:18-alpine",

@@ -7,9 +7,9 @@ const email = process.argv[2];
 let password = "";
 for await (const chunk of process.stdin) password += String(chunk);
 password = password.trimEnd();
-if (!email?.includes("@") || password.length < 16 || password.length > 256)
+if (!email?.includes("@") || password.length < 11 || password.length > 256)
   throw new Error(
-    "Usage: pipe a 16–256 character password to setup-admin EMAIL",
+    "Usage: pipe an 11–256 character password to setup-admin EMAIL",
   );
 const db = database();
 try {

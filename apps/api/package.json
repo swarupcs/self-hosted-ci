@@ -9,7 +9,8 @@
     "dev": "tsx watch --env-file-if-exists=.env --env-file-if-exists=.env.local src/index.ts",
     "start": "node dist/index.js",
     "start:local": "node --env-file-if-exists=.env --env-file-if-exists=.env.local dist/index.js",
-    "setup-admin": "tsx --env-file-if-exists=.env --env-file-if-exists=.env.local src/setup.ts"
+    "setup-admin": "tsx --env-file-if-exists=.env --env-file-if-exists=.env.local src/setup.ts",
+    "reset-admin-password": "tsx --env-file-if-exists=.env --env-file-if-exists=.env.local src/reset-password.ts"
   },
   "dependencies": {
     "@self-hosted-ci/database": "workspace:*",
