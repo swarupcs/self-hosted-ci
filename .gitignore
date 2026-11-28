@@ -13,3 +13,6 @@ config/config.yaml
 !.env.example
 playwright-report/
 test-results/
+
+# Local agent identity and state (pnpm dev:agent)
+apps/agent/.local/

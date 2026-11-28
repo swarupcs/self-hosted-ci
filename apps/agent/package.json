@@ -6,7 +6,11 @@
   "scripts": {
     "build": "tsc",
     "typecheck": "tsc --noEmit",
-    "dev": "tsx src/index.ts"
+    "dev": "tsx src/index.ts",
+    "start": "node dist/index.js start",
+    "start:local": "node dist/index.js start --identity .local/identity.json --database .local/state.db",
+    "dev:local": "tsx src/index.ts start --identity .local/identity.json --database .local/state.db",
+    "enroll:local": "tsx src/index.ts enroll --api-url http://localhost:4000 --token-file .local/enrollment-token --identity .local/identity.json"
   },
   "dependencies": {
     "@self-hosted-ci/shared": "workspace:*",

@@ -8,7 +8,24 @@ pnpm build:engine
 pnpm build:packages
 ```
 
-Provision a disposable local PostgreSQL instance only if desired:
+## Running each service
+
+The API scripts, `setup-admin` and `db:migrate:local` load `apps/api/.env`, then `apps/api/.env.local` on top when it exists (both gitignored; later values win, and variables already set in the shell win over both). To work against the disposable database from `pnpm db:up` instead, create `apps/api/.env.local` with `DATABASE_URL=postgresql://postgres@127.0.0.1:55439/ci_dev` and a fresh `COMMAND_ENCRYPTION_KEY`; delete it to go back to `.env`. `db:migrate:local` migrates whichever database that resolves to.
+
+| Script                                  | What it starts                                                    |
+| --------------------------------------- | ----------------------------------------------------------------- |
+| `pnpm db:up` / `pnpm db:down`           | Disposable PostgreSQL 18 container on `127.0.0.1:55439`           |
+| `pnpm db:migrate:local`                 | Migrations using `apps/api/.env` (+ `.env.local` override)        |
+| `pnpm setup-admin <email>`              | First administrator (password on stdin)                           |
+| `pnpm dev:api` / `pnpm start:api`       | Control-plane API on :4000 (watch / built `dist`)                 |
+| `pnpm dev:web` / `pnpm start:web`       | Dashboard on :3000 (`start` needs `pnpm build`)                   |
+| `pnpm agent:enroll`                     | Enrolls a local worker using `apps/agent/.local/enrollment-token` |
+| `pnpm dev:agent` / `pnpm start:agent`   | Worker agent with state in `apps/agent/.local/`                   |
+| `pnpm dev:engine` / `pnpm start:engine` | Single-host engine (`config/` + GitHub App)                       |
+
+Run each in its own terminal. `start:*` scripts need `pnpm build` first.
+
+Provision a disposable local PostgreSQL instance only if desired (`pnpm db:up` does this for you):
 
 ```bash
 docker run -d --name self-hosted-ci-dev-postgres \
