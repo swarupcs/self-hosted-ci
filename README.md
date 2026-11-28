@@ -93,6 +93,7 @@ GitHub-managed caches are supported. Persistent local caches, automatic image pr
 - [ARM64](docs/arm64-support.md)
 - [Low-resource mode](docs/low-resource-mode.md)
 - [Troubleshooting](docs/troubleshooting.md)
+- [Roadmap](docs/roadmap.md)
 - [Migration and recovery](docs/migration.md)
 - [Production validation](docs/validation.md)
 

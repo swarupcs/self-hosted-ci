@@ -22,4 +22,18 @@ For login failures, check the exact `WEB_ORIGINS` value, `NEXT_PUBLIC_API_URL`, 
 
 For queued jobs, inspect repository eligibility/trust/branch/event policy, portable labels, global pause, active-server selection, fresh heartbeat, approved native profile, local image availability and both central/local resource reserves. A two-core host with the shared-production example reserve of two CPUs correctly has no CI capacity; use reviewed dedicated-host reserves on a dedicated worker.
 
+## Worker shows "Runtime or security isolation verification failed"
+
+The worker reports itself verified only while `/etc/self-hosted-ci/runtime-verified.json` is current. `self-hosted-ci-network.service` creates it at boot, and `self-hosted-ci-network-check.timer` refreshes it about every 30 seconds. The check deletes the file when the host's network state changes: IP addresses, routes, resolver files or the CI firewall table. After that, the journal for the check shows `Runtime network verification is missing`.
+
+```bash
+sudo journalctl -u self-hosted-ci-network-check.service -n 20 --no-pager
+sudo systemctl restart self-hosted-ci-network.service
+sudo systemctl status self-hosted-ci-network.service --no-pager
+```
+
+The restart reapplies the CI network policy and runs `verify-runtime.sh` with the image saved in `/etc/self-hosted-ci/runtime.env`. To run the script by hand, set `PROBE_IMAGE` to an approved node image digest. If verification fails, fix the cause; do not bypass it.
+
+On a host that also runs other containers, creating or replacing them can add or remove network addresses, which may invalidate the verification again. This is a likely cause if the problem returns after unrelated deployments; compare the times in the journal.
+
 For a blocked switch, keep both hosts reachable and inspect local/container and GitHub registration cleanup. Never erase a reservation merely to unblock switching. For workers use `sudo journalctl -u self-hosted-ci-agent.service -n 100 --no-pager`; diagnose broker/network verification separately. The old acceptance script is for the standalone manager; use [distributed acceptance](distributed-acceptance.md) for workers.
