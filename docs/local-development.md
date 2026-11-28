@@ -10,12 +10,12 @@ pnpm build:packages
 
 ## Running each service
 
-The API scripts, `setup-admin` and `db:migrate:local` load `apps/api/.env`, then `apps/api/.env.local` on top when it exists (both gitignored; later values win, and variables already set in the shell win over both). To work against the disposable database from `pnpm db:up` instead, create `apps/api/.env.local` with `DATABASE_URL=postgresql://postgres@127.0.0.1:55439/ci_dev` and a fresh `COMMAND_ENCRYPTION_KEY`; delete it to go back to `.env`. `db:migrate:local` migrates whichever database that resolves to.
+The API scripts, `setup-admin`, `reset-admin-password` and `db:migrate:local` load only `apps/api/.env` (gitignored); no other env file is read. Variables already set in the shell take priority over the file. These scripts act on whichever database `DATABASE_URL` names, so keep it pointed at a development database: `pnpm db:up` provides a disposable one at `postgresql://postgres@127.0.0.1:55439/ci_dev`. Never point it at production while `GITHUB_APP_ID` is set, or a second scheduler runs against the same data.
 
 | Script                                  | What it starts                                                    |
 | --------------------------------------- | ----------------------------------------------------------------- |
 | `pnpm db:up` / `pnpm db:down`           | Disposable PostgreSQL 18 container on `127.0.0.1:55439`           |
-| `pnpm db:migrate:local`                 | Migrations using `apps/api/.env` (+ `.env.local` override)        |
+| `pnpm db:migrate:local`                 | Migrations using `apps/api/.env`                                  |
 | `pnpm setup-admin <email>`              | First administrator (password on stdin)                           |
 | `pnpm reset-admin-password <email>`     | New password for an existing account (stdin); ends its sessions   |
 | `pnpm dev:api` / `pnpm start:api`       | Control-plane API on :4000 (watch / built `dist`)                 |

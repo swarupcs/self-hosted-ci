@@ -8,7 +8,7 @@
     "build": "tsc",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.scripts.json",
     "migrate": "tsx src/migrate.ts",
-    "migrate:local": "tsx --env-file-if-exists=../../apps/api/.env --env-file-if-exists=../../apps/api/.env.local src/migrate.ts",
+    "migrate:local": "tsx --env-file-if-exists=../../apps/api/.env src/migrate.ts",
     "migrate:compiled": "node dist/migrate.js",
     "generate": "drizzle-kit generate && tsx scripts/unqualify.ts",
     "generate:custom": "drizzle-kit generate --custom && tsx scripts/unqualify.ts",
