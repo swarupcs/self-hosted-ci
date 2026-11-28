@@ -1,0 +1,13 @@
+# GitHub App setup
+
+Create a private App owned by your personal account. Disable webhooks. Grant repository **Metadata: read**, **Actions: read**, and **Administration: read and write**. Contents, Secrets, Deployments, Pull requests and Workflows permissions are unnecessary for the manager.
+
+Administration write is required by repository JIT registration and is broad. Start with selected private test repositories. Record App ID and installation ID. Keep the PEM outside the checkout; installation gives it mode 0400 owned by ci-manager. Never commit or deliver it to jobs.
+
+Octokit handles installation authentication and token renewal. Requests paginate and share a safety reserve of 100 calls, honoring reset/retry headers with conservative 403/429 backoff. Scans never overlap. Installation tokens carry permissions granted to the App; per-repository token scoping remains a future tightening.
+
+Eligibility requires owner match, private visibility, active/nonfork status, include/exclude match and an exact trusted name. Numeric repository IDs survive renames; review trusted names after renaming.
+
+Demand comes only from push/workflow_dispatch on configured branches from the same repository. These filters cannot restrict GitHub assignment to an online runner. Every workflow that requests matching labels must be trusted. Do not expose matching labels to pull_request/pull_request_target workflows or permit untrusted workflow changes on trusted branches.
+
+References: [runner API](https://docs.github.com/en/rest/actions/self-hosted-runners), [Actions security](https://docs.github.com/en/actions/security-for-github-actions/security-guides/security-hardening-for-github-actions).

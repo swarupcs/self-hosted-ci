@@ -1,0 +1,17 @@
+[Unit]
+Description=Self-Hosted CI network isolation and runtime verification
+Wants=network-online.target
+After=network-online.target
+Before=self-hosted-ci-runtime.service
+ConditionPathExists=/etc/self-hosted-ci/runtime.env
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/self-hosted-ci/runtime.env
+ExecStart=/bin/bash /opt/self-hosted-ci/scripts/setup-security.sh
+ExecStart=/bin/bash /opt/self-hosted-ci/scripts/verify-runtime.sh
+RemainAfterExit=true
+TimeoutStartSec=180
+
+[Install]
+WantedBy=multi-user.target

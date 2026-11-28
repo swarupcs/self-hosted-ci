@@ -1,0 +1,200 @@
+import { Octokit } from "octokit";
+import { createAppAuth } from "@octokit/auth-app";
+import { privateKey } from "../config/config.loader.js";
+import type { Config } from "../config/config.schema.js";
+import {
+  eligible,
+  trustedRun,
+  matchProfile,
+} from "../security/repository-policy.js";
+import { repositories, jobs } from "../database/schema.js";
+import { eq } from "drizzle-orm";
+import type { Store } from "../database/client.js";
+
+export class GitHub {
+  api: Octokit;
+  blockedUntil = 0;
+  constructor(
+    readonly c: Config,
+    api?: Octokit,
+  ) {
+    this.api =
+      api ??
+      new Octokit({
+        authStrategy: createAppAuth,
+        auth: {
+          appId: Number(process.env.GITHUB_APP_ID),
+          installationId: c.github.installation_id,
+          privateKey: privateKey(
+            process.env.GITHUB_PRIVATE_KEY_PATH ??
+              "/etc/self-hosted-ci/github-app.pem",
+          ),
+        },
+        request: { timeout: 30000 },
+        throttle: { enabled: false },
+        retry: { enabled: false },
+      });
+    this.api.hook.before("request", () => {
+      if (Date.now() < this.blockedUntil)
+        throw new Error("GitHub API budget temporarily exhausted");
+    });
+    this.api.hook.after("request", (response) => {
+      if (Number(response.headers["x-ratelimit-remaining"] ?? 9999) < 100)
+        this.blockedUntil =
+          Number(response.headers["x-ratelimit-reset"]) * 1000 + 1000;
+    });
+    this.api.hook.error("request", (error) => {
+      const e = error as {
+        status?: number;
+        response?: { headers: Record<string, string> };
+      };
+      if (e.status === 429 || e.status === 403) {
+        const headers = e.response?.headers ?? {};
+        this.blockedUntil = Math.max(
+          Date.now() + 60000,
+          Number(headers["x-ratelimit-reset"] ?? 0) * 1000,
+          Date.now() + Number(headers["retry-after"] ?? 60) * 1000,
+        );
+      }
+      throw Object.assign(
+        new Error(
+          `GitHub request failed (${e.status ?? "network"}); credentials and response body withheld`,
+        ),
+        { status: e.status },
+      );
+    });
+  }
+  async discover(store: Store) {
+    const repos = await this.api.paginate("GET /installation/repositories", {
+      per_page: 100,
+    });
+    store.db.transaction(() => {
+      store.db.prepare("UPDATE repositories SET eligible=0").run();
+      for (const r of repos) {
+        store.orm
+          .insert(repositories)
+          .values({
+            id: r.id,
+            name: r.name,
+            eligible: eligible(this.c, r as any) ? 1 : 0,
+          })
+          .onConflictDoUpdate({
+            target: repositories.id,
+            set: { name: r.name, eligible: eligible(this.c, r as any) ? 1 : 0 },
+          })
+          .run();
+      }
+    })();
+  }
+  async scan(store: Store, arch: "amd64" | "arm64", low: boolean) {
+    const repos = store.orm
+      .select()
+      .from(repositories)
+      .where(eq(repositories.eligible, 1))
+      .all();
+    for (const repo of repos) {
+      const interval = repo.active
+        ? Math.max(low ? 60 : 0, this.c.polling.active_seconds)
+        : this.c.polling.idle_seconds;
+      if (Date.now() - repo.lastPoll < interval * 1000) continue;
+      const found = new Map<number, any>();
+      // Query both states: a workflow may be in progress while another job waits.
+      for (const status of ["queued", "in_progress"] as const) {
+        const runs = await this.api.paginate(
+          "GET /repos/{owner}/{repo}/actions/runs",
+          {
+            owner: this.c.github.owner,
+            repo: repo.name,
+            status,
+            per_page: 100,
+          },
+        );
+        for (const run of runs) {
+          if (!trustedRun(this.c, run as any, repo.id)) continue;
+          store.db
+            .prepare("INSERT OR REPLACE INTO workflow_runs VALUES (?,?,?,?)")
+            .run(run.id, repo.id, run.status, Date.now());
+          const list = await this.api.paginate(
+            "GET /repos/{owner}/{repo}/actions/runs/{run_id}/jobs",
+            {
+              owner: this.c.github.owner,
+              repo: repo.name,
+              run_id: run.id,
+              filter: "latest",
+              per_page: 100,
+            },
+          );
+          for (const job of list) found.set(job.id, { ...job, runId: run.id });
+        }
+      }
+      const now = Date.now();
+      store.db.transaction(() => {
+        store.db
+          .prepare(
+            "UPDATE jobs SET status='completed',seen=? WHERE repo_id=? AND status IN ('queued','in_progress')",
+          )
+          .run(now, repo.id);
+        for (const job of found.values())
+          store.orm
+            .insert(jobs)
+            .values({
+              id: job.id,
+              repoId: repo.id,
+              runId: job.runId,
+              status: job.status,
+              profile: matchProfile(this.c, job.labels, arch) ?? null,
+              runnerId: job.runner_id,
+              created: Date.parse(job.created_at ?? job.started_at) || now,
+              seen: now,
+            })
+            .onConflictDoUpdate({
+              target: jobs.id,
+              set: {
+                status: job.status,
+                profile: matchProfile(this.c, job.labels, arch) ?? null,
+                runnerId: job.runner_id,
+                seen: now,
+              },
+            })
+            .run();
+        store.orm
+          .update(repositories)
+          .set({ lastPoll: now, active: found.size ? 1 : 0 })
+          .where(eq(repositories.id, repo.id))
+          .run();
+      })();
+    }
+  }
+  async jit(repo: string, name: string, labels: string[]) {
+    return (
+      await this.api.request(
+        "POST /repos/{owner}/{repo}/actions/runners/generate-jitconfig",
+        {
+          owner: this.c.github.owner,
+          repo,
+          name,
+          runner_group_id: 1,
+          labels,
+          work_folder: "_work",
+        },
+      )
+    ).data;
+  }
+  async runners(repo: string) {
+    return this.api.paginate("GET /repos/{owner}/{repo}/actions/runners", {
+      owner: this.c.github.owner,
+      repo,
+      per_page: 100,
+    });
+  }
+  async remove(repo: string, id: number) {
+    try {
+      await this.api.request(
+        "DELETE /repos/{owner}/{repo}/actions/runners/{runner_id}",
+        { owner: this.c.github.owner, repo, runner_id: id },
+      );
+    } catch (e) {
+      if ((e as any).status !== 404) throw e;
+    }
+  }
+}

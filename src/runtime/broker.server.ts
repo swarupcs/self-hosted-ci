@@ -1,0 +1,74 @@
+import { createServer } from "node:http";
+import { chmodSync, existsSync } from "node:fs";
+import { requestSchema } from "./broker.schema.js";
+import { Docker } from "./docker.adapter.js";
+import type { Config } from "../config/config.schema.js";
+export async function serveBroker(c: Config) {
+  const docker = new Docker(c);
+  await docker.doctor();
+  if (existsSync(c.runtime.socket))
+    throw new Error(
+      "Broker socket exists; systemd must remove stale runtime directory",
+    );
+  let pending = Promise.resolve();
+  const server = createServer((req, res) => {
+    let size = 0;
+    const chunks: Buffer[] = [];
+    req.on("data", (b: Buffer) => {
+      size += b.length;
+      if (size > 70000) {
+        res.writeHead(413).end();
+        req.destroy();
+      } else chunks.push(b);
+    });
+    req.on("end", () => {
+      const operation = async () => {
+        try {
+          if (req.method !== "POST" || req.url !== "/")
+            throw new Error("Invalid endpoint");
+          const r = requestSchema.parse(
+            JSON.parse(Buffer.concat(chunks).toString()),
+          );
+          let value: unknown;
+          switch (r.op) {
+            case "doctor":
+              value = await docker.doctor();
+              break;
+            case "list":
+              value = await docker.list();
+              break;
+            case "create":
+              value = await docker.create(r);
+              break;
+            case "start":
+              await docker.start(r.name, r.jit);
+              break;
+            case "remove":
+              await docker.remove(r.name);
+          }
+          res.setHeader("content-type", "application/json");
+          res.end(JSON.stringify({ ok: true, value: value ?? null }));
+        } catch {
+          res.writeHead(400, { "content-type": "application/json" }).end(
+            JSON.stringify({
+              ok: false,
+              error:
+                "Runtime operation rejected; check policy and runtime verification",
+            }),
+          );
+        }
+      };
+      pending = pending.then(operation, operation);
+    });
+  });
+  server.requestTimeout = 10000;
+  server.headersTimeout = 10000;
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(c.runtime.socket, () => {
+      chmodSync(c.runtime.socket, 0o660);
+      resolve();
+    });
+  });
+  return server;
+}

@@ -1,0 +1,73 @@
+# Replace all zero digests with reviewed image digests. See docs/installation.md.
+version: 1
+instance:
+  name: personal-ci
+github:
+  owner: your-github-username
+  installation_id: 123456
+repositories:
+  include: ["*"]
+  exclude: [self-hosted-ci]
+  # Explicit opt-in after reviewing every workflow and collaborator.
+  trusted: []
+scheduler:
+  maximum: 3
+  max_jobs_per_repository: 1
+  low_resource: auto
+  idle_timeout_seconds: 300
+  startup_timeout_seconds: 120
+  max_attempts: 3
+resources:
+  reserve_cpu: 0.5
+  reserve_memory_mb: 1536
+  minimum_free_disk_gb: 15
+  max_cpu_percent: 90
+  max_memory_percent: 85
+polling:
+  active_seconds: 30
+  idle_seconds: 300
+  discovery_seconds: 300
+security:
+  trusted_branches: [main]
+  allowed_events: [push, workflow_dispatch]
+runtime:
+  socket: /run/self-hosted-ci-runtime/broker.sock
+  docker_host: unix:///run/user/1001/docker.sock
+  pids_limit: 512
+profiles:
+  light:
+    image: ghcr.io/swarupcs/self-hosted-ci-node@sha256:0000000000000000000000000000000000000000000000000000000000000000
+    cpu: 0.75
+    memory_mb: 1024
+    disk_gb: 8
+    timeout_minutes: 20
+  node:
+    image: ghcr.io/swarupcs/self-hosted-ci-node@sha256:0000000000000000000000000000000000000000000000000000000000000000
+    cpu: 1.5
+    memory_mb: 2048
+    disk_gb: 8
+    timeout_minutes: 30
+  express:
+    image: ghcr.io/swarupcs/self-hosted-ci-node@sha256:0000000000000000000000000000000000000000000000000000000000000000
+    cpu: 1.5
+    memory_mb: 2048
+    disk_gb: 8
+    timeout_minutes: 30
+  nextjs:
+    image: ghcr.io/swarupcs/self-hosted-ci-node@sha256:0000000000000000000000000000000000000000000000000000000000000000
+    cpu: 2
+    memory_mb: 3072
+    disk_gb: 8
+    timeout_minutes: 45
+  playwright:
+    image: ghcr.io/swarupcs/self-hosted-ci-playwright@sha256:0000000000000000000000000000000000000000000000000000000000000000
+    cpu: 2
+    memory_mb: 4096
+    disk_gb: 8
+    timeout_minutes: 60
+  monorepo:
+    image: ghcr.io/swarupcs/self-hosted-ci-monorepo@sha256:0000000000000000000000000000000000000000000000000000000000000000
+    cpu: 3
+    memory_mb: 6144
+    disk_gb: 12
+    timeout_minutes: 90
