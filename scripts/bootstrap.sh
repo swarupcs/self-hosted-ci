@@ -5,6 +5,7 @@ dry_run=false
 install_mode=
 mode=
 original_directory=$PWD
+export PATH=/opt/self-hosted-ci-tools/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --reuse-existing-runtime|--fresh-install)
@@ -32,6 +33,8 @@ if "$check_only"; then
   bash scripts/preflight.sh --inventory
   exit 0
 fi
+exec 9>/run/lock/self-hosted-ci-bootstrap.lock
+flock -n 9 || { echo 'Another CI bootstrap is running.' >&2; exit 1; }
 for unit in self-hosted-ci.service self-hosted-ci-runtime.service; do
   if systemctl is-active --quiet "$unit"; then
     echo "Drain and stop $unit before reinstalling." >&2
@@ -75,17 +78,21 @@ export CI_BOOTSTRAP_MODE="$mode"
 export GITHUB_APP_ID GITHUB_KEY_FILE
 [[ "$GITHUB_APP_ID" =~ ^[0-9]+$ && -s "$GITHUB_KEY_FILE" ]] || { echo 'Invalid GitHub App ID or key path' >&2; exit 1; }
 if [[ "$install_mode" == fresh-install ]]; then
+  docker_packages=$(dpkg-query -W -f='${db:Status-Status}\n' docker-ce docker.io 2>/dev/null || true)
   if [[ -S /var/run/docker.sock || -d /var/lib/docker/volumes ]] ||
-    systemctl is-active --quiet docker.service; then
+    systemctl is-active --quiet docker.service ||
+    grep -qx installed <<< "$docker_packages"; then
     echo 'Rootful Docker is present. Use --reuse-existing-runtime on this host.' >&2
     exit 1
   fi
   bash scripts/install-dependencies.sh
-  bash scripts/setup-users.sh
-  bash scripts/setup-runtime.sh
 else
-  bash scripts/preflight.sh --reuse-existing-runtime
+  bash scripts/install-reuse-dependencies.sh
 fi
+bash scripts/install-toolchain.sh
+bash scripts/setup-users.sh
+bash scripts/setup-runtime.sh
+bash scripts/preflight.sh --reuse-existing-runtime
 runuser -u ci-manager -- test -r "$GITHUB_KEY_FILE" || {
   if "$reuse_credentials"; then echo 'The manager cannot read its existing key' >&2; exit 1; fi
 }

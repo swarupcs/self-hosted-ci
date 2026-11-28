@@ -8,6 +8,7 @@ StartLimitBurst=10
 [Service]
 User=ci-runtime
 Group=ci-broker
+Environment=PATH=/opt/self-hosted-ci-tools/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 Environment=CONFIG_PATH=/etc/self-hosted-ci/config.yaml
 ExecStart=/usr/bin/env node /opt/self-hosted-ci/dist/cli.js runtime
 Restart=on-failure

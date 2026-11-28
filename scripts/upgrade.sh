@@ -1,5 +1,6 @@
 #!/bin/bash
 set -euo pipefail
+export PATH=/opt/self-hosted-ci-tools/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 [[ $EUID == 0 ]] || { echo 'Run upgrade as root.' >&2; exit 1; }
 : "${RELEASE_DIRECTORY:?Set path to independently verified release checkout}"
 : "${RELEASE_COMMIT:?Set the full commit ID from a trusted release source}"

@@ -11,7 +11,7 @@ sudo bash scripts/bootstrap.sh --check-only
 sudo bash scripts/bootstrap.sh --reuse-existing-runtime --dry-run
 ```
 
-Reuse mode requires the existing `ci-manager` and `ci-runtime` identities in `ci-broker`, a lingering rootless Docker user service with systemd cgroup v2, Node.js 24, pnpm 10, nft, jq, Python 3, SQLite and age. It leaves all system packages alone. If preflight reports a missing package, review its package-manager simulation separately before installing it. An existing rootful daemon, Swarm, Dokploy and a legacy GitHub runner can continue running.
+Reuse mode prepares the dedicated `ci-manager` and `ci-runtime` accounts, the `ci-broker` group, subordinate IDs, permissions and service units. It keeps a compatible running rootless daemon in place or starts a dedicated user service when needed. Missing allowlisted packages are installed only after APT simulation confirms no upgrades, removals, unrelated dependencies or pending configuration of existing packages. Docker rootless extras must match the installed Docker CE version. If APT cannot produce a safe plan, bootstrap prints the offending package and exits before installing packages. An existing rootful daemon, Swarm, Dokploy and a legacy GitHub runner can continue running.
 
 If `/etc/self-hosted-ci/config.yaml` already exists, inspect it before passing it to bootstrap. For a new configuration, build the CLI from this checkout and generate a conservative shared-host template. Replace `APP_INSTALLATION_ID` with the positive numeric installation ID from the existing configuration.
 
@@ -30,13 +30,12 @@ If an existing manager is active, drain it, stop only `self-hosted-ci.service` a
 
 ## Fresh Ubuntu VPS
 
-On a fresh dedicated Ubuntu 24.04 AMD64 or ARM64 VPS, use `--fresh-install` explicitly. It installs prerequisites and refuses a detected running or socket-activated rootful Docker setup. Copy `config/config.example.yaml` to `/secure/config.yaml`, replace the GitHub installation ID, and use the low-resource values from [configuration](configuration.md) if appropriate. Set a reviewed Node.js 24 release and the SHA-256 for its native official archive when Node.js 24 is absent.
+On a fresh dedicated Ubuntu 24.04 AMD64 or ARM64 VPS, use `--fresh-install` explicitly. It installs prerequisites and refuses a detected running or socket-activated rootful Docker setup. Copy `config/config.example.yaml` to `/secure/config.yaml`, replace the GitHub installation ID, and use the low-resource values from [configuration](configuration.md) if appropriate. Bootstrap uses a compatible system Node.js 24 or installs the pinned release with an architecture-specific checksum. The managed Node.js and pnpm files live under `/opt/self-hosted-ci-tools`. A custom Node.js release requires both `NODE_VERSION` and `NODE_SHA256`.
 
 ```bash
 sudo env \
   GITHUB_APP_ID=APP_ID \
   GITHUB_KEY_FILE=/secure/github-app.pem \
-  NODE_VERSION=24.22.3 NODE_SHA256=NATIVE_NODE_ARCHIVE_SHA256 \
   bash scripts/bootstrap.sh --fresh-install --config /secure/config.yaml
 sudo bash /opt/self-hosted-ci/scripts/acceptance-test.sh --online
 ```
