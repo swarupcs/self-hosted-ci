@@ -17,3 +17,11 @@ The installer leaves SSH policy to the administrator. Verify key access before d
 References: [Docker rootless](https://docs.docker.com/engine/security/rootless/), [resource constraints](https://docs.docker.com/engine/containers/resource_constraints/).
 
 The CI network monitor compares the live CI-owned nftables table, local addresses, routes and blocked-network input against the last successful probe. Changes invalidate the network attestation and stop new provisioning. The timer detects drift on its next check and cannot enforce arbitrary upstream routing or firewall policy. The bootstrap network probe includes a temporary loopback listener verified from the host and denied from the runner via RootlessKit's default host gateway. Verify your routed private networks, metadata paths and any custom NAT64 prefixes separately on the live host. Keep sensitive workloads on a separate host if rootless Docker isolation is insufficient for your threat model.
+
+# Distributed security boundary
+
+The API never receives a host Docker or broker socket. The agent uses only the existing allowlisted broker API; no shell operation was added. Production sessions use Secure HttpOnly host-only cookies with CSRF and exact CORS checks. Agent and enrollment secrets are stored centrally as hashes; JIT command payloads use authenticated AES-256-GCM encryption with an independently protected key. Local command records contain fingerprints, not JIT configuration. Rootless, non-root, capability, filesystem, network and resource enforcement remain in the preserved broker/adapter/scripts below.
+
+Reservations are not released merely because a worker disappears. Cleanup requires a worker destruction event and GitHub registration removal. GitHub's actual assignment is reconciled by runner ID; the originally queued job is only demand intent. A revoked credential does not kill jobs. Server switch uncertainty remains blocked rather than silently cut over. Treat a compromised worker OS as compromised; its signed-in agent reports cannot establish an independent hardware attestation.
+
+Remaining hardening and manual isolation acceptance are explicitly tracked in [implementation checklist](implementation-checklist.md) and [distributed acceptance](distributed-acceptance.md). Do not infer production readiness from mocked Docker/GitHub tests.

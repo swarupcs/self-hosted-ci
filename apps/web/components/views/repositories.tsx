@@ -1,0 +1,395 @@
+"use client";
+import Link from "next/link";
+import { useQuery } from "@tanstack/react-query";
+import { toast } from "sonner";
+import { request } from "../../lib/api";
+import {
+  Badge,
+  Confirm,
+  Editor,
+  Empty,
+  Failure,
+  KeyValues,
+  Loading,
+  Tabs,
+  timeAgo,
+  type Options,
+} from "../ui";
+import { AuditFor } from "./servers";
+
+export function useServerOptions(): Options {
+  const servers = useQuery({
+    queryKey: ["server-options"],
+    queryFn: () => request("servers?size=200"),
+  });
+  const profiles = useQuery({
+    queryKey: ["profile-options"],
+    queryFn: () => request("profiles?size=200"),
+  });
+  const list = (servers.data?.items ?? [])
+    .filter((s: any) => !["revoked", "decommissioned"].includes(s.state))
+    .map((s: any) => ({
+      value: s.id,
+      label: `${s.name} (${s.capabilities?.architecture ?? "unknown"})`,
+    }));
+  const names = [
+    ...new Set<string>(
+      (profiles.data?.items ?? [])
+        .filter((p: any) => p.approved)
+        .map((p: any) => p.name),
+    ),
+  ].map((n) => ({ value: n, label: n }));
+  return {
+    serverId: list,
+    fallbackServerId: list,
+    serverIds: list,
+    profile: names,
+    defaultProfile: names,
+  };
+}
+export function policyDefaults(p: any) {
+  return {
+    trusted: !!p?.trusted,
+    enabled: !!p?.enabled,
+    paused: !!p?.paused,
+    branches: p?.branches ?? ["main"],
+    events: p?.events ?? ["push", "workflow_dispatch"],
+    assignment: p?.assignment ?? (p?.serverId ? "dedicated" : "global"),
+    serverId: p?.serverId ?? null,
+    serverIds: p?.serverIds ?? [],
+    fallbackServerId: p?.fallbackServerId ?? null,
+    architectures: p?.architectures ?? ["amd64", "arm64"],
+    maximum: p?.maximum ?? 1,
+    profile: p?.profile ?? null,
+    timeoutMinutes: p?.timeoutMinutes ?? null,
+  };
+}
+export function RepositoryActions({ row }: { row: any }) {
+  const options = useServerOptions();
+  return (
+    <div className="actions">
+      <Editor
+        title={"Policy: " + row.name}
+        label="Edit policy"
+        description="Trust allows this repository's same-repository runs to use your servers. Strict single-active mode ignores repository server assignment."
+        initial={policyDefaults(row.policy)}
+        options={options}
+        submit={(v) => request(`repositories/${row.id}/policy`, "PATCH", v)}
+      />
+      <Link href={`/repositories/${row.id}`}>Details</Link>
+    </div>
+  );
+}
+export function BulkRepositories({
+  ids,
+  clear,
+}: {
+  ids: string[];
+  clear: () => void;
+}) {
+  const options = useServerOptions();
+  if (!ids.length) return null;
+  const run = async (changes: Record<string, unknown>) => {
+    const r = await request("repositories/bulk", "POST", {
+      ids,
+      changes,
+      confirm: true,
+    });
+    const failed = r.results.filter((x: any) => !x.ok);
+    if (failed.length)
+      toast.warning(
+        `${failed.length} repositories were not updated: ${failed[0].error}`,
+      );
+    clear();
+  };
+  return (
+    <div className="notice bulk">
+      <strong>{ids.length} selected</strong>
+      <div className="actions">
+        <Confirm
+          label="Trust"
+          detail={`Trust ${ids.length} repositories. Only eligible private repositories can be trusted. Requires recent authentication.`}
+          run={() => run({ trusted: true })}
+        />
+        <Confirm
+          label="Untrust"
+          detail={`Remove trust from ${ids.length} repositories. Queued jobs stop being provisioned.`}
+          run={() => run({ trusted: false, enabled: false })}
+        />
+        <Confirm
+          label="Enable CI"
+          detail="Enable CI for the selected trusted repositories."
+          run={() => run({ enabled: true })}
+        />
+        <Confirm
+          label="Disable CI"
+          detail="Disable CI for the selected repositories."
+          run={() => run({ enabled: false })}
+        />
+        <Editor
+          title="Bulk server assignment"
+          label="Assign servers"
+          options={options}
+          initial={{ assignment: "global", serverId: null, serverIds: [] }}
+          submit={(v) => run(v)}
+        />
+        <Editor
+          title="Bulk profile and limits"
+          label="Profile and limits"
+          options={options}
+          initial={{ profile: null, maximum: 1 }}
+          submit={(v) => run(v)}
+        />
+        <button onClick={clear}>Clear selection</button>
+      </div>
+    </div>
+  );
+}
+export function RepositoryDetail({ id }: { id: string }) {
+  const q = useQuery({
+    queryKey: ["repository", id],
+    queryFn: () => request(`repositories/${id}`),
+    refetchInterval: 15000,
+  });
+  if (q.isLoading) return <Loading />;
+  if (q.error) return <Failure error={q.error} retry={() => q.refetch()} />;
+  const d = q.data,
+    r = d.repository,
+    p = policyDefaults(r.policy);
+  return (
+    <>
+      <p>
+        <Link href="/repositories">← All repositories</Link>
+      </p>
+      <div className="page-subheading">
+        <h2>{r.name}</h2>
+        <p>
+          <Badge
+            value={
+              r.metadata?.visibility ??
+              (r.metadata?.private ? "private" : "public")
+            }
+            tone="neutral"
+          />{" "}
+          <Badge
+            value={
+              r.eligible
+                ? p.trusted
+                  ? "trusted"
+                  : "needs review"
+                : "ineligible"
+            }
+          />{" "}
+          {p.enabled && <Badge value="CI enabled" tone="trusted" />}{" "}
+          {p.paused && <Badge value="paused" />}
+          {r.metadata?.html_url && (
+            <a href={r.metadata.html_url} target="_blank" rel="noreferrer">
+              {" "}
+              Open on GitHub
+            </a>
+          )}
+        </p>
+      </div>
+      <RepositoryActions row={r} />
+      <Tabs
+        tabs={[
+          [
+            "Overview",
+            <KeyValues
+              key="o"
+              entries={[
+                ["Queued jobs", d.counts.queued],
+                ["Running jobs", d.counts.running],
+                [
+                  "Eligibility",
+                  r.eligible
+                    ? "Eligible"
+                    : (r.metadata?.eligibility ?? []).join("; ") ||
+                      "Not eligible",
+                ],
+                ["Default branch", r.metadata?.default_branch],
+                ["Last synchronized", timeAgo(r.updated_at)],
+                ["Server assignment", p.assignment],
+                ["Runner profile", p.profile ?? "From workflow labels"],
+                ["Concurrency", p.maximum],
+              ]}
+            />,
+          ],
+          ["Onboarding", <Onboarding key="b" id={id} />],
+          [
+            "Workflows",
+            d.workflows.length ? (
+              <ul className="list" key="w">
+                {d.workflows.map((w: any) => (
+                  <li key={w.id}>
+                    <Link href={`/workflows/${w.id}`}>{w.name}</Link>{" "}
+                    <Badge value={w.state} /> <code>{w.path}</code>
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <Empty key="w" title="No workflows" />
+            ),
+          ],
+          [
+            "Runs",
+            d.runs.length ? (
+              <ul className="list" key="r">
+                {d.runs.map((x: any) => (
+                  <li key={x.id}>
+                    <Link href={`/runs/${x.id}`}>
+                      {x.metadata?.name ?? x.id}
+                    </Link>{" "}
+                    <Badge value={x.conclusion ?? x.status} />{" "}
+                    <span className="muted">
+                      {x.branch} · {x.event} · {timeAgo(x.updated_at)}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <Empty key="r" title="No runs" />
+            ),
+          ],
+          [
+            "Jobs",
+            d.jobs.length ? (
+              <ul className="list" key="j">
+                {d.jobs.map((x: any) => (
+                  <li key={x.id}>
+                    <Link href={`/jobs/${x.id}`}>
+                      {x.metadata?.name ?? x.id}
+                    </Link>{" "}
+                    <Badge value={x.conclusion ?? x.status} />{" "}
+                    {x.waiting_reason && (
+                      <span className="muted">Waiting: {x.waiting_reason}</span>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <Empty key="j" title="No jobs" />
+            ),
+          ],
+          [
+            "Runner history",
+            d.runners.length ? (
+              <ul className="list" key="h">
+                {d.runners.map((x: any) => (
+                  <li key={x.name}>
+                    <Link href={`/runners/${encodeURIComponent(x.name)}`}>
+                      {x.name}
+                    </Link>{" "}
+                    <Badge value={x.state} />{" "}
+                    {x.failure_reason && (
+                      <span className="muted">{x.failure_reason}</span>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <Empty key="h" title="No runners" />
+            ),
+          ],
+          [
+            "Configuration",
+            <pre key="c">{JSON.stringify(r.policy, null, 2)}</pre>,
+          ],
+          [
+            "Policy history",
+            <ul className="list" key="p">
+              {d.policyHistory.map((h: any, i: number) => (
+                <li key={i}>
+                  <span className="muted">
+                    {new Date(h.created_at).toLocaleString()}
+                  </span>{" "}
+                  trusted {String(h.policy.trusted)} · enabled{" "}
+                  {String(h.policy.enabled)} · {h.policy.assignment ?? "global"}
+                </li>
+              ))}
+            </ul>,
+          ],
+          ["Audit", <AuditFor key="a" target={String(r.id)} />],
+        ]}
+      />
+    </>
+  );
+}
+function Onboarding({ id }: { id: string }) {
+  const q = useQuery({
+    queryKey: ["onboarding", id],
+    queryFn: () => request(`repositories/${id}/onboarding`),
+    staleTime: 60000,
+  });
+  if (q.isLoading) return <Loading label="Inspecting workflows" />;
+  if (q.error) return <Failure error={q.error} retry={() => q.refetch()} />;
+  const d = q.data;
+  return (
+    <section>
+      <p>
+        <Badge value={d.status} /> {d.notice}
+      </p>
+      <h3>Portable runner labels</h3>
+      <pre>{d.snippet}</pre>
+      <button
+        onClick={() =>
+          void navigator.clipboard
+            ?.writeText(d.snippet)
+            .then(() => toast.success("Snippet copied"))
+        }
+      >
+        Copy snippet
+      </button>
+      {d.workflows.map((w: any) => (
+        <article className="panel" key={w.path}>
+          <h4>
+            {w.workflow} <code>{w.path}</code>
+          </h4>
+          {w.error ? (
+            <p className="notice">{w.error}</p>
+          ) : (
+            <>
+              {w.editUrl && (
+                <a href={w.editUrl} target="_blank" rel="noreferrer">
+                  Edit on GitHub
+                </a>
+              )}
+              <p className="muted">
+                Triggers: {w.triggers.join(", ") || "none"}
+              </p>
+              {w.warnings.map((x: string) => (
+                <p className="notice" key={x}>
+                  {x}
+                </p>
+              ))}
+              <ul className="list">
+                {w.jobs.map((j: any) => (
+                  <li key={j.name}>
+                    <strong>{j.name}</strong> <Badge value={j.status} />{" "}
+                    <code>{JSON.stringify(j.labels)}</code>{" "}
+                    <span className="muted">
+                      {j.runner} · {j.architecture}
+                    </span>
+                    {j.reasons.length > 0 && (
+                      <ul>
+                        {j.reasons.map((x: string) => (
+                          <li key={x}>{x}</li>
+                        ))}
+                      </ul>
+                    )}
+                    {j.runner !== "platform" && (
+                      <details>
+                        <summary>Migration preview</summary>
+                        <pre>{`- runs-on: ${JSON.stringify(j.labels)}\n+ ${d.snippet}`}</pre>
+                      </details>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            </>
+          )}
+        </article>
+      ))}
+    </section>
+  );
+}

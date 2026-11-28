@@ -1,5 +1,17 @@
 # Backup, migration and recovery
 
+## Legacy manager to distributed worker
+
+Keep your existing runners until live acceptance passes. First pause and drain the original manager; inspect containers and GitHub registrations, then take an encrypted configuration/SQLite backup using the existing tools. Stop and disable only `self-hosted-ci.service` after the drain finishes. Stop the restricted broker only for its installation step; never stop rootful Docker, Swarm, Dokploy or unrelated runners.
+
+Deploy the API, PostgreSQL schema and web dashboard following their guides. Reconfigure the App key only in protected backend secrets. Discover repositories and review/import each repository policy through the dashboard; automatic legacy trust import is not implemented. Compare immutable repository IDs and branches rather than blindly importing names.
+
+Enroll the existing VPS through `scripts/install-agent.sh --reuse-existing-runtime` with reviewed YAML and a one-time token. It starts on standby with its own SQLite file. Verify rootless/network/image health, select the server through switch preview and complete disposable-repository acceptance before resuming central scheduling. Remove the old worker-local App key only after separately verifying the backend key and migration. The worker systemd unit conflicts with the legacy manager, but an independent legacy process on another host must also be stopped manually.
+
+Never start the original standalone scheduler after activating the central scheduler unless the central scheduler is paused, drained and stopped for the affected repositories. Do not restore a legacy backup and resume it automatically. See [distributed acceptance](distributed-acceptance.md).
+
+## Preserved standalone recovery
+
 Drain with the manager running: `sudo -u ci-manager self-hosted-ci drain`. It pauses new provisioning and waits for resources to be cleaned. A stale heartbeat fails the command while leaving scheduling paused.
 
 For daily encrypted backups, install config/backup.env.example as /etc/self-hosted-ci/backup.env, root mode 0600. Set an age public recipient and external mounted destination. The backup fails if the destination resolves to the root filesystem. Test the service and decrypt a copy off-host. The timer runs daily with jitter. Archives contain consistent SQLite and YAML, excluding App keys. Store the App key and age private identity separately in an encrypted vault. Archives are retained by default. On a dedicated external backup directory, set `BACKUP_RETENTION_DAYS` to opt into deleting expired CI archives after a new archive succeeds.

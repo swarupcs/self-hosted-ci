@@ -1,3 +1,7 @@
+**/.next/
+**/dist/
+**/node_modules/
+.tools/
+test-results/
+playwright-report/
 pnpm-lock.yaml
-dist
-node_modules

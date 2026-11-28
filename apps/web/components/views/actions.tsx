@@ -1,0 +1,450 @@
+"use client";
+import Link from "next/link";
+import { useState } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { toast } from "sonner";
+import { download, request } from "../../lib/api";
+import {
+  Badge,
+  Confirm,
+  Editor,
+  Empty,
+  Failure,
+  KeyValues,
+  Loading,
+  Tabs,
+  duration,
+  timeAgo,
+} from "../ui";
+
+function useOperations(target: string) {
+  return useQuery({
+    queryKey: ["github-operations", target],
+    queryFn: () =>
+      request(`github/operations?target=${encodeURIComponent(target)}`),
+    refetchInterval: 5000,
+  });
+}
+/** Requested GitHub operations show their real state: pending until GitHub reports the result. */
+export function OperationStates({ target }: { target: string }) {
+  const q = useOperations(target);
+  if (!q.data?.items?.length) return null;
+  return (
+    <ul className="list operations" aria-label="Requested GitHub operations">
+      {q.data.items.slice(0, 5).map((o: any) => (
+        <li key={o.id}>
+          <code>{o.kind}</code> <Badge value={o.state} />{" "}
+          <span className="muted">{timeAgo(o.created_at)}</span>{" "}
+          {o.error && <span className="muted">{o.error}</span>}
+        </li>
+      ))}
+    </ul>
+  );
+}
+function PermissionNotice({ operation }: { operation: string }) {
+  const q = useQuery({
+    queryKey: ["github-permissions"],
+    queryFn: () => request("github/permissions"),
+    staleTime: 60000,
+  });
+  const gap = q.data?.missing?.find((m: any) => m.operation === operation);
+  return gap ? (
+    <p className="notice">
+      Requires GitHub App permission {gap.permission}:{gap.level}.
+    </p>
+  ) : null;
+}
+export function WorkflowActions({ row }: { row: any }) {
+  return (
+    <div className="actions">
+      <Editor
+        title="Dispatch workflow"
+        label="Dispatch"
+        description="Only workflows with a workflow_dispatch trigger accept dispatch. Inputs must match the workflow definition."
+        initial={{ ref: "main", inputs: {} }}
+        submit={(v) => request(`workflows/${row.id}/dispatch`, "POST", v)}
+      />
+      {row.state === "active" ? (
+        <Confirm
+          label="Disable"
+          detail="Disable this workflow on GitHub. Scheduled and push triggers stop until it is enabled again."
+          run={() =>
+            request(`workflows/${row.id}/state`, "POST", { enabled: false })
+          }
+        />
+      ) : (
+        <Confirm
+          label="Enable"
+          detail="Enable this workflow on GitHub."
+          run={() =>
+            request(`workflows/${row.id}/state`, "POST", { enabled: true })
+          }
+        />
+      )}
+      <Link href={`/workflows/${row.id}`}>Details</Link>
+    </div>
+  );
+}
+export function WorkflowDetail({ id }: { id: string }) {
+  const q = useQuery({
+    queryKey: ["entity", "workflows", id],
+    queryFn: () => request(`entities/workflows/${id}`),
+  });
+  const inspection = useQuery({
+    queryKey: ["compatibility", id],
+    queryFn: () => request(`workflows/${id}/compatibility`),
+    enabled: false,
+  });
+  if (q.isLoading) return <Loading />;
+  if (q.error) return <Failure error={q.error} retry={() => q.refetch()} />;
+  const w = q.data.record;
+  const history = q.data.related ?? [];
+  return (
+    <>
+      <p>
+        <Link href="/workflows">← All workflows</Link>
+      </p>
+      <div className="page-subheading">
+        <h2>{w.name}</h2>
+        <p>
+          <Badge value={w.state} /> <code>{w.path}</code>
+        </p>
+      </div>
+      <WorkflowActions row={w} />
+      <PermissionNotice operation="dispatch" />
+      <OperationStates target={String(id)} />
+      <Tabs
+        tabs={[
+          [
+            "Runs",
+            history.length ? (
+              <ul className="list" key="r">
+                {history.map((r: any) => (
+                  <li key={r.id}>
+                    <Link href={`/runs/${r.id}`}>#{r.id}</Link>{" "}
+                    <Badge value={r.conclusion ?? r.status} />{" "}
+                    <span className="muted">
+                      {r.branch} · {r.event} · {timeAgo(r.updated_at)}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <Empty key="r" title="No synchronized runs" />
+            ),
+          ],
+          [
+            "Compatibility",
+            <section key="c">
+              <button onClick={() => void inspection.refetch()}>
+                Inspect workflow file
+              </button>
+              {inspection.error && <Failure error={inspection.error} />}
+              {inspection.data && (
+                <>
+                  <p className="muted">
+                    Triggers: {inspection.data.triggers.join(", ") || "none"}
+                  </p>
+                  {inspection.data.warnings.map((x: string) => (
+                    <p className="notice" key={x}>
+                      {x}
+                    </p>
+                  ))}
+                  <ul className="list">
+                    {inspection.data.jobs.map((j: any) => (
+                      <li key={j.name}>
+                        <strong>{j.name}</strong> <Badge value={j.status} />{" "}
+                        <code>{JSON.stringify(j.labels)}</code>
+                        {j.reasons.length > 0 && (
+                          <ul>
+                            {j.reasons.map((x: string) => (
+                              <li key={x}>{x}</li>
+                            ))}
+                          </ul>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                </>
+              )}
+            </section>,
+          ],
+        ]}
+      />
+    </>
+  );
+}
+export function RunActions({ row }: { row: any }) {
+  const running = [
+    "queued",
+    "in_progress",
+    "waiting",
+    "requested",
+    "pending",
+  ].includes(row.status);
+  return (
+    <div className="actions">
+      {running && (
+        <Confirm
+          label="Cancel run"
+          detail="Ask GitHub to cancel this run. The run shows as cancelled only after GitHub reports it."
+          run={() =>
+            request(`runs/${row.id}/action`, "POST", { action: "cancel" })
+          }
+        />
+      )}
+      {!running && (
+        <Confirm
+          label="Rerun"
+          detail="Ask GitHub to rerun every job in this run."
+          run={() =>
+            request(`runs/${row.id}/action`, "POST", { action: "rerun" })
+          }
+        />
+      )}
+      {!running && row.conclusion === "failure" && (
+        <Confirm
+          label="Rerun failed jobs"
+          detail="Ask GitHub to rerun only the failed jobs."
+          run={() =>
+            request(`runs/${row.id}/action`, "POST", { action: "rerun-failed" })
+          }
+        />
+      )}
+      <Link href={`/runs/${row.id}`}>Details</Link>
+    </div>
+  );
+}
+export function RunDetail({ id }: { id: string }) {
+  const q = useQuery({
+    queryKey: ["entity", "runs", id],
+    queryFn: () => request(`entities/runs/${id}`),
+    refetchInterval: 10000,
+  });
+  const [artifactsOpen, setArtifactsOpen] = useState(false);
+  const artifacts = useQuery({
+    queryKey: ["artifacts", id],
+    queryFn: () => request(`runs/${id}/artifacts`),
+    enabled: artifactsOpen,
+  });
+  if (q.isLoading) return <Loading />;
+  if (q.error) return <Failure error={q.error} retry={() => q.refetch()} />;
+  const r = q.data.record,
+    m = r.metadata ?? {};
+  const list = q.data.related ?? [];
+  return (
+    <>
+      <p>
+        <Link href="/runs">← All runs</Link>
+      </p>
+      <div className="page-subheading">
+        <h2>
+          {m.name ?? "Run"} #{r.id}
+        </h2>
+        <p>
+          <Badge value={r.conclusion ?? r.status} />{" "}
+          <span className="muted">
+            {r.branch} · {r.event} · attempt {r.attempt}
+          </span>{" "}
+          {m.html_url && (
+            <a href={m.html_url} target="_blank" rel="noreferrer">
+              Open on GitHub
+            </a>
+          )}
+        </p>
+      </div>
+      <RunActions row={r} />
+      <OperationStates target={String(id)} />
+      <Tabs
+        tabs={[
+          [
+            "Jobs",
+            list.length ? (
+              <ul className="list" key="j">
+                {list.map((j: any) => (
+                  <li key={j.id}>
+                    <Link href={`/jobs/${j.id}`}>{j.name ?? j.id}</Link>{" "}
+                    <Badge value={j.conclusion ?? j.status} />{" "}
+                    {j.server_name && (
+                      <span className="muted">on {j.server_name}</span>
+                    )}{" "}
+                    {j.waiting_reason && (
+                      <span className="muted">Waiting: {j.waiting_reason}</span>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <Empty key="j" title="No jobs synchronized" />
+            ),
+          ],
+          [
+            "Attempts",
+            <ul className="list" key="a">
+              {q.data.history.map((a: any) => (
+                <li key={a.attempt}>
+                  Attempt {a.attempt} <Badge value={a.conclusion ?? a.status} />{" "}
+                  <span className="muted">{timeAgo(a.updated_at)}</span>
+                </li>
+              ))}
+            </ul>,
+          ],
+          [
+            "Logs and artifacts",
+            <section key="l">
+              <p className="muted">
+                GitHub provides complete logs after jobs finish. Downloads use
+                short-lived GitHub links.
+              </p>
+              <button
+                onClick={() =>
+                  download(`runs/${id}/logs`).catch((e) =>
+                    toast.error(e.message),
+                  )
+                }
+              >
+                Download run logs
+              </button>
+              <button onClick={() => setArtifactsOpen(true)}>
+                List artifacts
+              </button>
+              {artifacts.error && <Failure error={artifacts.error} />}
+              {artifacts.data &&
+                (artifacts.data.items.length ? (
+                  <ul className="list">
+                    {artifacts.data.items.map((a: any) => (
+                      <li key={a.id}>
+                        {a.name}{" "}
+                        <span className="muted">
+                          {(a.sizeInBytes / 1048576).toFixed(1)} MB
+                        </span>{" "}
+                        {a.expired ? (
+                          <Badge value="expired" />
+                        ) : (
+                          <button
+                            onClick={() =>
+                              download(
+                                `runs/${id}/artifacts/${a.id}/download`,
+                              ).catch((e) => toast.error(e.message))
+                            }
+                          >
+                            Download
+                          </button>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                ) : (
+                  <p className="muted">No artifacts.</p>
+                ))}
+            </section>,
+          ],
+        ]}
+      />
+    </>
+  );
+}
+export function JobDetail({ id }: { id: string }) {
+  const q = useQuery({
+    queryKey: ["entity", "jobs", id],
+    queryFn: () => request(`entities/jobs/${id}`),
+    refetchInterval: 10000,
+  });
+  if (q.isLoading) return <Loading />;
+  if (q.error) return <Failure error={q.error} retry={() => q.refetch()} />;
+  const j = q.data.record,
+    m = j.metadata ?? {},
+    row = q.data.related?.[0];
+  const started = m.started_at ? new Date(m.started_at).getTime() : null,
+    completed = m.completed_at ? new Date(m.completed_at).getTime() : null;
+  return (
+    <>
+      <p>
+        <Link href="/jobs">← All jobs</Link>
+      </p>
+      <div className="page-subheading">
+        <h2>{m.name ?? `Job ${j.id}`}</h2>
+        <p>
+          <Badge value={j.conclusion ?? j.status} />{" "}
+          {m.html_url && (
+            <a href={m.html_url} target="_blank" rel="noreferrer">
+              Open on GitHub
+            </a>
+          )}
+        </p>
+      </div>
+      <div className="actions">
+        {j.status === "completed" && (
+          <Confirm
+            label="Rerun job"
+            detail="Ask GitHub to rerun this job."
+            run={() => request(`jobs/${id}/rerun`, "POST", {})}
+          />
+        )}
+        {j.status === "completed" && (
+          <button
+            onClick={() =>
+              download(`jobs/${id}/logs`).catch((e) => toast.error(e.message))
+            }
+          >
+            Download job log
+          </button>
+        )}
+        {j.status === "queued" && (
+          <Confirm
+            label="Retry provisioning"
+            detail="Reset bounded infrastructure retries after previous reservations are fully reconciled."
+            run={() => request(`jobs/${id}/retry-provision`, "POST", {})}
+          />
+        )}
+        <Link href={`/runs/${j.run_id}`}>Workflow run</Link>
+      </div>
+      <OperationStates target={String(j.run_id)} />
+      <KeyValues
+        entries={[
+          ["Labels", <code key="l">{JSON.stringify(j.labels)}</code>],
+          ["Waiting reason", row?.waiting_reason],
+          ["Assigned server", row?.server_name],
+          [
+            "Runner",
+            row?.runner_name ? (
+              <Link
+                key="r"
+                href={`/runners/${encodeURIComponent(row.runner_name)}`}
+              >
+                {row.runner_name}
+              </Link>
+            ) : null,
+          ],
+          [
+            "Started",
+            m.started_at ? new Date(m.started_at).toLocaleString() : null,
+          ],
+          [
+            "Duration",
+            started && completed
+              ? duration((completed - started) / 1000)
+              : null,
+          ],
+          ["Attempt", j.attempt],
+        ]}
+      />
+      <h3>Status history</h3>
+      <ul className="list">
+        {q.data.history.map((h: any) => (
+          <li key={h.id}>
+            <Badge value={h.conclusion ?? h.status} />{" "}
+            <span className="muted">
+              {new Date(h.created_at).toLocaleString()}
+            </span>
+          </li>
+        ))}
+      </ul>
+      <p className="muted">
+        GitHub does not offer unrestricted live log streaming to this platform.
+        Step status refreshes from synchronization; full logs are available
+        after completion.
+      </p>
+    </>
+  );
+}

@@ -11,3 +11,7 @@ Eligibility requires owner match, private visibility, active/nonfork status, inc
 Demand comes only from push/workflow_dispatch on configured branches from the same repository. These filters cannot restrict GitHub assignment to an online runner. Every workflow that requests matching labels must be trusted. Do not expose matching labels to pull_request/pull_request_target workflows or permit untrusted workflow changes on trusted branches.
 
 References: [runner API](https://docs.github.com/en/rest/actions/self-hosted-runners), [Actions security](https://docs.github.com/en/actions/security-for-github-actions/security-guides/security-hardening-for-github-actions).
+
+# Distributed deployment note
+
+For the distributed API, put `GITHUB_APP_ID`, the installation owner/ID YAML and the App PEM only in protected backend deployment configuration. Workers do not need the PEM or installation tokens. Existing repository discovery, owner validation, JIT and rate-limit logic is reused. Workflow dispatch/cancel/rerun additionally require Actions write permission; monitoring can use Actions read. Adjust App permissions manually and review installation access; the application never changes them automatically. Workflow compatibility inspection requires Contents read. See [Dokploy deployment](dokploy-deployment.md), [onboarding](repository-onboarding.md) and [authentication](authentication.md).

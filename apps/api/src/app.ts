@@ -1,0 +1,805 @@
+import express, {
+  type Request,
+  type Response,
+  type NextFunction,
+} from "express";
+import cookieParser from "cookie-parser";
+import helmet from "helmet";
+import { randomUUID } from "node:crypto";
+import { z } from "zod";
+import {
+  schemaVersion,
+  systemSettings,
+  transaction,
+  type DB,
+} from "@self-hosted-ci/database";
+import {
+  heartbeatSchema,
+  profileSchema,
+  connectionState,
+} from "@self-hosted-ci/shared";
+import { databaseRateLimit, verifyWebhook } from "./auth.js";
+import { cipher, hash, token } from "./crypto.js";
+import { envSchema } from "./config.js";
+import type { Scheduler } from "./scheduler.js";
+import type { GitHubSync } from "./github.js";
+import { audit, enqueue } from "./queue.js";
+import { operations } from "./operations.js";
+import { actions } from "./actions.js";
+import { inspectWorkflowFile } from "./inventory.js";
+import { HttpError, conflict } from "./errors.js";
+import { publicAuth, sessionRoutes, recentAuth } from "./routes/auth.js";
+import { servers } from "./routes/servers.js";
+import { scheduling } from "./routes/scheduling.js";
+import { repositories } from "./routes/repositories.js";
+import { insights } from "./routes/insights.js";
+import { openapi } from "./openapi.js";
+
+interface ListQuery {
+  from: string;
+  columns: string;
+  order: string;
+  search: string;
+  filter?: string;
+}
+/** Paginated administrator listings. Identifiers are fixed; user input is always parameterized. */
+const lists: Record<string, ListQuery> = {
+  repositories: {
+    from: "repositories t",
+    columns:
+      "t.*,(SELECT count(*)::int FROM jobs WHERE repo_id=t.id AND status='queued') AS queued,(SELECT count(*)::int FROM jobs WHERE repo_id=t.id AND status='in_progress') AS running,(SELECT conclusion FROM workflow_runs WHERE repo_id=t.id ORDER BY updated_at DESC LIMIT 1) AS latest_conclusion",
+    order: "t.name",
+    search: "t.name",
+    filter:
+      "CASE WHEN NOT t.eligible THEN 'ineligible' WHEN (t.policy->>'trusted')::boolean THEN CASE WHEN (t.policy->>'enabled')::boolean THEN 'enabled' ELSE 'trusted' END ELSE 'needs-review' END",
+  },
+  workflows: {
+    from: "workflows t JOIN repositories r ON r.id=t.repo_id",
+    columns: "t.*,r.name AS repository",
+    order: "r.name,t.name",
+    search: "t.name || ' ' || r.name",
+    filter: "t.state",
+  },
+  runs: {
+    from: "workflow_runs t JOIN repositories r ON r.id=t.repo_id",
+    columns: "t.*,r.name AS repository,t.metadata->>'name' AS name",
+    order: "t.updated_at DESC",
+    search:
+      "coalesce(t.metadata->>'name','') || ' ' || r.name || ' ' || coalesce(t.branch,'')",
+    filter: "t.status",
+  },
+  jobs: {
+    from: "jobs t JOIN repositories r ON r.id=t.repo_id LEFT JOIN job_scheduling_decisions d ON d.job_id=t.id LEFT JOIN runner_instances ri ON ri.actual_job_id=t.id LEFT JOIN servers s ON s.id=ri.server_id",
+    columns:
+      "t.*,r.name AS repository,t.metadata->>'name' AS name,d.reason AS waiting_reason,d.unschedulable,ri.name AS runner_name,s.name AS server_name",
+    order: "t.updated_at DESC",
+    search: "coalesce(t.metadata->>'name','') || ' ' || r.name",
+    filter: "t.status",
+  },
+  servers: {
+    from: "servers t",
+    columns:
+      "t.id,t.name,t.mode,t.state,t.provider,t.priority,t.generation,t.heartbeat_at,t.capabilities,t.configuration,t.credential_expires_at,t.agent_state,t.created_at,(SELECT count(*)::int FROM job_reservations WHERE server_id=t.id) AS reserved",
+    order: "t.priority,t.created_at",
+    search: "t.name",
+    filter: "t.state",
+  },
+  runners: {
+    from: "runner_instances t JOIN servers s ON s.id=t.server_id JOIN repositories r ON r.id=t.repo_id JOIN runner_profiles p ON p.id=t.profile_id",
+    columns:
+      "t.name,t.state,t.server_id,s.name AS server_name,t.repo_id,r.name AS repository,t.job_id,t.actual_job_id,p.name AS profile,p.architecture,t.cpu,t.memory_mb,t.disk_gb,t.failure_reason,t.created_at,t.started_at,t.completed_at,t.updated_at",
+    order: "t.created_at DESC",
+    search: "t.name || ' ' || r.name",
+    filter:
+      "CASE WHEN t.state IN ('registration_pending','command_pending','provisioning','starting') THEN 'provisioning' ELSE t.state END",
+  },
+  profiles: {
+    from: "runner_profiles t",
+    columns: "t.*",
+    order: "t.name,t.architecture",
+    search: "t.name",
+    filter: "t.architecture",
+  },
+  images: {
+    from: "runner_profiles t",
+    columns:
+      "t.id,t.name,t.architecture,t.image,t.approved,(SELECT count(*)::int FROM servers s WHERE s.state NOT IN ('revoked','decommissioned') AND s.capabilities->'images' @> jsonb_build_array(jsonb_build_object('image',t.image,'verified',true))) AS verified_servers",
+    order: "t.name",
+    search: "t.name || ' ' || t.image",
+    filter: "t.architecture",
+  },
+  audit: {
+    from: "audit_logs t",
+    columns: "t.*",
+    order: "t.id DESC",
+    search: "t.action || ' ' || coalesce(t.target,'') || ' ' || t.actor",
+    filter: "split_part(t.action,'.',1)",
+  },
+  logs: {
+    from: "agent_events t JOIN servers s ON s.id=t.server_id",
+    columns: "t.*,s.name AS server_name",
+    order: "t.created_at DESC",
+    search: "t.detail || ' ' || t.type",
+    filter: "t.type",
+  },
+  activity: {
+    from: "operational_events t",
+    columns: "t.*",
+    order: "t.id DESC",
+    search: "t.type",
+    filter: "split_part(t.type,'.',1)",
+  },
+  metrics: {
+    from: "server_metrics t",
+    columns: "t.*",
+    order: "t.id DESC",
+    search: "t.server_id::text",
+    filter: "t.server_id::text",
+  },
+  switches: {
+    from: "server_switch_operations t LEFT JOIN servers s ON s.id=t.source_id JOIN servers g ON g.id=t.target_id",
+    columns: "t.*,s.name AS source_name,g.name AS target_name",
+    order: "t.created_at DESC",
+    search: "coalesce(s.name,'') || ' ' || g.name",
+    filter: "t.state",
+  },
+  backups: {
+    from: "backup_records t",
+    columns: "t.*",
+    order: "t.created_at DESC",
+    search: "t.location",
+    filter: "t.state",
+  },
+  operations: {
+    from: "github_operations t",
+    columns:
+      "t.id,t.kind,t.target,t.state,t.error,t.actor,t.created_at,t.updated_at",
+    order: "t.created_at DESC",
+    search: "t.kind || ' ' || t.target",
+    filter: "t.state",
+  },
+};
+export function createApp(
+  db: DB,
+  input: z.input<typeof envSchema>,
+  scheduler?: Scheduler,
+  sync?: GitHubSync,
+): express.Express {
+  const env = envSchema.parse(input);
+  const app = express(),
+    crypt = cipher(env.COMMAND_ENCRYPTION_KEY);
+  const origins = env.WEB_ORIGINS.split(",").map(
+    (x) => new URL(x.trim()).origin,
+  );
+  const secure = env.NODE_ENV === "production";
+  const cookie = {
+    name: secure ? "__Host-ci_session" : "ci_session",
+    secure,
+    sameSite: env.COOKIE_SAME_SITE,
+  };
+  app.disable("x-powered-by");
+  app.set("trust proxy", env.NODE_ENV === "production" ? 1 : false);
+  app.use(helmet());
+  app.use((req, res, next) => {
+    res.locals.correlationId = randomUUID();
+    res.setHeader("X-Request-Id", res.locals.correlationId);
+    const origin = req.get("origin");
+    // The OAuth callback is a top-level navigation from GitHub, not a credentialed API call.
+    if (
+      origin &&
+      !origins.includes(origin) &&
+      !req.path.startsWith("/api/v1/auth/github/")
+    ) {
+      res.status(403).json({ error: "Origin not allowed" });
+      return;
+    }
+    if (origin && origins.includes(origin)) {
+      res.setHeader("Access-Control-Allow-Origin", origin);
+      res.setHeader("Access-Control-Allow-Credentials", "true");
+      res.vary("Origin");
+    }
+    res.setHeader(
+      "Access-Control-Allow-Headers",
+      "Content-Type, X-CSRF-Token, Authorization",
+    );
+    res.setHeader(
+      "Access-Control-Allow-Methods",
+      "GET,POST,PUT,PATCH,DELETE,OPTIONS",
+    );
+    res.setHeader("Cache-Control", "no-store");
+    if (req.method === "OPTIONS") {
+      res.sendStatus(204);
+      return;
+    }
+    // Bound every request; SSE streams opt out explicitly.
+    if (req.path !== "/api/v1/events") res.setTimeout(60000);
+    next();
+  });
+  app.post(
+    "/api/v1/github/webhook",
+    express.raw({ type: "application/json", limit: "512kb" }),
+    async (req, res) => {
+      const secret = process.env.GITHUB_WEBHOOK_SECRET;
+      if (!secret) {
+        res.sendStatus(503);
+        return;
+      }
+      if (
+        !Buffer.isBuffer(req.body) ||
+        !verifyWebhook(req.body, req.get("x-hub-signature-256") ?? "", secret)
+      ) {
+        res.sendStatus(401);
+        return;
+      }
+      const id = z.uuid().parse(req.get("x-github-delivery")),
+        event = z.string().max(100).parse(req.get("x-github-event"));
+      await transaction(db, async (c) => {
+        const inserted = await c.query(
+          "INSERT INTO github_webhook_deliveries(id,event) VALUES($1,$2) ON CONFLICT DO NOTHING RETURNING id",
+          [id, event],
+        );
+        // Webhooks only accelerate polling; GitHub state is always re-read through the API.
+        if (inserted.rowCount) {
+          await c.query("UPDATE repositories SET next_poll_at=now()");
+          await c.query(
+            "INSERT INTO scheduler_state(key,value) VALUES('github-sync-requested','true') ON CONFLICT(key) DO UPDATE SET value='true',updated_at=now()",
+          );
+        }
+      });
+      res.sendStatus(202);
+    },
+  );
+  app.use(express.json({ limit: "512kb" }));
+  app.use(cookieParser());
+  app.get("/health", (_req, res) => res.json({ ok: true }));
+  app.get("/health/live", (_req, res) => res.json({ ok: true }));
+  app.get("/health/ready", async (_req, res) => {
+    try {
+      const migration = await db.pool.query(
+        "SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1",
+      );
+      if (Number(migration.rows[0]?.version) !== schemaVersion) {
+        res.status(503).json({ ok: false, reason: "schema" });
+        return;
+      }
+      res.json({ ok: true, schemaVersion });
+    } catch {
+      res.status(503).json({ ok: false, reason: "database" });
+    }
+  });
+  app.get("/api/v1/openapi.json", (_req, res) => res.json(openapi()));
+  app.use("/api/v1/auth", publicAuth(db, env, origins, cookie));
+  const enrollmentLimit = databaseRateLimit(db, "enrollment", 30);
+  app.post("/api/v1/agent/enroll", enrollmentLimit, async (req, res) => {
+    const body = z
+        .strictObject({ token: z.string().min(40).max(100) })
+        .parse(req.body),
+      credential = token();
+    const server = await transaction(db, async (c) => {
+      const e = (
+        await c.query(
+          "UPDATE server_enrollment_tokens SET used_at=now() WHERE token_hash=$1 AND used_at IS NULL AND expires_at>now() RETURNING server_id",
+          [hash(body.token)],
+        )
+      ).rows[0];
+      if (!e) return null;
+      const s = (
+        await c.query(
+          "UPDATE servers SET credential_hash=$2,credential_expires_at=now()+interval '90 days',state='standby' WHERE id=$1 AND state NOT IN ('revoked','decommissioned') RETURNING id,generation",
+          [e.server_id, hash(credential)],
+        )
+      ).rows[0];
+      if (s) await audit(c, "agent", "agent.enrolled", e.server_id);
+      return s ?? null;
+    });
+    if (!server) {
+      await transaction(db, (c) =>
+        audit(c, "anonymous", "agent.enrollment.failed"),
+      );
+      res.status(401).json({ error: "Invalid or expired enrollment" });
+      return;
+    }
+    res.json({
+      version: 1,
+      serverId: server.id,
+      generation: server.generation,
+      credential,
+    });
+  });
+  const agent = express.Router();
+  agent.use(async (req, res, next) => {
+    const auth = req.get("authorization") ?? "";
+    if (!auth.startsWith("Bearer ") || auth.length > 200) {
+      res.sendStatus(401);
+      return;
+    }
+    const s = (
+      await db.pool.query(
+        "SELECT * FROM servers WHERE (credential_hash=$1 OR id IN (SELECT server_id FROM server_credentials WHERE token_hash=$1 AND expires_at>now())) AND credential_expires_at>now() AND state NOT IN ('revoked','decommissioned')",
+        [hash(auth.slice(7))],
+      )
+    ).rows[0];
+    if (!s) {
+      res.sendStatus(401);
+      return;
+    }
+    res.locals.server = s;
+    next();
+  });
+  agent.post("/heartbeat", async (req, res) => {
+    const data = heartbeatSchema.parse(req.body),
+      s = res.locals.server;
+    const ack = await transaction(db, async (c) => {
+      await c.query(
+        "UPDATE servers SET heartbeat_at=now(),capabilities=$2,agent_state=$3 WHERE id=$1",
+        [
+          s.id,
+          JSON.stringify(data.capabilities),
+          data.agent ? JSON.stringify(data.agent) : null,
+        ],
+      );
+      // Telemetry is sampled once per minute per server to bound PostgreSQL growth.
+      await c.query(
+        "INSERT INTO server_metrics(server_id,data) SELECT $1,$2 WHERE NOT EXISTS(SELECT 1 FROM server_metrics WHERE server_id=$1 AND created_at>now()-interval '55 seconds')",
+        [s.id, JSON.stringify(data.capabilities)],
+      );
+      const acknowledged: string[] = [];
+      for (const e of data.events) {
+        if (
+          e.commandId &&
+          !(
+            await c.query(
+              "SELECT 1 FROM agent_commands WHERE id=$1 AND server_id=$2",
+              [e.commandId, s.id],
+            )
+          ).rowCount
+        )
+          throw new HttpError(403, "Foreign command event");
+        if (
+          e.name &&
+          !(
+            await c.query(
+              "SELECT 1 FROM runner_instances WHERE name=$1 AND server_id=$2",
+              [e.name, s.id],
+            )
+          ).rowCount
+        )
+          throw new HttpError(403, "Foreign runner event");
+        const inserted = await c.query(
+          "INSERT INTO agent_events(id,server_id,type,detail,runner_name,command_id) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING RETURNING id",
+          [e.id, s.id, e.type, e.detail, e.name ?? null, e.commandId ?? null],
+        );
+        acknowledged.push(e.id);
+        if (!inserted.rowCount) continue;
+        if (e.commandId && e.type.startsWith("command.")) {
+          const state = e.type === "command.completed" ? "completed" : "failed";
+          await c.query(
+            "UPDATE server_configuration_versions SET state=$2 WHERE command_id=$1",
+            [e.commandId, state],
+          );
+          const cmd = (
+            await c.query(
+              "UPDATE agent_commands SET state=$3,payload='' WHERE id=$1 AND server_id=$2 RETURNING type,runner_name",
+              [e.commandId, s.id, state],
+            )
+          ).rows[0];
+          if (
+            cmd?.type === "PROVISION_RUNNER" &&
+            state === "failed" &&
+            cmd.runner_name
+          )
+            await c.query(
+              "UPDATE runner_instances SET failure_reason=coalesce(failure_reason,$2) WHERE name=$1",
+              [cmd.runner_name, e.detail || "Worker rejected provisioning"],
+            );
+        }
+        if (e.type === "runner.logs" && e.name) {
+          await c.query(
+            "SELECT name FROM runner_instances WHERE name=$1 FOR UPDATE",
+            [e.name],
+          );
+          await c.query(
+            "INSERT INTO runner_log_chunks(server_id,runner_name,sequence,text) SELECT $1,$2,coalesce(max(sequence),0)+1,$3 FROM runner_log_chunks WHERE runner_name=$2",
+            [s.id, e.name, e.detail],
+          );
+        }
+        if (e.name && ["runner.started", "runner.destroyed"].includes(e.type)) {
+          const state =
+            e.type === "runner.started" ? "online" : "cleanup_pending";
+          const changed = await c.query(
+            "UPDATE runner_instances SET state=$3,started_at=CASE WHEN $3='online' THEN coalesce(started_at,now()) ELSE started_at END,updated_at=now() WHERE name=$1 AND server_id=$2 AND state NOT IN ('destroyed','failed','cleanup_pending') AND ($3!='online' OR state NOT IN ('terminating','orphaned'))",
+            [e.name, s.id, state],
+          );
+          if (changed.rowCount)
+            await c.query(
+              "INSERT INTO runner_lifecycle_events(runner_name,state) VALUES($1,$2)",
+              [e.name, state],
+            );
+        }
+      }
+      return acknowledged;
+    });
+    res.json({
+      acknowledged: ack,
+      generation: s.generation,
+      rotate: !!s.rotation_requested,
+    });
+  });
+  agent.get("/commands", async (_req, res) => {
+    const s = res.locals.server;
+    const rows = await transaction(
+      db,
+      async (c) =>
+        (
+          await c.query(
+            `UPDATE agent_commands SET state='delivered',attempts=attempts+1,last_delivery=now() WHERE id IN (SELECT id FROM agent_commands WHERE server_id=$1 AND generation=$2 AND state IN ('pending','delivered') AND (type!='PROVISION_RUNNER' OR $3 IN ('active','standby')) AND expires_at>now() AND attempts<20 AND (last_delivery IS NULL OR last_delivery<now()-interval '15 seconds') ORDER BY sequence LIMIT 10 FOR UPDATE SKIP LOCKED) RETURNING *`,
+            [s.id, s.generation, s.state],
+          )
+        ).rows,
+    );
+    res.json(
+      rows.map((r) => ({
+        version: 1,
+        id: r.id,
+        serverId: s.id,
+        generation: r.generation,
+        expiresAt: new Date(r.expires_at).getTime(),
+        payload: crypt.open(r.payload),
+      })),
+    );
+  });
+  agent.post("/rotate", async (_req, res) => {
+    const credential = token();
+    await transaction(db, async (c) => {
+      const s = (
+        await c.query(
+          "SELECT credential_hash FROM servers WHERE id=$1 FOR UPDATE",
+          [res.locals.server.id],
+        )
+      ).rows[0];
+      await c.query(
+        "INSERT INTO server_credentials VALUES($1,$2,now()+interval '5 minutes') ON CONFLICT(token_hash) DO NOTHING",
+        [s.credential_hash, res.locals.server.id],
+      );
+      await c.query(
+        "UPDATE servers SET credential_hash=$2,credential_expires_at=now()+interval '90 days',rotation_requested=false WHERE id=$1",
+        [res.locals.server.id, hash(credential)],
+      );
+      await audit(c, res.locals.server.id, "agent.credential.rotated");
+    });
+    res.json({ credential });
+  });
+  app.use("/api/v1/agent", agent);
+  const admin = express.Router();
+  admin.use(async (req, res, next) => {
+    const value = req.cookies[cookie.name];
+    if (typeof value !== "string") {
+      res.sendStatus(401);
+      return;
+    }
+    const session = (
+      await db.pool.query(
+        "SELECT * FROM sessions WHERE token_hash=$1 AND expires_at>now()",
+        [hash(value)],
+      )
+    ).rows[0];
+    if (!session) {
+      res.sendStatus(401);
+      return;
+    }
+    if (
+      !["GET", "HEAD"].includes(req.method) &&
+      (!origins.includes(req.get("origin") ?? "") ||
+        hash(req.get("x-csrf-token") ?? "") !== session.csrf_hash)
+    ) {
+      res.status(403).json({ error: "CSRF check failed" });
+      return;
+    }
+    res.locals.session = session;
+    next();
+  });
+  admin.use(sessionRoutes(db, env, cookie));
+  for (const [path, query] of Object.entries(lists))
+    admin.get("/" + path, async (req, res) => {
+      const page = z.coerce
+        .number()
+        .int()
+        .min(0)
+        .max(100000)
+        .parse(req.query.page ?? 0);
+      const size = z.coerce
+        .number()
+        .int()
+        .min(1)
+        .max(200)
+        .parse(req.query.size ?? 50);
+      const search = z
+        .string()
+        .max(100)
+        .parse(req.query.q ?? "");
+      const filter = z
+        .string()
+        .max(60)
+        .parse(req.query.filter ?? "");
+      const rows = await db.pool.query(
+        `SELECT ${query.columns} FROM ${query.from} WHERE (${query.search}) ILIKE $2 AND ($4='' OR (${query.filter ?? "''"})=$4) ORDER BY ${query.order} LIMIT $3+1 OFFSET $1`,
+        [
+          page * size,
+          "%" + search.replace(/[\\%_]/g, "\\$&") + "%",
+          size,
+          filter,
+        ],
+      );
+      const items = rows.rows.slice(0, size);
+      res.json({
+        items:
+          path === "servers"
+            ? items.map((s) => ({
+                ...s,
+                connection: connectionState(
+                  s,
+                  env.AGENT_OFFLINE_THRESHOLD_SECONDS,
+                ),
+              }))
+            : items,
+        hasMore: rows.rows.length > size,
+        page,
+        size,
+      });
+    });
+  admin.get("/settings", async (_req, res) =>
+    res.json(await db.orm.select().from(systemSettings)),
+  );
+  admin.patch("/settings/retention", async (req, res) => {
+    const input = z
+      .strictObject({
+        auditDays: z.number().int().min(30).max(3650),
+        eventDays: z.number().int().min(7).max(365),
+        metricDays: z.number().int().min(1).max(90),
+        logDays: z.number().int().min(1).max(90),
+      })
+      .parse(req.body);
+    await transaction(db, async (c) => {
+      await c.query(
+        "INSERT INTO system_settings(key,value) VALUES('retention',$1) ON CONFLICT(key) DO UPDATE SET value=$1",
+        [JSON.stringify(input)],
+      );
+      await audit(
+        c,
+        res.locals.session.user_id,
+        "settings.retention",
+        undefined,
+        input,
+      );
+    });
+    res.json({ ok: true });
+  });
+  admin.post("/profiles", async (req, res) => {
+    const p = profileSchema.extend({ approved: z.boolean() }).parse(req.body);
+    await transaction(db, async (c) => {
+      await c.query(
+        "INSERT INTO runner_profile_versions(id,profile_id,config) SELECT $1,id,to_jsonb(p) FROM runner_profiles p WHERE name=$2 AND architecture=$3",
+        [randomUUID(), p.name, p.architecture],
+      );
+      await c.query(
+        `INSERT INTO runner_profiles(id,name,architecture,image,cpu,memory_mb,disk_gb,timeout_minutes,approved) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT(name,architecture) DO UPDATE SET image=$4,cpu=$5,memory_mb=$6,disk_gb=$7,timeout_minutes=$8,approved=$9`,
+        [
+          randomUUID(),
+          p.name,
+          p.architecture,
+          p.image,
+          p.cpu,
+          p.memoryMb,
+          p.diskGb,
+          p.timeoutMinutes,
+          p.approved,
+        ],
+      );
+      await audit(
+        c,
+        res.locals.session.user_id,
+        p.approved ? "image.approved" : "profile.updated",
+        p.name,
+        {
+          architecture: p.architecture,
+          image: p.image,
+          approved: p.approved,
+        },
+      );
+    });
+    res.json({ ok: true });
+  });
+  admin.post("/github/sync", async (_req, res) => {
+    if (!sync) {
+      res.status(503).json({ error: "GitHub App not configured" });
+      return;
+    }
+    await sync.sync(true);
+    res.json({ ok: true });
+  });
+  admin.get("/workflows/:id/compatibility", async (req, res) => {
+    if (!sync) {
+      res.sendStatus(503);
+      return;
+    }
+    const id = z.coerce.number().int().positive().parse(req.params.id),
+      w = (
+        await db.pool.query(
+          "SELECT w.*,r.name AS repo_name FROM workflows w JOIN repositories r ON r.id=w.repo_id WHERE w.id=$1",
+          [id],
+        )
+      ).rows[0];
+    if (!w) {
+      res.sendStatus(404);
+      return;
+    }
+    if (!/^\.github\/workflows\/[a-zA-Z0-9_.-]+\.ya?ml$/.test(w.path))
+      throw conflict("Unsupported workflow path");
+    const result = await sync.github.api.rest.repos.getContent({
+      owner: sync.github.c.github.owner,
+      repo: w.repo_name,
+      path: w.path,
+    });
+    if (
+      Array.isArray(result.data) ||
+      !("content" in result.data) ||
+      result.data.encoding !== "base64"
+    )
+      throw conflict("Workflow content unavailable");
+    res.json(
+      inspectWorkflowFile(
+        Buffer.from(result.data.content, "base64").toString("utf8"),
+        sync.github.c.instance?.name ?? "personal-ci",
+      ),
+    );
+  });
+  admin.post("/runners/:name/terminate", recentAuth(env), async (req, res) => {
+    const name = z.string().max(120).parse(req.params.name);
+    await transaction(db, async (c) => {
+      const r = (
+        await c.query(
+          "SELECT ri.*,s.generation FROM runner_instances ri JOIN servers s ON s.id=ri.server_id WHERE ri.name=$1 FOR UPDATE OF ri",
+          [name],
+        )
+      ).rows[0];
+      if (!r) throw new HttpError(404, "Unknown runner");
+      if (["destroyed", "failed"].includes(r.state))
+        throw conflict("Runner is already cleaned up");
+      await enqueue(
+        c,
+        crypt,
+        r.server_id,
+        r.generation,
+        { type: "TERMINATE_MANAGED_RUNNER", name: r.name },
+        r.name,
+      );
+      await c.query(
+        "UPDATE runner_instances SET state='terminating',updated_at=now() WHERE name=$1 AND state NOT IN ('cleanup_pending','orphaned')",
+        [name],
+      );
+      await c.query(
+        "INSERT INTO runner_lifecycle_events(runner_name,state) VALUES($1,'terminating')",
+        [name],
+      );
+      await audit(c, res.locals.session.user_id, "runner.terminate", r.name);
+    });
+    res.json({ ok: true });
+  });
+  admin.get("/events", async (req, res) => {
+    res.set({
+      "Content-Type": "text/event-stream",
+      "Cache-Control": "no-cache",
+      Connection: "keep-alive",
+      "X-Accel-Buffering": "no",
+    });
+    res.flushHeaders();
+    let cursor = Number(req.get("last-event-id") ?? req.query.since ?? 0);
+    if (!Number.isSafeInteger(cursor) || cursor < 0) cursor = 0;
+    // Missed-event recovery is bounded to recent history.
+    if (cursor === 0)
+      cursor = Number(
+        (
+          await db.pool.query(
+            "SELECT coalesce(max(id),0) AS id FROM operational_events",
+          )
+        ).rows[0].id,
+      );
+    let closed = false,
+      busy = false;
+    const tick = async () => {
+      if (busy || closed) return;
+      busy = true;
+      try {
+        const valid = (
+          await db.pool.query(
+            "SELECT 1 FROM sessions WHERE token_hash=$1 AND expires_at>now()",
+            [res.locals.session.token_hash],
+          )
+        ).rowCount;
+        if (!valid) {
+          res.end();
+          return;
+        }
+        const rows = (
+          await db.pool.query(
+            "SELECT id,type,detail,created_at FROM operational_events WHERE id>$1 ORDER BY id LIMIT 100",
+            [cursor],
+          )
+        ).rows;
+        for (const r of rows) {
+          if (
+            !res.write(
+              `id: ${r.id}\nevent: operational\ndata: ${JSON.stringify(r)}\n\n`,
+            )
+          ) {
+            res.end();
+            return;
+          }
+          cursor = Number(r.id);
+        }
+        res.write(": heartbeat\n\n");
+      } catch {
+        res.end();
+      } finally {
+        busy = false;
+      }
+    };
+    const timer = setInterval(() => void tick(), 3000);
+    req.on("close", () => {
+      closed = true;
+      clearInterval(timer);
+    });
+    await tick();
+  });
+  admin.use(actions(db, sync));
+  admin.use(insights(db, env));
+  admin.use(scheduling(db, env));
+  admin.use(servers(db, env, crypt, scheduler));
+  admin.use(repositories(db, env, sync));
+  admin.use(operations(db, crypt));
+  app.use("/api/v1", admin);
+  app.use((_req, res) => res.status(404).json({ error: "Endpoint not found" }));
+  app.use(
+    (error: unknown, _req: Request, res: Response, next: NextFunction) => {
+      void next;
+      if (res.headersSent) {
+        res.end();
+        return;
+      }
+      if (error instanceof HttpError) {
+        res.status(error.status).json({
+          error: error.message,
+          correlationId: res.locals.correlationId,
+        });
+        return;
+      }
+      if (error instanceof z.ZodError) {
+        res.status(400).json({
+          error: "Invalid request payload",
+          issues: error.issues
+            .slice(0, 10)
+            .map((i) => ({ path: i.path.join("."), message: i.message })),
+          correlationId: res.locals.correlationId,
+        });
+        return;
+      }
+      if ((error as { type?: string }).type === "entity.too.large") {
+        res.status(413).json({ error: "Payload too large" });
+        return;
+      }
+      // Unique constraint conflicts are safe to report generically.
+      if ((error as { code?: string }).code === "23505") {
+        res.status(409).json({
+          error: "Conflicting operation already exists",
+          correlationId: res.locals.correlationId,
+        });
+        return;
+      }
+      res.status(500).json({
+        error: "Operation failed; inspect server diagnostics",
+        correlationId: res.locals.correlationId,
+      });
+    },
+  );
+  return app;
+}

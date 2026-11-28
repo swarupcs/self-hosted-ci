@@ -1,0 +1,342 @@
+type Auth = "public" | "session" | "session+recent" | "agent" | "signature";
+const routes: [method: string, path: string, auth: Auth, summary: string][] = [
+  ["get", "/health/live", "public", "Liveness probe"],
+  [
+    "get",
+    "/health/ready",
+    "public",
+    "Readiness probe; verifies database schema version",
+  ],
+  ["get", "/api/v1/auth/providers", "public", "Enabled sign-in methods"],
+  [
+    "post",
+    "/api/v1/auth/login",
+    "public",
+    "Password sign-in (rate limited, origin required)",
+  ],
+  [
+    "get",
+    "/api/v1/auth/github/start",
+    "public",
+    "Start allowlisted GitHub OAuth sign-in",
+  ],
+  ["get", "/api/v1/auth/github/callback", "public", "GitHub OAuth callback"],
+  ["get", "/api/v1/auth/session", "session", "Current session and CSRF token"],
+  [
+    "post",
+    "/api/v1/auth/reauthenticate",
+    "session",
+    "Confirm password for sensitive operations",
+  ],
+  ["get", "/api/v1/auth/sessions", "session", "Active administrator sessions"],
+  ["post", "/api/v1/auth/logout", "session", "Sign out"],
+  [
+    "post",
+    "/api/v1/auth/revoke-sessions",
+    "session+recent",
+    "Revoke all sessions",
+  ],
+  [
+    "post",
+    "/api/v1/github/webhook",
+    "signature",
+    "Optional GitHub webhook (HMAC verified, deduplicated)",
+  ],
+  ["get", "/api/v1/overview", "session", "Dashboard overview"],
+  [
+    "get",
+    "/api/v1/analytics",
+    "session",
+    "Execution analytics (?hours= or ?from=&to=)",
+  ],
+  ["get", "/api/v1/security", "session", "Security and isolation health"],
+  ["get", "/api/v1/search", "session", "Global entity search"],
+  [
+    "get",
+    "/api/v1/repositories",
+    "session",
+    "Paginated repositories (?page,&size,&q,&filter)",
+  ],
+  ["get", "/api/v1/repositories/{id}", "session", "Repository details"],
+  [
+    "get",
+    "/api/v1/repositories/{id}/onboarding",
+    "session",
+    "Workflow onboarding report",
+  ],
+  [
+    "patch",
+    "/api/v1/repositories/{id}/policy",
+    "session",
+    "Update repository policy",
+  ],
+  [
+    "post",
+    "/api/v1/repositories/bulk",
+    "session",
+    "Bulk policy update (trust changes need recent authentication)",
+  ],
+  ["post", "/api/v1/github/sync", "session", "Synchronize GitHub now"],
+  [
+    "get",
+    "/api/v1/github/permissions",
+    "session",
+    "Granted and required GitHub App permissions",
+  ],
+  [
+    "get",
+    "/api/v1/github/operations",
+    "session",
+    "Requested GitHub operations and their confirmation state",
+  ],
+  ["get", "/api/v1/workflows", "session", "Paginated workflows"],
+  [
+    "get",
+    "/api/v1/workflows/{id}/compatibility",
+    "session",
+    "Inspect workflow labels and triggers",
+  ],
+  ["post", "/api/v1/workflows/{id}/dispatch", "session", "Dispatch workflow"],
+  [
+    "post",
+    "/api/v1/workflows/{id}/state",
+    "session",
+    "Enable or disable workflow",
+  ],
+  ["get", "/api/v1/runs", "session", "Paginated workflow runs"],
+  [
+    "post",
+    "/api/v1/runs/{id}/action",
+    "session",
+    "Cancel, rerun or rerun failed jobs",
+  ],
+  ["get", "/api/v1/runs/{id}/artifacts", "session", "List run artifacts"],
+  [
+    "post",
+    "/api/v1/runs/{id}/artifacts/{artifact}/download",
+    "session",
+    "Short-lived artifact download URL",
+  ],
+  [
+    "post",
+    "/api/v1/runs/{id}/logs",
+    "session",
+    "Short-lived run log download URL",
+  ],
+  ["get", "/api/v1/jobs", "session", "Paginated jobs with waiting reasons"],
+  ["post", "/api/v1/jobs/{id}/rerun", "session", "Rerun one job"],
+  [
+    "post",
+    "/api/v1/jobs/{id}/logs",
+    "session",
+    "Short-lived job log download URL",
+  ],
+  [
+    "post",
+    "/api/v1/jobs/{id}/retry-provision",
+    "session",
+    "Reset provisioning backoff",
+  ],
+  [
+    "get",
+    "/api/v1/servers",
+    "session",
+    "Paginated servers with connection state",
+  ],
+  [
+    "post",
+    "/api/v1/servers",
+    "session",
+    "Create pending server and enrollment token",
+  ],
+  [
+    "get",
+    "/api/v1/servers/{id}",
+    "session",
+    "Server details, capacity and workload",
+  ],
+  ["patch", "/api/v1/servers/{id}", "session", "Update server configuration"],
+  [
+    "post",
+    "/api/v1/servers/{id}/action",
+    "session",
+    "Server lifecycle action (revoke, decommission and rotation need recent authentication)",
+  ],
+  [
+    "post",
+    "/api/v1/servers/{id}/enrollment",
+    "session",
+    "Renew enrollment token",
+  ],
+  [
+    "post",
+    "/api/v1/servers/{id}/configure",
+    "session",
+    "Deliver signed runner policy",
+  ],
+  ["post", "/api/v1/servers/{id}/preload", "session", "Preload approved image"],
+  [
+    "post",
+    "/api/v1/servers/{id}/upgrade",
+    "session+recent",
+    "Stage a signed agent release",
+  ],
+  ["get", "/api/v1/servers/{id}/metrics", "session", "Utilization history"],
+  [
+    "get",
+    "/api/v1/servers/{id}/switch-preview",
+    "session",
+    "Switch compatibility preview",
+  ],
+  [
+    "post",
+    "/api/v1/servers/{id}/switch",
+    "session",
+    "Request active server switch",
+  ],
+  ["get", "/api/v1/enrollment/tokens", "session", "Enrollment token status"],
+  [
+    "delete",
+    "/api/v1/enrollment/tokens/{serverId}",
+    "session",
+    "Revoke pending enrollment token",
+  ],
+  ["get", "/api/v1/switches", "session", "Switch operations"],
+  ["get", "/api/v1/switches/{id}", "session", "Switch details and history"],
+  [
+    "post",
+    "/api/v1/switches/{id}/cancel",
+    "session",
+    "Cancel switch before activation",
+  ],
+  [
+    "post",
+    "/api/v1/switches/{id}/retry",
+    "session",
+    "Retry failed or blocked switch",
+  ],
+  [
+    "post",
+    "/api/v1/switches/{id}/rollback",
+    "session",
+    "Roll back to previous scheduling policy",
+  ],
+  [
+    "post",
+    "/api/v1/switches/{id}/force",
+    "session+recent",
+    "Fenced forced cutover for an unreachable source",
+  ],
+  [
+    "get",
+    "/api/v1/scheduling",
+    "session",
+    "Scheduling settings, capacity and waiting reasons",
+  ],
+  ["patch", "/api/v1/scheduling", "session", "Update scheduling settings"],
+  ["get", "/api/v1/runners", "session", "Paginated runners"],
+  [
+    "get",
+    "/api/v1/runners/{name}/timeline",
+    "session",
+    "Runner lifecycle timeline",
+  ],
+  [
+    "get",
+    "/api/v1/runners/{name}/logs",
+    "session",
+    "Redacted runner log snapshots",
+  ],
+  [
+    "post",
+    "/api/v1/runners/{name}/terminate",
+    "session+recent",
+    "Terminate managed runner",
+  ],
+  ["get", "/api/v1/profiles", "session", "Runner profiles"],
+  ["post", "/api/v1/profiles", "session", "Create or update profile"],
+  [
+    "post",
+    "/api/v1/profiles/{id}/rollback",
+    "session",
+    "Roll back profile version",
+  ],
+  [
+    "get",
+    "/api/v1/images",
+    "session",
+    "Approved images and verification coverage",
+  ],
+  ["get", "/api/v1/logs", "session", "Agent operational logs"],
+  ["get", "/api/v1/logs/export", "session", "Export filtered logs (NDJSON)"],
+  ["get", "/api/v1/audit", "session", "Audit log"],
+  ["get", "/api/v1/events", "session", "Server-Sent Events stream"],
+  ["get", "/api/v1/backups", "session", "Backup records"],
+  ["post", "/api/v1/backups", "session", "Create encrypted backup"],
+  [
+    "post",
+    "/api/v1/backups/{id}/verify",
+    "session",
+    "Restore-validate backup into a disposable database",
+  ],
+  ["get", "/api/v1/settings", "session", "System settings"],
+  ["patch", "/api/v1/settings/retention", "session", "Retention settings"],
+  [
+    "post",
+    "/api/v1/agent/enroll",
+    "public",
+    "Redeem single-use enrollment token",
+  ],
+  [
+    "post",
+    "/api/v1/agent/heartbeat",
+    "agent",
+    "Report capabilities and events",
+  ],
+  ["get", "/api/v1/agent/commands", "agent", "Retrieve commands"],
+  ["post", "/api/v1/agent/rotate", "agent", "Rotate agent credential"],
+];
+export function openapi() {
+  const paths: Record<string, Record<string, unknown>> = {};
+  for (const [method, path, auth, summary] of routes) {
+    const parameters = [...path.matchAll(/\{(\w+)\}/g)].map((m) => ({
+      name: m[1],
+      in: "path",
+      required: true,
+      schema: { type: "string" },
+    }));
+    (paths[path] ??= {})[method] = {
+      summary,
+      parameters,
+      security:
+        auth === "public" || auth === "signature"
+          ? []
+          : auth === "agent"
+            ? [{ agentBearer: [] }]
+            : [{ session: [], csrf: [] }],
+      "x-recent-authentication": auth === "session+recent",
+      responses: {
+        "2XX": { description: "Success" },
+        "400": { description: "Invalid payload" },
+        "401": { description: "Authentication required" },
+        "403": {
+          description:
+            "Forbidden, CSRF failure or recent authentication required",
+        },
+        "409": { description: "Operation conflicts with current state" },
+      },
+    };
+  }
+  return {
+    openapi: "3.1.0",
+    info: { title: "Self-Hosted CI control plane", version: "1.0.0" },
+    components: {
+      securitySchemes: {
+        session: { type: "apiKey", in: "cookie", name: "__Host-ci_session" },
+        csrf: { type: "apiKey", in: "header", name: "X-CSRF-Token" },
+        agentBearer: { type: "http", scheme: "bearer" },
+      },
+    },
+    paths,
+  };
+}

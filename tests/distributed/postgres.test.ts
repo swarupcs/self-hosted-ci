@@ -1,0 +1,359 @@
+import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { randomUUID } from "node:crypto";
+import { migrate } from "../../packages/database/src/migrations.js";
+import { database } from "../../packages/database/src/index.js";
+import { createApp } from "../../apps/api/src/app.js";
+import { passwordHash, hash, cipher } from "../../apps/api/src/crypto.js";
+import { Scheduler } from "../../apps/api/src/scheduler.js";
+import type { GitHub } from "../../src/github/github.client.js";
+// Explicit opt-in; each run uses an isolated schema and never production credentials.
+const url = process.env.TEST_DATABASE_URL;
+describe.skipIf(!url)(
+  "PostgreSQL API, enrollment and distributed scheduling",
+  () => {
+    const schema = "ci_test_" + randomUUID().replaceAll("-", "");
+    const adminDb = url ? database(url) : undefined;
+    const scoped = new URL(url ?? "postgresql://localhost/unused");
+    scoped.searchParams.set("options", `-csearch_path=${schema}`);
+    const db = database(scoped.toString()),
+      key = "ab".repeat(32),
+      env = {
+        NODE_ENV: "test" as const,
+        PORT: 4000,
+        DATABASE_URL: scoped.toString(),
+        COMMAND_ENCRYPTION_KEY: key,
+        WEB_ORIGINS: "http://localhost:3000",
+        COOKIE_SAME_SITE: "lax" as const,
+      };
+    let app: ReturnType<typeof createApp>,
+      cookie: string,
+      csrf: string,
+      serverId: string,
+      credential: string;
+    // Resolve Supertest from the API workspace where it is declared.
+    let request: typeof import("../../apps/api/node_modules/supertest/index.js").default;
+    beforeAll(async () => {
+      request = (await import("../../apps/api/node_modules/supertest/index.js"))
+        .default;
+      await adminDb!.pool.query(`CREATE SCHEMA ${schema}`);
+      await migrate(db);
+      await db.pool.query(
+        "INSERT INTO users(id,email,password_hash) VALUES($1,$2,$3)",
+        [
+          randomUUID(),
+          "admin@example.com",
+          await passwordHash("this-is-a-test-password"),
+        ],
+      );
+      app = createApp(db, env);
+    }, 30000);
+    afterAll(async () => {
+      await db.pool.end();
+      await adminDb!.pool.query(`DROP SCHEMA ${schema} CASCADE`);
+      await adminDb!.pool.end();
+    });
+    it("protects admin routes, rejects origins, signs in and enforces CSRF", async () => {
+      expect((await request(app).get("/api/v1/servers")).status).toBe(401);
+      expect(
+        (
+          await request(app)
+            .get("/api/v1/servers")
+            .set("Origin", "https://attacker.invalid")
+        ).status,
+      ).toBe(403);
+      const login = await request(app)
+        .post("/api/v1/auth/login")
+        .set("Origin", env.WEB_ORIGINS)
+        .send({
+          email: "admin@example.com",
+          password: "this-is-a-test-password",
+        });
+      expect(login.status).toBe(200);
+      cookie = login.headers["set-cookie"][0].split(";")[0];
+      csrf = login.body.csrf;
+      expect(
+        (
+          await request(app)
+            .post("/api/v1/servers")
+            .set("Cookie", cookie)
+            .send({ name: "worker", mode: "dedicated" })
+        ).status,
+      ).toBe(403);
+      expect(
+        (await request(app).get("/api/v1/servers").set("Cookie", cookie))
+          .status,
+      ).toBe(200);
+    });
+    it("redeems exactly one concurrent enrollment and keeps credentials out of list responses", async () => {
+      const created = await request(app)
+        .post("/api/v1/servers")
+        .set("Cookie", cookie)
+        .set("Origin", env.WEB_ORIGINS)
+        .set("X-CSRF-Token", csrf)
+        .send({ name: "Native test worker", mode: "dedicated" });
+      expect(created.status).toBe(201);
+      serverId = created.body.id;
+      const results = await Promise.all(
+        [1, 2].map(() =>
+          request(app)
+            .post("/api/v1/agent/enroll")
+            .send({ token: created.body.enrollmentToken }),
+        ),
+      );
+      expect(results.map((r) => r.status).sort()).toEqual([200, 401]);
+      credential = results.find((r) => r.status === 200)!.body.credential;
+      const listed = await request(app)
+        .get("/api/v1/servers")
+        .set("Cookie", cookie);
+      expect(JSON.stringify(listed.body)).not.toContain(credential);
+      expect(JSON.stringify(listed.body)).not.toContain("credential_hash");
+      expect(
+        (
+          await db.pool.query(
+            "SELECT credential_hash FROM servers WHERE id=$1",
+            [serverId],
+          )
+        ).rows[0].credential_hash,
+      ).toBe(hash(credential));
+    });
+    it("rejects agent impersonation and cross-server command events", async () => {
+      expect(
+        (
+          await request(app)
+            .get("/api/v1/agent/commands")
+            .set("Authorization", "Bearer fake")
+        ).status,
+      ).toBe(401);
+      expect(
+        (
+          await request(app)
+            .get("/api/v1/servers")
+            .set("Authorization", "Bearer " + credential)
+        ).status,
+      ).toBe(401);
+      const cap = {
+        architecture: "amd64",
+        cpu: 6,
+        memoryMb: 16384,
+        availableMemoryMb: 14000,
+        diskGb: 100,
+        cpuPercent: 1,
+        memoryPercent: 15,
+        pressure: false,
+        linux: true,
+        cgroupV2: true,
+        verified: true,
+        images: [],
+      };
+      const r = await request(app)
+        .post("/api/v1/agent/heartbeat")
+        .set("Authorization", "Bearer " + credential)
+        .send({
+          version: 1,
+          capabilities: cap,
+          runners: [],
+          events: [
+            {
+              id: randomUUID(),
+              commandId: randomUUID(),
+              type: "command.completed",
+              detail: "",
+            },
+          ],
+        });
+      expect(r.status).toBe(403);
+    });
+    it("persists one reservation under concurrent scheduler ticks and delivers an authenticated command", async () => {
+      const image = "ghcr.io/example/runner@sha256:" + "a".repeat(64),
+        profile = randomUUID();
+      const cap = {
+        architecture: "amd64",
+        cpu: 6,
+        memoryMb: 16384,
+        availableMemoryMb: 14000,
+        diskGb: 100,
+        cpuPercent: 1,
+        memoryPercent: 15,
+        pressure: false,
+        linux: true,
+        cgroupV2: true,
+        verified: true,
+        images: [{ image, verified: true }],
+      };
+      await db.pool.query(
+        "UPDATE servers SET state='active',heartbeat_at=now(),capabilities=$2 WHERE id=$1",
+        [serverId, JSON.stringify(cap)],
+      );
+      await db.pool.query(
+        "UPDATE system_settings SET value=$1 WHERE key='scheduler'",
+        [
+          JSON.stringify({
+            paused: false,
+            mode: "single",
+            activeServerId: serverId,
+            maximum: 3,
+          }),
+        ],
+      );
+      await db.pool.query(
+        `INSERT INTO repositories(id,name,eligible,policy,metadata) VALUES(1,'app',true,$1,'{}')`,
+        [
+          JSON.stringify({
+            trusted: true,
+            enabled: true,
+            branches: ["main"],
+            events: ["push"],
+            serverId: null,
+            architectures: ["amd64", "arm64"],
+            maximum: 1,
+          }),
+        ],
+      );
+      await db.pool.query(
+        "INSERT INTO workflow_runs(id,repo_id,attempt,status,branch,event,head_repo_id,metadata) VALUES(10,1,1,'queued','main','push',1,'{}')",
+      );
+      await db.pool.query(
+        'INSERT INTO jobs(id,repo_id,run_id,attempt,status,labels,metadata) VALUES(20,1,10,1,\'queued\',\'["self-hosted","linux","personal-ci","node"]\',\'{}\')',
+      );
+      await db.pool.query(
+        "INSERT INTO runner_profiles(id,name,architecture,image,cpu,memory_mb,disk_gb,timeout_minutes,approved) VALUES($1,'node','amd64',$2,1.5,4096,8,60,true)",
+        [profile, image],
+      );
+      let calls = 0;
+      const fake = {
+        c: { instance: { name: "personal-ci" } },
+        jit: async () => {
+          calls++;
+          return { runner: { id: 50 }, encoded_jit_config: "abcdefghijklmno" };
+        },
+        runners: async () => [],
+        remove: async () => {},
+      } as unknown as GitHub;
+      const a = new Scheduler(db, fake, cipher(key)),
+        b = new Scheduler(db, fake, cipher(key));
+      await Promise.all([a.tick(), b.tick()]);
+      expect(calls).toBe(1);
+      expect(
+        (await db.pool.query("SELECT * FROM job_reservations")).rows,
+      ).toHaveLength(1);
+      const commands = await request(app)
+        .get("/api/v1/agent/commands")
+        .set("Authorization", "Bearer " + credential);
+      expect(commands.status).toBe(200);
+      expect(commands.body[0].serverId).toBe(serverId);
+      expect(commands.body[0].payload.type).toBe("PROVISION_RUNNER");
+      expect(
+        (await db.pool.query("SELECT payload FROM agent_commands")).rows[0]
+          .payload,
+      ).not.toContain("abcdefghijklmno");
+      // A backend restart cannot schedule a second runner for this reserved job.
+      await new Scheduler(db, fake, cipher(key)).tick();
+      expect(calls).toBe(1);
+    });
+    it("does not terminate an unrelated actual job when the intended job completes", async () => {
+      const fake = {
+          runners: async () => [],
+          remove: async () => {},
+        } as unknown as GitHub,
+        scheduler = new Scheduler(db, fake, cipher(key));
+      await db.pool.query("UPDATE runner_instances SET state='online'");
+      await db.pool.query("UPDATE jobs SET status='completed' WHERE id=20");
+      await scheduler.reconcile();
+      expect(
+        (
+          await db.pool.query(
+            "SELECT * FROM agent_commands WHERE type='TERMINATE_MANAGED_RUNNER'",
+          )
+        ).rowCount,
+      ).toBe(0);
+      await db.pool.query(
+        "INSERT INTO jobs(id,repo_id,run_id,attempt,status,labels,runner_id,metadata) VALUES(21,1,10,1,'in_progress','[]',50,'{}')",
+      );
+      await scheduler.reconcile();
+      const r = (
+        await db.pool.query("SELECT actual_job_id,state FROM runner_instances")
+      ).rows[0];
+      expect(String(r.actual_job_id)).toBe("21");
+      expect(r.state).toBe("busy");
+      await db.pool.query("UPDATE jobs SET status='completed' WHERE id=21");
+      await scheduler.reconcile();
+      expect(
+        (
+          await db.pool.query(
+            "SELECT * FROM agent_commands WHERE type='TERMINATE_MANAGED_RUNNER'",
+          )
+        ).rowCount,
+      ).toBe(1);
+    });
+    it("blocks cutover while reservations exist and completes only after confirmed cleanup", async () => {
+      const target = randomUUID(),
+        source = (
+          await db.pool.query("SELECT * FROM servers WHERE id=$1", [serverId])
+        ).rows[0];
+      await db.pool.query(
+        "INSERT INTO servers(id,name,mode,state,credential_expires_at,heartbeat_at,configuration,capabilities) VALUES($1,'target','dedicated','standby',now()+interval '1 day',now(),$2,$3)",
+        [
+          target,
+          JSON.stringify(source.configuration),
+          JSON.stringify(source.capabilities),
+        ],
+      );
+      const fake = {
+          runners: async () => [],
+          remove: async () => {},
+        } as unknown as GitHub,
+        scheduler = new Scheduler(db, fake, cipher(key));
+      const op = await scheduler.requestSwitch(target);
+      await scheduler.switches();
+      // The runner is already terminating, so the switch waits for confirmed cleanup.
+      expect(
+        (
+          await db.pool.query(
+            "SELECT state FROM server_switch_operations WHERE id=$1",
+            [op.id],
+          )
+        ).rows[0].state,
+      ).toBe("waiting_for_cleanup");
+      await db.pool.query(
+        "UPDATE runner_instances SET state='cleanup_pending'",
+      );
+      await scheduler.reconcile();
+      await scheduler.switches();
+      expect(
+        (
+          await db.pool.query(
+            "SELECT state FROM server_switch_operations WHERE id=$1",
+            [op.id],
+          )
+        ).rows[0].state,
+      ).toBe("completed");
+      expect(
+        (await db.pool.query("SELECT * FROM job_reservations")).rowCount,
+      ).toBe(0);
+    });
+    it("retains an overlap window when rotating credentials and revokes access immediately", async () => {
+      const rotated = await request(app)
+        .post("/api/v1/agent/rotate")
+        .set("Authorization", "Bearer " + credential)
+        .send({});
+      expect(rotated.status).toBe(200);
+      expect(
+        (
+          await request(app)
+            .get("/api/v1/agent/commands")
+            .set("Authorization", "Bearer " + credential)
+        ).status,
+      ).toBe(200);
+      await db.pool.query("UPDATE servers SET state='revoked' WHERE id=$1", [
+        serverId,
+      ]);
+      expect(
+        (
+          await request(app)
+            .get("/api/v1/agent/commands")
+            .set("Authorization", "Bearer " + rotated.body.credential)
+        ).status,
+      ).toBe(401);
+    });
+  },
+);

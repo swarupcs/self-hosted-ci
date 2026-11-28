@@ -1,0 +1,801 @@
+import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { randomUUID } from "node:crypto";
+import { database, migrate } from "../../packages/database/src/index.js";
+import { createApp } from "../../apps/api/src/app.js";
+import { passwordHash, cipher } from "../../apps/api/src/crypto.js";
+import { Scheduler } from "../../apps/api/src/scheduler.js";
+import { confirmOperations } from "../../apps/api/src/actions.js";
+import { maintain } from "../../apps/api/src/maintenance.js";
+import type { GitHubSync } from "../../apps/api/src/github.js";
+import type { GitHub } from "../../src/github/github.client.js";
+
+// Opt-in: uses an isolated schema in a disposable database, never production credentials.
+const url = process.env.TEST_DATABASE_URL;
+describe.skipIf(!url)(
+  "distributed control plane: scheduling modes, switching, fencing and operations",
+  () => {
+    const schema = "ci_platform_" + randomUUID().replaceAll("-", "");
+    const admin = database(url ?? "postgresql://localhost/unused");
+    const scoped = new URL(url ?? "postgresql://localhost/unused");
+    scoped.searchParams.set("options", `-csearch_path=${schema}`);
+    const db = database(scoped.toString()),
+      key = "ef".repeat(32);
+    const env = {
+      NODE_ENV: "test" as const,
+      DATABASE_URL: scoped.toString(),
+      COMMAND_ENCRYPTION_KEY: key,
+      WEB_ORIGINS: "http://localhost:3000",
+      RECENT_AUTH_SECONDS: "600",
+    };
+    const image = "ghcr.io/example/runner@sha256:" + "c".repeat(64),
+      armImage = "ghcr.io/example/runner@sha256:" + "d".repeat(64);
+    const calls: { jit: string[]; removed: number[]; requests: string[] } = {
+      jit: [],
+      removed: [],
+      requests: [],
+    };
+    const remote: { name: string; id: number; busy: boolean }[] = [];
+    const github = {
+      c: { instance: { name: "personal-ci" }, github: { owner: "owner" } },
+      jit: async (_repo: string, name: string) => {
+        calls.jit.push(name);
+        return {
+          runner: { id: 1000 + calls.jit.length },
+          encoded_jit_config: "jit-config-" + "x".repeat(20),
+        };
+      },
+      runners: async () => remote,
+      remove: async (_repo: string, id: number) => void calls.removed.push(id),
+      api: {
+        request: async (route: string) => void calls.requests.push(route),
+      },
+    } as unknown as GitHub;
+    const sync = { github } as unknown as GitHubSync;
+    let request: typeof import("../../apps/api/node_modules/supertest/index.js").default,
+      app: ReturnType<typeof createApp>,
+      cookie: string,
+      csrf: string,
+      scheduler: Scheduler;
+    const servers: Record<string, { id: string; credential: string }> = {};
+    const mutate = (
+      method: "post" | "patch" | "delete",
+      path: string,
+      body: unknown = {},
+    ) =>
+      request(app)
+        [method](path)
+        .set("Origin", env.WEB_ORIGINS)
+        .set("Cookie", cookie)
+        .set("X-CSRF-Token", csrf)
+        .send(body as object);
+    const get = (path: string) => request(app).get(path).set("Cookie", cookie);
+    const capabilities = (arch: "amd64" | "arm64") => ({
+      architecture: arch,
+      cpu: 6,
+      memoryMb: 16384,
+      availableMemoryMb: 14000,
+      diskGb: 200,
+      cpuPercent: 5,
+      memoryPercent: 20,
+      pressure: false,
+      linux: true,
+      cgroupV2: true,
+      verified: true,
+      images: [{ image: arch === "amd64" ? image : armImage, verified: true }],
+    });
+    const heartbeat = (name: string, events: unknown[] = [], agent?: unknown) =>
+      request(app)
+        .post("/api/v1/agent/heartbeat")
+        .set("Authorization", "Bearer " + servers[name]!.credential)
+        .send({
+          version: 1,
+          capabilities: capabilities(name === "arm" ? "arm64" : "amd64"),
+          events,
+          runners: [],
+          ...(agent ? { agent } : {}),
+        });
+    const commands = async (name: string) =>
+      (
+        await request(app)
+          .get("/api/v1/agent/commands")
+          .set("Authorization", "Bearer " + servers[name]!.credential)
+      ).body as { id: string; payload: { type: string; name?: string } }[];
+    const switchState = async (id: string) =>
+      (
+        await db.pool.query(
+          "SELECT state,reason FROM server_switch_operations WHERE id=$1",
+          [id],
+        )
+      ).rows[0];
+    const queueJob = async (
+      id: number,
+      labels = ["self-hosted", "linux", "personal-ci", "node"],
+      repo = 1,
+    ) => {
+      await db.pool.query(
+        "INSERT INTO workflow_runs(id,repo_id,workflow_id,attempt,status,branch,event,head_repo_id,metadata) VALUES($1,$2,500,1,'queued','main','push',$2,$3) ON CONFLICT DO NOTHING",
+        [id, repo, JSON.stringify({ created_at: new Date().toISOString() })],
+      );
+      await db.pool.query(
+        "INSERT INTO jobs(id,repo_id,run_id,attempt,status,labels,metadata) VALUES($1,$2,$1,1,'queued',$3,'{}')",
+        [id, repo, JSON.stringify(labels)],
+      );
+    };
+    beforeAll(async () => {
+      request = (await import("../../apps/api/node_modules/supertest/index.js"))
+        .default;
+      await admin.pool.query(`CREATE SCHEMA ${schema}`);
+      await migrate(db);
+      await db.pool.query(
+        "INSERT INTO users(id,email,password_hash) VALUES($1,$2,$3)",
+        [
+          randomUUID(),
+          "platform@example.com",
+          await passwordHash("platform-test-password"),
+        ],
+      );
+      scheduler = new Scheduler(db, github, cipher(key), {
+        offlineSeconds: 45,
+      });
+      app = createApp(db, env, scheduler, sync);
+      const login = await request(app)
+        .post("/api/v1/auth/login")
+        .set("Origin", env.WEB_ORIGINS)
+        .send({
+          email: "platform@example.com",
+          password: "platform-test-password",
+        });
+      cookie = login.headers["set-cookie"][0].split(";")[0];
+      csrf = login.body.csrf;
+      for (const name of ["amd", "arm"]) {
+        const created = await mutate("post", "/api/v1/servers", {
+          name,
+          mode: "dedicated",
+          priority: name === "arm" ? 10 : 100,
+        });
+        const enrolled = await request(app)
+          .post("/api/v1/agent/enroll")
+          .send({ token: created.body.enrollmentToken });
+        servers[name] = {
+          id: created.body.id,
+          credential: enrolled.body.credential,
+        };
+        expect((await heartbeat(name)).status).toBe(200);
+      }
+      for (const [arch, img] of [
+        ["amd64", image],
+        ["arm64", armImage],
+      ])
+        expect(
+          (
+            await mutate("post", "/api/v1/profiles", {
+              name: "node",
+              architecture: arch,
+              image: img,
+              cpu: 1.5,
+              memoryMb: 4096,
+              diskGb: 8,
+              timeoutMinutes: 60,
+              approved: true,
+            })
+          ).status,
+        ).toBe(200);
+      await db.pool.query(
+        "INSERT INTO repositories(id,name,eligible,metadata) VALUES(1,'app',true,'{}'),(2,'tools',true,'{}'),(3,'public-site',false,'{\"eligibility\":[\"Public repositories are rejected\"]}')",
+      );
+    }, 60000);
+    afterAll(async () => {
+      await db.pool.end();
+      await admin.pool.query(`DROP SCHEMA ${schema} CASCADE`);
+      await admin.pool.end();
+    });
+
+    it("exposes connection state, provider metadata, OpenAPI and sign-in providers", async () => {
+      const list = await get("/api/v1/servers");
+      expect(
+        list.body.items.map((s: { connection: string }) => s.connection),
+      ).toEqual(["online", "online"]);
+      expect((await request(app).get("/api/v1/auth/providers")).body).toEqual({
+        password: true,
+        github: false,
+      });
+      expect((await request(app).get("/api/v1/auth/github/start")).status).toBe(
+        404,
+      );
+      expect(
+        (await request(app).get("/api/v1/openapi.json")).body.openapi,
+      ).toBe("3.1.0");
+      expect(
+        (
+          await request(app)
+            .options("/api/v1/servers")
+            .set("Origin", env.WEB_ORIGINS)
+        ).headers["access-control-allow-origin"],
+      ).toBe(env.WEB_ORIGINS);
+      expect(
+        (
+          await request(app)
+            .options("/api/v1/servers")
+            .set("Origin", "https://preview.vercel.app")
+        ).status,
+      ).toBe(403);
+    });
+    it("records why jobs wait and never provisions untrusted, paused or unmatched work", async () => {
+      await queueJob(10);
+      await scheduler.tick();
+      expect((await get("/api/v1/scheduling")).body.waiting[0].reason).toBe(
+        "Global scheduling is paused",
+      );
+      expect(
+        (
+          await mutate("patch", "/api/v1/scheduling", {
+            paused: false,
+            mode: "single",
+            maximum: 4,
+          })
+        ).status,
+      ).toBe(200);
+      await scheduler.tick();
+      const reason = async (id: number) =>
+        (
+          await db.pool.query(
+            "SELECT reason,unschedulable FROM job_scheduling_decisions WHERE job_id=$1",
+            [id],
+          )
+        ).rows[0];
+      expect((await reason(10)).reason).toBe("Repository is not trusted");
+      expect(
+        (
+          await mutate("patch", "/api/v1/repositories/3/policy", {
+            trusted: true,
+            enabled: true,
+            branches: ["main"],
+            events: ["push"],
+          })
+        ).status,
+      ).toBe(409);
+      expect(
+        (
+          await mutate("patch", "/api/v1/repositories/1/policy", {
+            trusted: true,
+            enabled: true,
+            branches: ["main"],
+            events: ["push"],
+            maximum: 4,
+          })
+        ).status,
+      ).toBe(200);
+      await scheduler.tick();
+      expect((await reason(10)).reason).toBe(
+        "No active execution server is selected",
+      );
+      await queueJob(11, ["self-hosted", "linux", "personal-ci", "gpu"]);
+      await scheduler.tick();
+      expect(await reason(11)).toMatchObject({ unschedulable: true });
+      expect(calls.jit).toHaveLength(0);
+    });
+    it("activates the first server through the switch state machine and provisions on it", async () => {
+      const activate = await mutate(
+        "post",
+        `/api/v1/servers/${servers.amd!.id}/action`,
+        { action: "activate", acceptIncompatibleJobs: true },
+      );
+      expect(activate.status).toBe(202);
+      await scheduler.tick();
+      expect((await switchState(activate.body.id)).state).toBe("completed");
+      expect(
+        (
+          await db.pool.query(
+            "SELECT value FROM system_settings WHERE key='scheduler'",
+          )
+        ).rows[0].value.activeServerId,
+      ).toBe(servers.amd!.id);
+      await scheduler.tick();
+      expect(calls.jit).toHaveLength(1);
+      const delivered = await commands("amd");
+      expect(delivered.map((c) => c.payload.type)).toContain(
+        "PROVISION_RUNNER",
+      );
+      expect(delivered.map((c) => c.payload.type)).toContain("RESUME");
+      expect(await commands("arm")).toEqual([]);
+      const provision = delivered.find(
+        (c) => c.payload.type === "PROVISION_RUNNER",
+      )!;
+      await heartbeat("amd", [
+        {
+          id: randomUUID(),
+          name: provision.payload.name,
+          type: "runner.started",
+          detail: "",
+        },
+        {
+          id: randomUUID(),
+          commandId: provision.id,
+          type: "command.completed",
+          detail: "",
+        },
+      ]);
+      const timeline = await get(
+        `/api/v1/runners/${provision.payload.name}/timeline`,
+      );
+      expect(
+        timeline.body.events.map((e: { state: string }) => e.state),
+      ).toEqual([
+        "reserved",
+        "registration_pending",
+        "registered",
+        "command_pending",
+        "online",
+      ]);
+      expect(JSON.stringify(timeline.body)).not.toContain("jit-config");
+      expect(
+        (await get("/api/v1/runners/..%2F..%2Fetc%2Fpasswd/timeline")).status,
+      ).toBe(404);
+    });
+    it("drains, waits for cleanup and activates the ARM64 target without migrating running jobs", async () => {
+      const runner = (
+        await db.pool.query(
+          "SELECT * FROM runner_instances WHERE state='online'",
+        )
+      ).rows[0];
+      await db.pool.query(
+        "INSERT INTO jobs(id,repo_id,run_id,attempt,status,labels,runner_id,metadata) VALUES(12,1,10,1,'in_progress','[]',$1,'{}')",
+        [runner.github_id],
+      );
+      const preview = await get(
+        `/api/v1/servers/${servers.arm!.id}/switch-preview`,
+      );
+      expect(preview.body.canActivate).toBe(true);
+      expect(
+        preview.body.incompatibleJobs.map((j: { reason: string }) => j.reason),
+      ).toContain("No approved native profile matches workflow labels");
+      expect(
+        (await mutate("post", `/api/v1/servers/${servers.arm!.id}/switch`, {}))
+          .status,
+      ).toBe(409);
+      const requested = await mutate(
+        "post",
+        `/api/v1/servers/${servers.arm!.id}/switch`,
+        { acceptIncompatibleJobs: true, drainTimeoutMinutes: 10 },
+      );
+      expect(requested.status).toBe(202);
+      expect(
+        (
+          await mutate("post", `/api/v1/servers/${servers.amd!.id}/switch`, {
+            acceptIncompatibleJobs: true,
+          })
+        ).status,
+      ).toBe(409);
+      await scheduler.tick();
+      expect(await switchState(requested.body.id)).toMatchObject({
+        state: "draining",
+        reason: expect.stringMatching(/running job/),
+      });
+      expect((await commands("amd")).map((c) => c.payload.type)).toContain(
+        "DRAIN",
+      );
+      await queueJob(13);
+      await scheduler.tick();
+      expect(calls.jit).toHaveLength(1);
+      // The job finishes on the source; cleanup is required before activation.
+      await db.pool.query(
+        "UPDATE jobs SET status='completed',conclusion='success' WHERE id=12",
+      );
+      await scheduler.tick();
+      expect((await switchState(requested.body.id)).state).toBe(
+        "waiting_for_cleanup",
+      );
+      const terminate = (await commands("amd")).find(
+        (c) => c.payload.type === "TERMINATE_MANAGED_RUNNER",
+      )!;
+      await heartbeat("amd", [
+        {
+          id: randomUUID(),
+          name: terminate.payload.name,
+          type: "runner.destroyed",
+          detail: "",
+        },
+        {
+          id: randomUUID(),
+          commandId: terminate.id,
+          type: "command.completed",
+          detail: "",
+        },
+      ]);
+      await scheduler.tick();
+      expect((await switchState(requested.body.id)).state).toBe("completed");
+      const states = (await db.pool.query("SELECT id,state FROM servers")).rows;
+      expect(states.find((s) => s.id === servers.arm!.id).state).toBe("active");
+      expect(states.find((s) => s.id === servers.amd!.id).state).toBe(
+        "standby",
+      );
+      await scheduler.tick();
+      expect(calls.jit).toHaveLength(2);
+      // New work now lands on the ARM64 target (its dedicated preset allows one runner).
+      expect(
+        (
+          await db.pool.query(
+            "SELECT server_id FROM runner_instances ORDER BY created_at DESC LIMIT 1",
+          )
+        ).rows[0].server_id,
+      ).toBe(servers.arm!.id);
+    });
+    it("rolls back a completed switch through a new drained switch and supports cancellation", async () => {
+      const completed = (
+        await db.pool.query(
+          "SELECT id FROM server_switch_operations WHERE state='completed' ORDER BY created_at DESC LIMIT 1",
+        )
+      ).rows[0];
+      const rollback = await mutate(
+        "post",
+        `/api/v1/switches/${completed.id}/rollback`,
+      );
+      expect(rollback.status).toBe(200);
+      await scheduler.tick();
+      expect((await switchState(rollback.body.id)).state).toMatch(
+        /^(draining|waiting_for_cleanup)$/,
+      );
+      expect(
+        (await mutate("post", `/api/v1/switches/${rollback.body.id}/cancel`))
+          .status,
+      ).toBe(200);
+      expect((await switchState(rollback.body.id)).state).toBe("cancelled");
+      expect(
+        (
+          await db.pool.query("SELECT state FROM servers WHERE id=$1", [
+            servers.arm!.id,
+          ])
+        ).rows[0].state,
+      ).toBe("active");
+      expect(
+        (await mutate("post", `/api/v1/switches/${rollback.body.id}/cancel`))
+          .status,
+      ).toBe(409);
+    });
+    it("fences an unreachable source with a forced cutover that requires recent authentication", async () => {
+      const op = await mutate(
+        "post",
+        `/api/v1/servers/${servers.amd!.id}/switch`,
+        { acceptIncompatibleJobs: true },
+      );
+      expect(op.status, JSON.stringify(op.body)).toBe(202);
+      await scheduler.tick();
+      expect((await switchState(op.body.id)).state).toMatch(
+        /^(draining|waiting_for_cleanup)$/,
+      );
+      // Keep one runner reserved on the source so cleanup cannot be confirmed.
+      await queueJob(14);
+      const held = (
+        await db.pool.query(
+          "SELECT name FROM runner_instances WHERE server_id=$1 AND state NOT IN ('destroyed','failed')",
+          [servers.arm!.id],
+        )
+      ).rows;
+      if (!held.length) {
+        const profile = (
+          await db.pool.query(
+            "SELECT id FROM runner_profiles WHERE architecture='arm64'",
+          )
+        ).rows[0].id;
+        await db.pool.query(
+          "INSERT INTO runner_instances(name,server_id,repo_id,job_id,profile_id,state,cpu,memory_mb,disk_gb) VALUES('personal-ci-1-personal-ci-arm64-bbbbbbbbbbbb',$1,1,14,$2,'busy',1.5,4096,8)",
+          [servers.arm!.id, profile],
+        );
+        await db.pool.query(
+          "INSERT INTO job_reservations VALUES(14,'personal-ci-1-personal-ci-arm64-bbbbbbbbbbbb',$1)",
+          [servers.arm!.id],
+        );
+      }
+      // The ARM source loses connectivity while its runner still holds a reservation.
+      await db.pool.query(
+        "UPDATE servers SET heartbeat_at=now()-interval '10 minutes' WHERE id=$1",
+        [servers.arm!.id],
+      );
+      await db.pool.query(
+        "UPDATE runner_instances SET state='terminating' WHERE server_id=$1 AND state NOT IN ('destroyed','failed')",
+        [servers.arm!.id],
+      );
+      await scheduler.tick();
+      expect(await switchState(op.body.id)).toMatchObject({
+        state: "blocked",
+        reason: expect.stringMatching(/Source unreachable/),
+      });
+      expect(
+        (
+          await mutate("post", `/api/v1/switches/${op.body.id}/force`, {
+            confirm: "wrong",
+            evidence: "Provider console shows the VM stopped",
+          })
+        ).status,
+      ).toBe(409);
+      await db.pool.query(
+        "UPDATE sessions SET authenticated_at=now()-interval '1 hour'",
+      );
+      const stale = await mutate(
+        "post",
+        `/api/v1/switches/${op.body.id}/force`,
+        { confirm: "arm", evidence: "Provider console shows the VM stopped" },
+      );
+      expect(stale.status).toBe(403);
+      expect(stale.body.reauthenticate).toBe(true);
+      expect(
+        (
+          await mutate("post", "/api/v1/auth/reauthenticate", {
+            password: "wrong",
+          })
+        ).status,
+      ).toBe(401);
+      expect(
+        (
+          await mutate("post", "/api/v1/auth/reauthenticate", {
+            password: "platform-test-password",
+          })
+        ).status,
+      ).toBe(200);
+      const before = (
+        await db.pool.query("SELECT generation FROM servers WHERE id=$1", [
+          servers.arm!.id,
+        ])
+      ).rows[0].generation;
+      const forced = await mutate(
+        "post",
+        `/api/v1/switches/${op.body.id}/force`,
+        { confirm: "arm", evidence: "Provider console shows the VM stopped" },
+      );
+      expect(forced.status).toBe(200);
+      expect(forced.body.fencing.orphanedRunners).toHaveLength(1);
+      await scheduler.tick();
+      expect((await switchState(op.body.id)).state).toBe("completed");
+      const arm = (
+        await db.pool.query(
+          "SELECT generation,state FROM servers WHERE id=$1",
+          [servers.arm!.id],
+        )
+      ).rows[0];
+      expect(arm).toEqual({ generation: before + 1, state: "maintenance" });
+      // Commands issued before fencing are never delivered to the fenced generation.
+      await db.pool.query("UPDATE servers SET heartbeat_at=now() WHERE id=$1", [
+        servers.arm!.id,
+      ]);
+      expect(
+        (await commands("arm")).every(
+          (c) => c.payload.type === "TERMINATE_MANAGED_RUNNER",
+        ),
+      ).toBe(true);
+      await scheduler.tick();
+      const orphan = (
+        await db.pool.query(
+          "SELECT state FROM runner_instances WHERE server_id=$1 AND state NOT IN ('destroyed','failed')",
+          [servers.arm!.id],
+        )
+      ).rows[0];
+      expect(orphan.state).toBe("terminating");
+    });
+    it("issues local scheduling commands for lifecycle actions and rejects invalid transitions", async () => {
+      expect(
+        (
+          await mutate("post", `/api/v1/servers/${servers.arm!.id}/action`, {
+            action: "pause",
+          })
+        ).status,
+      ).toBe(409);
+      expect(
+        (
+          await mutate("post", `/api/v1/servers/${servers.arm!.id}/action`, {
+            action: "leave-maintenance",
+          })
+        ).status,
+      ).toBe(200);
+      expect(
+        (
+          await mutate("post", `/api/v1/servers/${servers.arm!.id}/action`, {
+            action: "pause",
+          })
+        ).status,
+      ).toBe(200);
+      const types = (await commands("arm")).map((c) => c.payload.type);
+      expect(types).toContain("PAUSE_SCHEDULING");
+      expect(
+        (
+          await mutate("post", `/api/v1/servers/${servers.amd!.id}/action`, {
+            action: "decommission",
+          })
+        ).status,
+      ).toBe(409);
+      expect(
+        (
+          await mutate("post", `/api/v1/servers/${servers.arm!.id}/action`, {
+            action: "rotate-credentials",
+          })
+        ).status,
+      ).toBe(200);
+      const beat = await heartbeat("arm", [], {
+        scheduling: "paused",
+        upgrade: null,
+      });
+      expect(beat.body.rotate).toBe(true);
+      expect(
+        (
+          await db.pool.query("SELECT agent_state FROM servers WHERE id=$1", [
+            servers.arm!.id,
+          ])
+        ).rows[0].agent_state.scheduling,
+      ).toBe("paused");
+      const rotated = await request(app)
+        .post("/api/v1/agent/rotate")
+        .set("Authorization", "Bearer " + servers.arm!.credential)
+        .send({});
+      servers.arm!.credential = rotated.body.credential;
+      expect((await heartbeat("arm")).body.rotate).toBe(false);
+    });
+    it("tracks GitHub operations as pending until synchronized state confirms them", async () => {
+      await db.pool.query(
+        "INSERT INTO workflows(id,repo_id,name,path,state) VALUES(500,1,'CI','.github/workflows/ci.yml','active')",
+      );
+      await db.pool.query(
+        'INSERT INTO github_sync_state(key,value) VALUES(\'permissions\',\'{"actions":"read","administration":"write"}\')',
+      );
+      const denied = await mutate("post", "/api/v1/runs/10/action", {
+        action: "cancel",
+      });
+      expect(denied.status).toBe(409);
+      expect(denied.body.error).toMatch(/actions:write/);
+      await db.pool.query(
+        'UPDATE github_sync_state SET value=\'{"actions":"write","administration":"write","contents":"read"}\' WHERE key=\'permissions\'',
+      );
+      const cancel = await mutate("post", "/api/v1/runs/10/action", {
+        action: "cancel",
+      });
+      expect(cancel.status).toBe(202);
+      expect(cancel.body.state).toBe("pending");
+      const disable = await mutate("post", "/api/v1/workflows/500/state", {
+        enabled: false,
+      });
+      expect(disable.status).toBe(202);
+      expect(calls.requests).toEqual(
+        expect.arrayContaining([
+          expect.stringMatching(/cancel$/),
+          expect.stringMatching(/disable$/),
+        ]),
+      );
+      await confirmOperations(db);
+      expect(
+        (await get("/api/v1/github/operations?target=10")).body.items[0].state,
+      ).toBe("pending");
+      await db.pool.query(
+        "UPDATE workflow_runs SET status='completed',conclusion='cancelled' WHERE id=10",
+      );
+      await db.pool.query(
+        "UPDATE workflows SET state='disabled_manually' WHERE id=500",
+      );
+      await confirmOperations(db);
+      expect(
+        (await get("/api/v1/github/operations")).body.items.every(
+          (o: { state: string }) => o.state === "confirmed",
+        ),
+      ).toBe(true);
+    });
+    it("applies bulk policy updates with per-repository results and audits them", async () => {
+      const untrusted = await mutate("post", "/api/v1/repositories/bulk", {
+        ids: [2, 3],
+        changes: { trusted: true },
+        confirm: true,
+      });
+      expect(untrusted.status).toBe(200);
+      expect(untrusted.body.results).toEqual([
+        { id: 2, ok: true },
+        { id: 3, ok: false, error: expect.stringMatching(/not eligible/) },
+      ]);
+      expect(
+        (
+          await mutate("post", "/api/v1/repositories/bulk", {
+            ids: [2],
+            changes: { assignment: "dedicated" },
+            confirm: true,
+          })
+        ).body.results[0].ok,
+      ).toBe(false);
+      expect(
+        (
+          await mutate("post", "/api/v1/repositories/bulk", {
+            ids: [2],
+            changes: { enabled: true },
+          })
+        ).status,
+      ).toBe(400);
+      // Both accepted bulk requests are audited; the unconfirmed request is rejected before any change.
+      expect(
+        (await get("/api/v1/audit?q=repository.bulk")).body.items,
+      ).toHaveLength(2);
+    });
+    it("serves overview, analytics, security and filtered lists without leaking secrets", async () => {
+      for (const path of [
+        "overview",
+        "analytics?hours=24",
+        "security",
+        "scheduling",
+        "repositories/1",
+        `servers/${servers.amd!.id}`,
+        "runners?filter=destroyed",
+        "jobs?filter=queued",
+      ]) {
+        const r = await get("/api/v1/" + path);
+        expect(r.status, path).toBe(200);
+        expect(JSON.stringify(r.body)).not.toContain(servers.amd!.credential);
+        expect(JSON.stringify(r.body)).not.toContain("jit-config");
+      }
+      expect(
+        (
+          await get(
+            "/api/v1/analytics?from=2026-01-02T00:00:00Z&to=2026-01-01T00:00:00Z",
+          )
+        ).status,
+      ).toBe(400);
+      expect(
+        (await get("/api/v1/servers?filter=%27%20OR%201%3D1--")).body.items,
+      ).toHaveLength(0);
+      expect(
+        (await get("/api/v1/jobs?filter=queued")).body.items.every(
+          (j: { status: string }) => j.status === "queued",
+        ),
+      ).toBe(true);
+    });
+    it("aggregates telemetry and applies retention", async () => {
+      await db.pool.query(
+        'INSERT INTO server_metrics(server_id,data,created_at) VALUES($1,\'{"cpuPercent":40,"memoryPercent":50,"diskGb":100}\',now()-interval \'3 hours\'),($1,\'{"cpuPercent":60,"memoryPercent":50,"diskGb":100}\',now()-interval \'3 hours\')',
+        [servers.amd!.id],
+      );
+      await db.pool.query(
+        "INSERT INTO server_metrics(server_id,data,created_at) VALUES($1,'{\"cpuPercent\":1}',now()-interval '30 days')",
+        [servers.amd!.id],
+      );
+      await maintain(db);
+      expect(
+        (
+          await db.pool.query(
+            "SELECT cpu FROM server_metrics_hourly WHERE server_id=$1 AND samples=2",
+            [servers.amd!.id],
+          )
+        ).rows[0].cpu,
+      ).toBe(50);
+      expect(
+        (
+          await db.pool.query(
+            "SELECT 1 FROM server_metrics WHERE created_at<now()-interval '8 days'",
+          )
+        ).rowCount,
+      ).toBe(0);
+    });
+    it("requires recent authentication for revocation and revokes immediately", async () => {
+      await db.pool.query(
+        "UPDATE sessions SET authenticated_at=now()-interval '1 hour'",
+      );
+      expect(
+        (
+          await mutate("post", `/api/v1/servers/${servers.amd!.id}/action`, {
+            action: "revoke",
+          })
+        ).status,
+      ).toBe(403);
+      await mutate("post", "/api/v1/auth/reauthenticate", {
+        password: "platform-test-password",
+      });
+      // Active servers can be revoked; the active selection is cleared so nothing schedules there.
+      expect(
+        (
+          await mutate("post", `/api/v1/servers/${servers.amd!.id}/action`, {
+            action: "revoke",
+          })
+        ).status,
+      ).toBe(200);
+      expect((await heartbeat("amd")).status).toBe(401);
+      expect(
+        (
+          await db.pool.query(
+            "SELECT value FROM system_settings WHERE key='scheduler'",
+          )
+        ).rows[0].value.activeServerId,
+      ).toBeNull();
+    });
+  },
+);

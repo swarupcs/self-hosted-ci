@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { policyEnvelope } from "./management.schema.js";
 export const runnerName = z
   .string()
   .regex(/^personal-ci-[0-9]+-[a-z0-9-]{1,24}-(amd64|arm64)-[a-f0-9]{12}$/);
@@ -25,6 +26,17 @@ export const requestSchema = z.discriminatedUnion("op", [
   z.strictObject({ op: z.literal("list") }),
   z.strictObject({ op: z.literal("doctor") }),
   z.strictObject({ op: z.literal("images") }),
+  z.strictObject({ op: z.literal("policy") }),
+  z.strictObject({ op: z.literal("apply-policy"), policy: policyEnvelope }),
+  z.strictObject({
+    op: z.literal("preload"),
+    image: z.string().regex(/^[a-z0-9./:_-]+@sha256:[a-f0-9]{64}$/),
+  }),
+  z.strictObject({
+    op: z.literal("logs"),
+    name: runnerName,
+    tail: z.number().int().min(1).max(200),
+  }),
 ]);
 export type BrokerRequest = z.infer<typeof requestSchema>;
 export interface ContainerInfo {
