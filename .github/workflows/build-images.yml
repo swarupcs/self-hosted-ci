@@ -29,6 +29,8 @@ on:
       playwright-version:
         required: true
         description: Playwright version matching your projects
+concurrency:
+  group: native-runner-images-${{ inputs.release || github.ref }}
 permissions:
   contents: read
 jobs:
@@ -108,5 +110,10 @@ jobs:
             docker buildx imagetools create --tag "$image:$RELEASE" "$image@$amd64" "$image@$arm64"
             published=$(digest "$image:$RELEASE")
             [[ "$published" =~ ^sha256:[a-f0-9]{64}$ ]]
+            docker buildx imagetools inspect --raw "$image@$published" | jq -e \
+              --arg amd64 "$amd64" --arg arm64 "$arm64" '
+              (.manifests | sort_by(.platform.architecture) | map([.platform.os, .platform.architecture, .digest]))
+              == [["linux", "amd64", $amd64], ["linux", "arm64", $arm64]]
+              ' >/dev/null
             printf '\x60%s@%s\x60\n\n' "$image" "$published" >> "$GITHUB_STEP_SUMMARY"
           done
