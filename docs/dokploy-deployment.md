@@ -92,7 +92,15 @@ openssl rand -hex 32
   POLICY_SIGNING_PRIVATE_KEY_PATH=/run/secrets/policy-signing.pem
   ```
 
-> **Important:** Never set `MIGRATION_DATABASE_URL` on the running API service.
+> **Important:** Set `MIGRATION_DATABASE_URL` on the running API service only together with `AUTO_MIGRATE=true` (below). The API then uses it once at startup and removes it from its own environment.
+
+### Optional: automatic migrations on deploy
+
+```env
+AUTO_MIGRATE=true
+```
+
+Each start applies pending migrations before the API serves requests: in one transaction, under the migration lock, so several containers starting together are safe. A failed migration leaves the schema unchanged and stops startup with `Automatic migration failed`; Dokploy then keeps or rolls back to the previous version. Set `MIGRATION_DATABASE_URL` for a separate schema-owning role, or leave it unset when the application role owns the schema. Migrations then run without the manual backup step, so keep scheduled backups.
 
 ---
 
@@ -136,7 +144,7 @@ Click **Deploy** in Dokploy so Nixpacks builds the workspace and starts the API 
 
 ### Step 2: Run Database Migrations
 
-Migrations are explicit—the API never auto-migrates. Open the **Dokploy Terminal** (or `docker exec` into the running API container on the server) and run with the `ci_migrator` role:
+Skip this step when `AUTO_MIGRATE=true`; check the startup log for `Applied … migration(s) before startup` instead. Otherwise open the **Dokploy Terminal** (or `docker exec` into the running API container on the server) and run with the `ci_migrator` role:
 
 ```bash
 MIGRATION_DATABASE_URL='postgresql://ci_migrator:PASSWORD@INTERNAL_DB_HOST:5432/ci' \
@@ -193,7 +201,7 @@ For every future backend release:
 
 1. **Back up** PostgreSQL (see [backup and restore](backup-restore.md)).
 2. **Deploy** the new commit in Dokploy (Nixpacks rebuilds `@self-hosted-ci/api` and `@self-hosted-ci/database`).
-3. **Migrate** if schema changed:
+3. **Migrate** if schema changed (automatic with `AUTO_MIGRATE=true`):
    ```bash
    MIGRATION_DATABASE_URL='postgresql://ci_migrator:PASSWORD@INTERNAL_DB_HOST:5432/ci' \
      NODE_ENV=production \

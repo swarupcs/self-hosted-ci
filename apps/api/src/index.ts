@@ -14,6 +14,7 @@ import {
   maintain,
   notificationTarget,
 } from "./maintenance.js";
+import { autoMigrate } from "./auto-migrate.js";
 const env = envSchema.parse(process.env),
   db = database(env.DATABASE_URL),
   log = pino({
@@ -25,6 +26,16 @@ const env = envSchema.parse(process.env),
       "*.jit",
     ],
   });
+// Before anything uses the schema; a failed migration stops startup with a clear log line.
+try {
+  await autoMigrate(env, log);
+} catch (error) {
+  log.fatal(
+    { error: error instanceof Error ? error.message : "unknown" },
+    "Automatic migration failed; the schema is unchanged and the API will not start",
+  );
+  process.exit(1);
+}
 notificationTarget();
 const github = process.env.GITHUB_APP_ID ? new GitHub(loadConfig()) : undefined;
 const scheduler = github

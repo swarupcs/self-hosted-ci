@@ -1,6 +1,6 @@
 # Roadmap
 
-Improvements and their status. Planned entries record how the platform behaves today, what is proposed and when it counts as done. Items 3, 5 and 14 are done; the rest are planned.
+Improvements and their status. Planned entries record how the platform behaves today, what is proposed and when it counts as done. Items 3, 5, 8 and 14 are done; the rest are planned.
 
 | #   | Item                                                                                      | Kind        | Status          |
 | --- | ----------------------------------------------------------------------------------------- | ----------- | --------------- |
@@ -11,7 +11,7 @@ Improvements and their status. Planned entries record how the platform behaves t
 | 5   | [Dialogs stay open until you close them](#5-dialogs-stay-open-until-you-close-them)       | Bug and UX  | Done            |
 | 6   | [Setup checklist page](#6-setup-checklist-page)                                           | Feature     | Planned, medium |
 | 7   | [Clearer startup errors](#7-clearer-startup-errors)                                       | Improvement | Planned, small  |
-| 8   | [Optional automatic migrations on deploy](#8-optional-automatic-migrations-on-deploy)     | Feature     | Planned, small  |
+| 8   | [Optional automatic migrations on deploy](#8-optional-automatic-migrations-on-deploy)     | Feature     | Done            |
 | 9   | [Forms in place of JSON entry](#9-forms-in-place-of-json-entry)                           | Improvement | Planned, small  |
 | 10  | [Live job progress and logs](#10-live-job-progress-and-logs)                              | Feature     | Research first  |
 | 11  | [Why is my job waiting?](#11-why-is-my-job-waiting)                                       | Feature     | Planned, medium |
@@ -127,11 +127,7 @@ A browser test keeps a row dialog open, with typed text, through a data refresh 
 
 ### 8. Optional automatic migrations on deploy
 
-**Today:** migrations are run by hand with the migration role. Until then, `/health/ready` reports `schema`.
-
-**Proposed:** an opt-in setting runs pending migrations before the API starts, using `MIGRATION_DATABASE_URL` only for that step, under the existing advisory lock. It stays off by default to keep the backup-first workflow, and the API refuses to start if a migration fails.
-
-**Done when:** with the setting on, deploying a release with a new migration needs no manual step; with it off, behavior is unchanged.
+**Done.** Set `AUTO_MIGRATE=true` to apply pending migrations before the API serves requests; see [Dokploy deployment](dokploy-deployment.md#optional-automatic-migrations-on-deploy). It is off by default.
 
 ### 9. Forms in place of JSON entry
 

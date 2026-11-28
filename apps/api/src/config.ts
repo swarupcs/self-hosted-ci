@@ -34,6 +34,21 @@ export const envSchema = z.object({
     .default("development"),
   PORT: z.coerce.number().int().min(1).max(65535).default(4000),
   DATABASE_URL: z.string().min(1),
+  /**
+   * Apply pending migrations before serving requests. Off by default; the manual
+   * `migrate.js` step stays available either way.
+   */
+  AUTO_MIGRATE: z.preprocess(
+    (v) => (typeof v === "string" ? v.trim().toLowerCase() : v),
+    z
+      .union([z.boolean(), z.enum(["", "true", "false", "1", "0"])], {
+        error: "must be true or false",
+      })
+      .optional()
+      .transform((v) => v === true || v === "true" || v === "1"),
+  ),
+  /** Schema-owning role for AUTO_MIGRATE; DATABASE_URL is used when unset. */
+  MIGRATION_DATABASE_URL: z.string().min(1).optional(),
   COMMAND_ENCRYPTION_KEY: hexKey,
   WEB_ORIGINS: z.string().min(1),
   COOKIE_SAME_SITE: z.enum(["lax", "none"]).default("lax"),
