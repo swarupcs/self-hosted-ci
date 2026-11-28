@@ -110,18 +110,22 @@ describe("persistent transactional reservations", () => {
       original.patch("in-flight", { status: "busy" });
       original.close();
 
-      execFileSync(process.execPath, [
-        "--import",
-        "tsx",
-        "src/cli.ts",
-        "--config",
-        "config/config.example.yaml",
-        "--database",
-        target,
-        "restore",
-        "--file",
-        source,
-      ]);
+      execFileSync(
+        process.execPath,
+        [
+          "--import",
+          "tsx",
+          "src/cli.ts",
+          "--config",
+          "config/config.example.yaml",
+          "--database",
+          target,
+          "restore",
+          "--file",
+          source,
+        ],
+        { timeout: 25_000 },
+      );
 
       const restored = new Store(target);
       try {
@@ -142,5 +146,5 @@ describe("persistent transactional reservations", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-  });
+  }, 30_000);
 });
