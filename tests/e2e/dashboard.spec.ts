@@ -1,0 +1,259 @@
+import {
+  test,
+  expect,
+} from "../../apps/web/node_modules/@playwright/test/index.mjs";
+import { randomUUID } from "node:crypto";
+import { migrate } from "../../packages/database/src/migrations.js";
+import type { Server } from "node:http";
+import { database } from "../../packages/database/src/index.js";
+import { createApp } from "../../apps/api/src/app.js";
+import { passwordHash, cipher } from "../../apps/api/src/crypto.js";
+import { Scheduler } from "../../apps/api/src/scheduler.js";
+import type { GitHub } from "../../src/github/github.client.js";
+test.describe("dashboard with real isolated PostgreSQL API", () => {
+  test.skip(
+    !process.env.TEST_DATABASE_URL,
+    "Requires an explicit disposable test database",
+  );
+  const schema = "ci_e2e_" + randomUUID().replaceAll("-", "");
+  let server: Server;
+  const admin = database(
+    process.env.TEST_DATABASE_URL ?? "postgresql://localhost/unused",
+  );
+  const url = new URL(
+    process.env.TEST_DATABASE_URL ?? "postgresql://localhost/unused",
+  );
+  url.searchParams.set("options", `-csearch_path=${schema}`);
+  const db = database(url.toString());
+  test.beforeAll(async () => {
+    await admin.pool.query(`CREATE SCHEMA ${schema}`);
+    await migrate(db);
+    await db.pool.query("INSERT INTO users VALUES($1,$2,$3,now())", [
+      randomUUID(),
+      "browser@example.com",
+      await passwordHash("browser-test-password-only"),
+    ]);
+    // A scheduler with an inert GitHub client exercises switch previews without GitHub access.
+    const github = {
+      c: { instance: { name: "personal-ci" }, github: { owner: "owner" } },
+      runners: async () => [],
+      remove: async () => {},
+    } as unknown as GitHub;
+    server = createApp(
+      db,
+      {
+        NODE_ENV: "test",
+        PORT: 4015,
+        DATABASE_URL: url.toString(),
+        COMMAND_ENCRYPTION_KEY: "ab".repeat(32),
+        WEB_ORIGINS: "http://localhost:3015",
+        COOKIE_SAME_SITE: "lax",
+      },
+      new Scheduler(db, github, cipher("ab".repeat(32))),
+    ).listen(4015);
+  });
+  test.afterAll(async () => {
+    if (server)
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    await db.pool.end();
+    await admin.pool.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
+    await admin.pool.end();
+  });
+  test("signs in, enrolls a pending server, navigates and changes theme", async ({
+    page,
+  }) => {
+    await page.goto("/");
+    await page.getByLabel("Email", { exact: true }).fill("browser@example.com");
+    await page
+      .getByLabel("Password", { exact: true })
+      .fill("browser-test-password-only");
+    await page.getByRole("button", { name: "Sign in", exact: true }).click();
+    await expect(
+      page.getByRole("heading", { name: "Overview", exact: true }),
+    ).toBeVisible();
+    await expect(page.getByText("No server selected")).toBeVisible();
+    await page.getByRole("link", { name: "Servers", exact: true }).click();
+    await page.getByRole("button", { name: "Add server", exact: true }).click();
+    await page
+      .getByRole("textbox", { name: "Name", exact: true })
+      .fill("Browser test VPS");
+    await page.getByRole("button", { name: "Save changes" }).click();
+    await expect(page.getByText("Enrollment token — shown once")).toBeVisible();
+    await expect(
+      page.getByText("Browser test VPS", { exact: true }),
+    ).toBeVisible();
+    await page.getByRole("button", { name: "Dismiss token" }).click();
+    await page.getByRole("button", { name: "Toggle theme" }).click();
+    await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.getByRole("button", { name: "Toggle navigation" }).click();
+    await page.getByRole("link", { name: "Security", exact: true }).click();
+    await expect(
+      page.getByRole("heading", { name: "Security", exact: true }),
+    ).toBeVisible();
+    await page.screenshot({
+      path: "../../.tools/dashboard-mobile.png",
+      fullPage: true,
+    });
+  });
+  test("manages servers, switching, repositories, runners and sensitive operations", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1280, height: 900 });
+    const image = "ghcr.io/example/runner@sha256:" + "e".repeat(64);
+    const cap = (architecture: string, verified = true) =>
+      JSON.stringify({
+        architecture,
+        cpu: 4,
+        memoryMb: 8192,
+        availableMemoryMb: 6000,
+        diskGb: 80,
+        cpuPercent: 10,
+        memoryPercent: 30,
+        pressure: false,
+        linux: true,
+        cgroupV2: true,
+        verified,
+        images: [{ image, verified }],
+      });
+    const active = randomUUID(),
+      standby = randomUUID(),
+      profile = randomUUID();
+    await db.pool.query(
+      "INSERT INTO servers(id,name,mode,state,credential_hash,credential_expires_at,heartbeat_at,capabilities,configuration) VALUES($1,'Primary AMD64','shared','active','h1',now()+interval '30 days',now()+interval '1 hour',$3,$5),($2,'Standby ARM64','dedicated','standby','h2',now()+interval '30 days',now()+interval '1 hour',$4,$5)",
+      [
+        active,
+        standby,
+        cap("amd64"),
+        cap("arm64", false),
+        JSON.stringify({
+          maximum: 1,
+          reserveCpu: 1,
+          reserveMemoryMb: 2048,
+          minimumFreeDiskGb: 10,
+          maxCpuPercent: 80,
+          maxMemoryPercent: 80,
+        }),
+      ],
+    );
+    await db.pool.query(
+      "UPDATE system_settings SET value=value||$1::jsonb WHERE key='scheduler'",
+      [JSON.stringify({ activeServerId: active })],
+    );
+    await db.pool.query(
+      "INSERT INTO runner_profiles(id,name,architecture,image,cpu,memory_mb,disk_gb,timeout_minutes,approved) VALUES($1,'node','amd64',$2,1.5,2048,4,30,true)",
+      [profile, image],
+    );
+    await db.pool.query(
+      'INSERT INTO repositories(id,name,eligible,policy,metadata) VALUES(7,\'private-app\',true,\'{"trusted":false,"enabled":false,"branches":["main"],"events":["push"]}\',\'{"private":true}\')',
+    );
+    await db.pool.query(
+      "INSERT INTO workflow_runs(id,repo_id,attempt,status,branch,event,head_repo_id,metadata) VALUES(70,7,1,'queued','main','push',7,'{\"name\":\"CI\"}')",
+    );
+    await db.pool.query(
+      'INSERT INTO jobs(id,repo_id,run_id,attempt,status,labels,metadata) VALUES(71,7,70,1,\'queued\',\'["self-hosted","linux","personal-ci","node"]\',\'{"name":"test"}\')',
+    );
+    await db.pool.query(
+      "INSERT INTO job_scheduling_decisions(job_id,reason) VALUES(71,'Repository is not trusted')",
+    );
+    await db.pool.query(
+      "INSERT INTO runner_instances(name,server_id,repo_id,job_id,profile_id,state,cpu,memory_mb,disk_gb) VALUES('personal-ci-7-personal-ci-amd64-abcdefabcdef',$1,7,71,$2,'online',1.5,2048,4)",
+      [active, profile],
+    );
+    await db.pool.query(
+      "INSERT INTO runner_lifecycle_events(runner_name,state) VALUES('personal-ci-7-personal-ci-amd64-abcdefabcdef','reserved'),('personal-ci-7-personal-ci-amd64-abcdefabcdef','online')",
+    );
+    await page.goto("/");
+    const email = page.getByLabel("Email", { exact: true });
+    await email
+      .or(page.getByRole("heading", { name: "Overview", exact: true }))
+      .first()
+      .waitFor();
+    if (await email.isVisible()) {
+      await email.fill("browser@example.com");
+      await page
+        .getByLabel("Password", { exact: true })
+        .fill("browser-test-password-only");
+      await page.getByRole("button", { name: "Sign in", exact: true }).click();
+    }
+    await expect(
+      page.getByRole("link", { name: "Primary AMD64" }),
+    ).toBeVisible();
+    // Server detail tabs and the switch preview blocks an unverified target.
+    await page.goto("/servers/" + standby);
+    await expect(
+      page.getByRole("heading", { name: "Standby ARM64" }),
+    ).toBeVisible();
+    await page.getByRole("tab", { name: "Health" }).click();
+    await expect(
+      page.getByText("Runtime and isolation verified"),
+    ).toBeVisible();
+    await page.getByRole("button", { name: "Switch active VPS" }).click();
+    await expect(page.getByText("Target is not ready")).toBeVisible();
+    await expect(
+      page.getByRole("button", { name: "Confirm switch" }),
+    ).toBeDisabled();
+    await page.getByRole("button", { name: "Cancel" }).click();
+    // Draining asks for confirmation and is accepted by the API.
+    await page.goto("/servers/" + active);
+    await page.getByRole("button", { name: "Drain", exact: true }).click();
+    await expect(page.getByRole("dialog")).toContainText(
+      "let running jobs finish",
+    );
+    await page.getByRole("button", { name: "Confirm" }).click();
+    await expect(page.getByText("Request accepted")).toBeVisible();
+    await expect(page.getByText("draining").first()).toBeVisible();
+    // Sensitive operations require recent authentication and retry after confirmation.
+    await db.pool.query(
+      "UPDATE sessions SET authenticated_at=now()-interval '1 day'",
+    );
+    await page.goto("/runners/personal-ci-7-personal-ci-amd64-abcdefabcdef");
+    await expect(page.getByText("Lifecycle")).toBeVisible();
+    await expect(page.getByText("reserved", { exact: true })).toBeVisible();
+    await page.getByRole("button", { name: "Terminate" }).click();
+    await page.getByRole("button", { name: "Confirm" }).click();
+    await expect(
+      page.getByRole("heading", { name: "Confirm your identity" }),
+    ).toBeVisible();
+    await page
+      .getByRole("dialog")
+      .getByLabel("Password")
+      .fill("browser-test-password-only");
+    await page
+      .getByRole("dialog")
+      .getByRole("button", { name: "Confirm" })
+      .click();
+    await expect(page.getByText("Request accepted")).toBeVisible();
+    await expect(page.getByText("terminating").first()).toBeVisible();
+    // Repository list explains eligibility; policy editor offers assignment controls.
+    await page.goto("/repositories");
+    await expect(page.getByText("private-app")).toBeVisible();
+    await page.getByRole("button", { name: "Edit policy" }).click();
+    await expect(page.getByLabel("Server assignment")).toBeVisible();
+    await page.getByRole("button", { name: "Cancel" }).click();
+    await page.getByLabel("Select private-app").check();
+    await expect(page.getByText("1 selected")).toBeVisible();
+    // Waiting reasons and permission-dependent workflow controls.
+    await page.goto("/scheduling");
+    await expect(page.getByText("Repository is not trusted")).toBeVisible();
+    await page.goto("/jobs/71");
+    await expect(page.getByText("Repository is not trusted")).toBeVisible();
+    for (const [path, heading] of [
+      ["/analytics", "Analytics"],
+      ["/backups", "Backups"],
+      ["/settings", "Settings"],
+      ["/audit", "Audit logs"],
+    ]) {
+      await page.goto(path);
+      await expect(
+        page.getByRole("heading", { name: heading, exact: true }),
+      ).toBeVisible();
+    }
+    await expect(page.getByText("server.drain").first()).toBeVisible();
+    await page.keyboard.press("Control+k");
+    await page.getByLabel("Search platform records").fill("Standby");
+    await expect(
+      page.getByRole("link", { name: /Standby ARM64/ }),
+    ).toBeVisible();
+  });
+});

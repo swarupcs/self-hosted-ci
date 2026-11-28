@@ -1,0 +1,104 @@
+import { database } from "@self-hosted-ci/database";
+import { loadConfig } from "@self-hosted-ci/engine/config/config.loader";
+import { GitHub } from "@self-hosted-ci/engine/github/github.client";
+import pino from "pino";
+import { envSchema } from "./config.js";
+import { createApp } from "./app.js";
+import { cipher } from "./crypto.js";
+import { Scheduler } from "./scheduler.js";
+import { runOperationalTasks } from "./backups.js";
+import { GitHubSync } from "./github.js";
+import { confirmOperations } from "./actions.js";
+import {
+  deliverNotifications,
+  maintain,
+  notificationTarget,
+} from "./maintenance.js";
+const env = envSchema.parse(process.env),
+  db = database(env.DATABASE_URL),
+  log = pino({
+    redact: [
+      "req.headers.authorization",
+      "req.headers.cookie",
+      "*.credential",
+      "*.token",
+      "*.jit",
+    ],
+  });
+notificationTarget();
+const github = process.env.GITHUB_APP_ID ? new GitHub(loadConfig()) : undefined;
+const scheduler = github
+  ? new Scheduler(db, github, cipher(env.COMMAND_ENCRYPTION_KEY), {
+      offlineSeconds: env.AGENT_OFFLINE_THRESHOLD_SECONDS,
+    })
+  : undefined;
+const sync = github ? new GitHubSync(db, github) : undefined;
+const server = createApp(db, env, scheduler, sync).listen(env.PORT, () =>
+  log.info(
+    { port: env.PORT, scheduler: !!scheduler },
+    "Control plane listening",
+  ),
+);
+// SSE connections stay open; keep-alive stays above typical reverse-proxy idle limits.
+server.keepAliveTimeout = 65000;
+server.headersTimeout = 66000;
+let busy = false,
+  lastSync = 0,
+  stopping = false;
+const loop = async () => {
+  if (busy || stopping) return;
+  busy = true;
+  try {
+    if (sync && Date.now() - lastSync > 10000) {
+      await sync.sync();
+      await confirmOperations(db);
+      lastSync = Date.now();
+    }
+    await scheduler?.tick();
+  } catch {
+    log.error(
+      "Control plane reconciliation failed; credentials and response data withheld",
+    );
+    await db.pool
+      .query(
+        `INSERT INTO github_sync_state(key,value) VALUES('health','{"ok":false}') ON CONFLICT(key) DO UPDATE SET value='{"ok":false}',updated_at=now();
+         INSERT INTO scheduler_state(key,value) VALUES('github-failures','{"count":1}') ON CONFLICT(key) DO UPDATE SET value=jsonb_build_object('count',coalesce((scheduler_state.value->>'count')::int,0)+1),updated_at=now()`,
+      )
+      .catch(() => {});
+  } finally {
+    busy = false;
+  }
+};
+const timer = setInterval(() => void loop(), 5000);
+void loop();
+let tasksBusy = false;
+const taskTimer = setInterval(() => {
+  if (tasksBusy || stopping) return;
+  tasksBusy = true;
+  void Promise.all([runOperationalTasks(db), deliverNotifications(db)])
+    .catch(() => log.error("Operational task failed"))
+    .finally(() => {
+      tasksBusy = false;
+    });
+}, 5000);
+const retention = setInterval(() => {
+  void maintain(db).catch(() => log.error("Retention failed"));
+}, 3600000);
+void maintain(db).catch(() => log.error("Retention failed"));
+async function shutdown() {
+  stopping = true;
+  clearInterval(timer);
+  clearInterval(retention);
+  clearInterval(taskTimer);
+  server.close();
+  server.closeAllConnections?.();
+  const timeout = setTimeout(() => process.exit(1), 30000);
+  timeout.unref();
+  // Durable state is already in PostgreSQL; waiting lets in-flight transactions finish and
+  // releases advisory scheduler leadership with the session.
+  while (busy || tasksBusy) await new Promise((r) => setTimeout(r, 100));
+  await db.pool.end();
+  clearTimeout(timeout);
+}
+process.once("SIGTERM", () => void shutdown());
+process.once("SIGINT", () => void shutdown());

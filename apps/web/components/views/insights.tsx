@@ -1,0 +1,530 @@
+"use client";
+import Link from "next/link";
+import dynamic from "next/dynamic";
+import { useState } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { request } from "../../lib/api";
+import {
+  Badge,
+  Confirm,
+  Editor,
+  Empty,
+  Failure,
+  KeyValues,
+  Loading,
+  Stat,
+  duration,
+  timeAgo,
+  value,
+} from "../ui";
+
+const Chart = dynamic(() => import("../chart"), {
+  ssr: false,
+  loading: () => <p className="muted">Loading chart…</p>,
+});
+const ranges: [string, number][] = [
+  ["Last 24 hours", 24],
+  ["Last 7 days", 168],
+  ["Last 30 days", 720],
+];
+export function Analytics() {
+  const [hours, setHours] = useState(168),
+    [custom, setCustom] = useState<{ from: string; to: string } | null>(null);
+  const query = custom
+    ? `from=${new Date(custom.from).toISOString()}&to=${new Date(custom.to).toISOString()}`
+    : `hours=${hours}`;
+  const q = useQuery({
+    queryKey: ["analytics", query],
+    queryFn: () => request(`analytics?${query}`),
+  });
+  return (
+    <>
+      <div className="toolbar">
+        <div className="actions" role="group" aria-label="Time range">
+          {ranges.map(([label, h]) => (
+            <button
+              key={h}
+              className={!custom && hours === h ? "primary" : ""}
+              onClick={() => {
+                setCustom(null);
+                setHours(h);
+              }}
+            >
+              {label}
+            </button>
+          ))}
+          <Editor
+            title="Custom range"
+            label="Custom range"
+            description="Ranges up to 90 days."
+            initial={{
+              from: new Date(Date.now() - 7 * 86400000)
+                .toISOString()
+                .slice(0, 16),
+              to: new Date().toISOString().slice(0, 16),
+            }}
+            submit={async (v) => setCustom(v)}
+          />
+        </div>
+      </div>
+      {q.isLoading ? (
+        <Loading />
+      ) : q.error ? (
+        <Failure error={q.error} retry={() => q.refetch()} />
+      ) : (
+        <AnalyticsBody d={q.data} />
+      )}
+    </>
+  );
+}
+function AnalyticsBody({ d }: { d: any }) {
+  const s = d.summary;
+  return (
+    <>
+      <div className="stats">
+        <Stat
+          label="Completed jobs"
+          hint={`${s.success} success · ${s.failure} failed · ${s.cancelled} cancelled`}
+        >
+          {s.total}
+        </Stat>
+        <Stat label="Success rate">
+          {s.successRate === null
+            ? value(null)
+            : `${(s.successRate * 100).toFixed(1)}%`}
+        </Stat>
+        <Stat
+          label="Execution time"
+          hint={`median ${duration(s.median_seconds)}`}
+        >
+          {duration(s.avg_seconds)}
+        </Stat>
+        <Stat
+          label="Queue wait"
+          hint={`median ${duration(s.median_queue_seconds)}`}
+        >
+          {duration(s.avg_queue_seconds)}
+        </Stat>
+        <Stat label="Runner startup / cleanup">
+          {duration(s.startup_seconds)} / {duration(s.cleanup_seconds)}
+        </Stat>
+        <Stat
+          label="Self-hosted minutes"
+          hint="Jobs assigned to platform runners"
+        >
+          {s.selfHostedMinutes}
+        </Stat>
+        <Stat
+          label="Provisioning failures"
+          hint={`${s.cleanup_issues} cleanup issues · ${s.total} runners`}
+        >
+          {s.failed}
+        </Stat>
+        <Stat label="GitHub API failures" hint="Since control plane start">
+          {s.githubApiFailures}
+        </Stat>
+      </div>
+      <div className="grid">
+        <article className="panel">
+          <h2>Outcomes</h2>
+          {d.series.length ? (
+            <Chart
+              stacked
+              label="Job outcomes over time"
+              data={d.series}
+              series={[
+                { key: "success", name: "Success", color: "#22c55e" },
+                { key: "failure", name: "Failure", color: "#ef4444" },
+                { key: "cancelled", name: "Cancelled", color: "#a3a3a3" },
+              ]}
+            />
+          ) : (
+            <p className="muted">No completed jobs in this range.</p>
+          )}
+        </article>
+        <article className="panel">
+          <h2>Duration and queue time</h2>
+          {d.series.length ? (
+            <Chart
+              kind="line"
+              unit="s"
+              label="Average execution and queue seconds"
+              data={d.series}
+              series={[
+                { key: "avg_seconds", name: "Execution", color: "#60a5fa" },
+                { key: "queue_seconds", name: "Queue wait", color: "#f59e0b" },
+              ]}
+            />
+          ) : (
+            <p className="muted">No timing data in this range.</p>
+          )}
+        </article>
+      </div>
+      <article className="panel">
+        <h2>Server utilization</h2>
+        {d.utilization.length ? (
+          <Chart
+            kind="line"
+            unit="%"
+            label="Average CPU and memory"
+            data={d.utilization}
+            series={[
+              { key: "cpu", name: "CPU", color: "#60a5fa" },
+              { key: "memory", name: "Memory", color: "#34d399" },
+            ]}
+          />
+        ) : (
+          <p className="muted">No telemetry in this range.</p>
+        )}
+      </article>
+      <div className="grid">
+        <UsageTable
+          title="Per repository"
+          rows={d.repositories}
+          columns={[
+            ["name", "Repository"],
+            ["jobs", "Jobs"],
+            ["success", "Succeeded"],
+            ["seconds", "Minutes"],
+          ]}
+        />
+        <UsageTable
+          title="Per server"
+          rows={d.servers}
+          columns={[
+            ["name", "Server"],
+            ["architecture", "Arch"],
+            ["jobs", "Jobs"],
+            ["seconds", "Minutes"],
+          ]}
+        />
+        <UsageTable
+          title="Per profile"
+          rows={d.profiles}
+          columns={[
+            ["name", "Profile"],
+            ["architecture", "Arch"],
+            ["jobs", "Jobs"],
+          ]}
+        />
+        <UsageTable
+          title="Architecture"
+          rows={d.architectures}
+          columns={[
+            ["architecture", "Architecture"],
+            ["jobs", "Jobs"],
+          ]}
+        />
+      </div>
+      <p className="muted">{d.savings.note}</p>
+    </>
+  );
+}
+function UsageTable({
+  title,
+  rows,
+  columns,
+}: {
+  title: string;
+  rows: any[];
+  columns: [string, string][];
+}) {
+  return (
+    <article className="panel">
+      <h2>{title}</h2>
+      {rows.length ? (
+        <div className="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                {columns.map(([, l]) => (
+                  <th key={l}>{l}</th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((r, i) => (
+                <tr key={i}>
+                  {columns.map(([k]) => (
+                    <td key={k}>
+                      {k === "seconds"
+                        ? Math.round(Number(r[k]) / 60)
+                        : value(r[k])}
+                    </td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      ) : (
+        <p className="muted">No data in this range.</p>
+      )}
+    </article>
+  );
+}
+export function Security() {
+  const q = useQuery({
+    queryKey: ["security"],
+    queryFn: () => request("security"),
+    refetchInterval: 30000,
+  });
+  const tokens = useQuery({
+    queryKey: ["enrollment-tokens"],
+    queryFn: () => request("enrollment/tokens"),
+  });
+  if (q.isLoading) return <Loading />;
+  if (q.error) return <Failure error={q.error} retry={() => q.refetch()} />;
+  const d = q.data;
+  return (
+    <>
+      <div className="stats">
+        <Stat label="GitHub App">
+          <Badge
+            value={
+              d.github.healthy
+                ? "healthy"
+                : d.github.lastSync
+                  ? "attention"
+                  : "not configured"
+            }
+          />
+        </Stat>
+        <Stat
+          label="Trusted repositories"
+          hint={`${d.repositories.untrusted} untrusted · ${d.repositories.ineligible} ineligible`}
+        >
+          {d.repositories.trusted}
+        </Stat>
+        <Stat label="Verified workers">
+          {
+            d.servers.filter(
+              (s: any) => s.runtimeVerified && s.connection === "online",
+            ).length
+          }{" "}
+          / {d.servers.length}
+        </Stat>
+        <Stat label="Usable enrollment tokens">
+          {d.enrollmentTokens.usable}
+        </Stat>
+      </div>
+      <article className="panel">
+        <h2>Isolation and credential health</h2>
+        <p>{d.credentialIsolation}</p>
+        {d.limitations.map((v: string) => (
+          <p className="notice" key={v}>
+            {v}
+          </p>
+        ))}
+        <KeyValues
+          entries={Object.entries(d.credentialConfigured).map(([k, v]) => [
+            k.replace(/([A-Z])/g, " $1"),
+            v ? "Configured" : "Not configured",
+          ])}
+        />
+      </article>
+      <article className="panel">
+        <h2>GitHub App permissions</h2>
+        {d.github.installation?.suspended && (
+          <p className="notice error">
+            The GitHub App installation is suspended.
+          </p>
+        )}
+        {d.github.missing === null ? (
+          <p className="muted">
+            Permissions are reported after the first synchronization.
+          </p>
+        ) : d.github.missing.length ? (
+          <ul className="list">
+            {d.github.missing.map((m: any) => (
+              <li key={m.operation}>
+                <code>{m.operation}</code> requires {m.permission}:{m.level}
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <p>All dashboard operations are permitted.</p>
+        )}
+        <p className="muted">
+          Contents write and Workflows write are never requested by default. See
+          docs/github-app-setup.md.
+        </p>
+      </article>
+      <article className="panel">
+        <h2>Workers</h2>
+        <div className="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Server</th>
+                <th>Connection</th>
+                <th>Runtime</th>
+                <th>Images</th>
+                <th>Credential</th>
+              </tr>
+            </thead>
+            <tbody>
+              {d.servers.map((s: any) => (
+                <tr key={s.id}>
+                  <td>
+                    <Link href={`/servers/${s.id}`}>{s.name}</Link>{" "}
+                    <Badge value={s.state} />
+                  </td>
+                  <td>
+                    <Badge value={s.connection} />{" "}
+                    <span className="muted">{timeAgo(s.lastHeartbeat)}</span>
+                  </td>
+                  <td>
+                    <Badge
+                      value={s.runtimeVerified ? "verified" : "unverified"}
+                    />
+                  </td>
+                  <td>
+                    {s.imagesVerified} / {s.imagesTotal}
+                  </td>
+                  <td>
+                    {s.credentialExpiresAt
+                      ? new Date(s.credentialExpiresAt).toLocaleDateString()
+                      : "—"}{" "}
+                    {s.credentialExpiresSoon && (
+                      <Badge value="expires soon" tone="draining" />
+                    )}{" "}
+                    {s.rotationRequested && (
+                      <Badge value="rotation pending" tone="draining" />
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </article>
+      <article className="panel">
+        <h2>Enrollment tokens</h2>
+        {tokens.data?.items?.length ? (
+          <ul className="list">
+            {tokens.data.items.map((t: any) => (
+              <li key={t.server_id}>
+                {t.name}{" "}
+                <Badge
+                  value={t.usable ? "usable" : t.used_at ? "used" : "expired"}
+                />{" "}
+                <span className="muted">
+                  expires {new Date(t.expires_at).toLocaleString()}
+                </span>{" "}
+                {t.usable && (
+                  <Confirm
+                    label="Revoke token"
+                    detail="The pending enrollment token stops working immediately."
+                    run={() =>
+                      request(`enrollment/tokens/${t.server_id}`, "DELETE")
+                    }
+                  />
+                )}
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <p className="muted">No enrollment tokens.</p>
+        )}
+      </article>
+      <article className="panel">
+        <h2>Unsafe workflow events (30 days)</h2>
+        {d.unsafeEvents.length ? (
+          <ul className="list">
+            {d.unsafeEvents.map((e: any) => (
+              <li key={e.name + e.event}>
+                {e.name}: <code>{e.event}</code> × {e.runs}
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <p className="muted">
+            No risky triggers observed on trusted repositories.
+          </p>
+        )}
+      </article>
+      <article className="panel">
+        <h2>Recent security failures</h2>
+        {d.recentFailures.length ? (
+          <ul className="list">
+            {d.recentFailures.map((f: any) => (
+              <li key={f.id}>
+                <code>{f.action}</code>{" "}
+                <span className="muted">
+                  {f.actor} · {timeAgo(f.created_at)}
+                </span>
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <Empty title="No failures recorded" />
+        )}
+        <p className="muted">Documentation: {d.documentation.join(", ")}</p>
+      </article>
+    </>
+  );
+}
+export function Metrics() {
+  const servers = useQuery({
+      queryKey: ["servers-metrics"],
+      queryFn: () => request("servers?size=200"),
+    }),
+    [selected, setSelected] = useState(""),
+    [hours, setHours] = useState(24);
+  const id = selected || servers.data?.items?.[0]?.id;
+  const q = useQuery({
+    queryKey: ["metric-history", id, hours],
+    queryFn: () => request(`servers/${id}/metrics?hours=${hours}`),
+    enabled: !!id,
+    refetchInterval: 15000,
+  });
+  return (
+    <article className="panel">
+      <h2>Worker utilization</h2>
+      <div className="actions">
+        <label>
+          Server
+          <select
+            value={id ?? ""}
+            onChange={(e) => setSelected(e.target.value)}
+          >
+            <option value="" disabled>
+              Select a server
+            </option>
+            {servers.data?.items?.map((s: any) => (
+              <option key={s.id} value={s.id}>
+                {s.name}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label>
+          Range
+          <select
+            value={hours}
+            onChange={(e) => setHours(Number(e.target.value))}
+          >
+            <option value={1}>Last hour</option>
+            <option value={24}>Last 24 hours</option>
+            <option value={168}>Last 7 days</option>
+          </select>
+        </label>
+      </div>
+      {q.data?.items?.length ? (
+        <Chart
+          kind="line"
+          unit="%"
+          label="CPU and memory utilization"
+          data={q.data.items}
+          series={[
+            { key: "cpu", name: "CPU", color: "#60a5fa" },
+            { key: "memory", name: "Memory", color: "#34d399" },
+          ]}
+        />
+      ) : (
+        <p className="empty">No telemetry recorded for this server.</p>
+      )}
+    </article>
+  );
+}

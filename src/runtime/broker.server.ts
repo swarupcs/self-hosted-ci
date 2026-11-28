@@ -40,6 +40,20 @@ export async function serveBroker(c: Config) {
           );
           let value: unknown;
           switch (r.op) {
+            case "policy":
+              value = docker.management.current();
+              break;
+            case "apply-policy":
+              if ((await docker.list()).length)
+                throw new Error("Drain containers before policy changes");
+              value = docker.management.apply(r.policy);
+              break;
+            case "preload":
+              value = await docker.preload(r.image);
+              break;
+            case "logs":
+              value = await docker.logs(r.name, r.tail);
+              break;
             case "doctor":
               value = await docker.doctor();
               break;

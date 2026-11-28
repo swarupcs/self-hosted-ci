@@ -1,0 +1,15 @@
+[Unit]
+Description=Install only signed native CI agent releases
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+Environment=PATH=/opt/self-hosted-ci-tools/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/usr/bin/env node /opt/self-hosted-ci/scripts/apply-agent-upgrade.mjs
+TimeoutStartSec=180
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+InaccessiblePaths=-/etc/self-hosted-ci/github-app.pem -/etc/self-hosted-ci/manager.env
