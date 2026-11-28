@@ -1,54 +1,201 @@
-# Backend deployment through Dokploy
+# Backend deployment through Dokploy (Nixpacks) + Vercel Frontend
 
-Deployment is manual. Build from repository root with Dockerfile `apps/api/Dockerfile`, container port **4000**. The runtime is Node.js 24, runs as `node`, has no Docker socket, systemd access, host users or firewall permissions, and stores durable state in external PostgreSQL.
+The backend API (`@self-hosted-ci/api`) is configured to deploy on **Dokploy** using **Nixpacks** via the root [`nixpacks.toml`](../nixpacks.toml), while the frontend (`@self-hosted-ci/web`) is deployed on **Vercel** (see [Vercel frontend deployment](frontend-deployment.md)).
 
-```bash
-docker build -f apps/api/Dockerfile -t self-hosted-ci-api:reviewed .
-```
+> **Note:** [`apps/api/Dockerfile`](../apps/api/Dockerfile) remains in the repository if you ever switch to a Docker build, but the default Dokploy setup below uses **Nixpacks**.
 
-Configure protected environment values in Dokploy:
+---
 
-```text
+## 1. Prerequisites
+
+1. **PostgreSQL 16, 17, or 18** running in Dokploy (or on a private network reachable by Dokploy).
+   - Prepare the `ci` database and the two roles (`ci_migrator` and `ci_app`) as documented in [PostgreSQL setup](postgresql-setup.md).
+2. **Domains**:
+   - Backend API: e.g. `https://ci-api.example.com`
+   - Frontend (Vercel): e.g. `https://ci.example.com`
+3. **Secrets & Config files** on the Dokploy host (or mounted via Dokploy **Mounts**):
+   - GitHub App private key PEM (`/run/secrets/github-app.pem`)
+   - Reviewed non-secret YAML config (`/run/secrets/ci-config.yaml`) based on [`config/config.example.yaml`](../config/config.example.yaml)
+
+---
+
+## 2. Create the Dokploy Application (Nixpacks)
+
+In the Dokploy dashboard:
+
+1. Create a new **Application** inside your project (e.g. `self-hosted-ci-api`).
+2. **Source / Provider**:
+   - Connect your Git repository.
+   - **Build Path / Root Directory**: `/` (repository root — required so Nixpacks sees `pnpm-workspace.yaml`, `nixpacks.toml`, `src/`, `packages/`, and `apps/api/`).
+3. **Build Type**:
+   - Select **Nixpacks**.
+   - Nixpacks automatically reads [`nixpacks.toml`](../nixpacks.toml) from the repository root:
+     - **Setup**: installs `nodejs_24`, `pnpm`, `python3`, `gnumake`, `gcc`, and `postgresql` (`pg_dump` / `pg_restore` for backups).
+     - **Install**: `pnpm install --frozen-lockfile`
+     - **Build**: `pnpm build:engine`, `pnpm build:packages`, `pnpm --filter @self-hosted-ci/api build`
+     - **Start**: `node apps/api/dist/index.js`
+4. **Network / Port**:
+   - Container / Target Port: **`4000`**
+
+---
+
+## 3. Environment Variables in Dokploy
+
+Add the following environment variables in **Dokploy → Application → Environment**:
+
+```env
 NODE_ENV=production
 PORT=4000
-DATABASE_URL=postgresql://ci_app:PASSWORD@INTERNAL_DB:5432/ci
-COMMAND_ENCRYPTION_KEY=<32 random bytes encoded as 64 hex characters>
+DATABASE_URL=postgresql://ci_app:PASSWORD@INTERNAL_DB_HOST:5432/ci
+COMMAND_ENCRYPTION_KEY=<64-hex-character-key>
 WEB_ORIGINS=https://ci.example.com
 COOKIE_SAME_SITE=lax
-GITHUB_APP_ID=<your app ID>
+APP_URL=https://ci.example.com
+API_URL=https://ci-api.example.com
+AGENT_OFFLINE_THRESHOLD_SECONDS=45
+RECENT_AUTH_SECONDS=600
+
+# GitHub App (control plane only)
+GITHUB_APP_ID=<your-github-app-id>
 GITHUB_PRIVATE_KEY_PATH=/run/secrets/github-app.pem
 CONFIG_PATH=/run/secrets/ci-config.yaml
 ```
 
-Mount the GitHub PEM read-only with mode 0400 or 0600 and ownership readable by the container `node` user. Mount a reviewed non-secret YAML based on `config/config.example.yaml`; owner, installation ID and instance label must match your App. Repository trust is controlled in PostgreSQL; the central scheduler does not use YAML repository trust for admission. Do not mount worker runtime directories or any Docker socket.
-
-## Database migrations
-
-Prepare the database and roles first ([PostgreSQL setup](postgresql-setup.md)). Migrations are explicit: the API never migrates, and `/health/ready` reports `503 {"reason":"schema"}` until the database matches the image, so a release that skipped this step receives no traffic.
-
-Run the migration as a one-off container from the **same image** you are about to deploy, on the database network, with the migration role. Read the URL from a protected file so it never enters shell history:
+Generate `COMMAND_ENCRYPTION_KEY` (32 random bytes as 64 hex characters):
 
 ```bash
-docker run --rm --network <dokploy-db-network> \
-  -e NODE_ENV=production \
-  -e MIGRATION_DATABASE_URL="$(cat /root/secrets/ci-migration-url)" \
-  self-hosted-ci-api:reviewed node packages/database/dist/migrate.js
-docker run --rm --network <dokploy-db-network> \
-  -e MIGRATION_DATABASE_URL="$(cat /root/secrets/ci-migration-url)" \
-  self-hosted-ci-api:reviewed pnpm db:drift
+openssl rand -hex 32
 ```
 
-In Dokploy you can run the same command as a one-off task or as the service's pre-deploy command. Do not set `MIGRATION_DATABASE_URL` on the long-running API service. Concurrent runs are safe because they serialize on an advisory lock. A failed run rolls back completely and the previous release keeps serving. Fix the cause, then run it again.
+> **Cookie `SameSite` note for Vercel:**
+> - If your Vercel frontend and Dokploy backend share the same apex domain (e.g. `ci.example.com` and `ci-api.example.com`), keep `COOKIE_SAME_SITE=lax`.
+> - If your Vercel frontend is on a different domain (e.g. `*.vercel.app` while the API is on `ci-api.example.com`), set `COOKIE_SAME_SITE=none`.
+> - Include every exact frontend origin in `WEB_ORIGINS` (comma-separated, no trailing slashes).
 
-Every redeploy follows the same order: back up → migrate with the new image → deploy the new image. Default privileges grant the application role access to new tables, so no manual SQL is needed.
+### Optional Environment Variables
 
-Initialize the administrator once, via stdin:
+- **GitHub OAuth sign-in**:
+  ```env
+  GITHUB_OAUTH_CLIENT_ID=<oauth-client-id>
+  GITHUB_OAUTH_CLIENT_SECRET=<oauth-client-secret>
+  ADMIN_GITHUB_IDS=<comma-separated-numeric-github-user-ids>
+  ```
+- **Backups** (if enabled, mount a persistent volume at `/var/lib/self-hosted-ci-backups`):
+  ```env
+  BACKUP_DIRECTORY=/var/lib/self-hosted-ci-backups
+  BACKUP_ENCRYPTION_KEY=<64-hex-character-key>
+  BACKUP_RETENTION_COUNT=14
+  ```
+- **Signed runner policy delivery**:
+  ```env
+  POLICY_SIGNING_PRIVATE_KEY_PATH=/run/secrets/policy-signing.pem
+  ```
+
+> **Important:** Never set `MIGRATION_DATABASE_URL` on the running API service.
+
+---
+
+## 4. Volume & Secret Mounts in Dokploy
+
+In **Dokploy → Application → Advanced → Volumes / Mounts**:
+
+1. **GitHub App PEM** (File Mount or Bind Mount, read-only):
+   - Host path: `/root/secrets/github-app.pem` (mode `0400` or `0600`)
+   - Mount path: `/run/secrets/github-app.pem`
+2. **CI Config YAML** (File Mount or Bind Mount, read-only):
+   - Host path: `/root/secrets/ci-config.yaml`
+   - Mount path: `/run/secrets/ci-config.yaml`
+   - Ensure `github.owner`, `github.installation_id`, and `instance.name` match your GitHub App.
+3. **Backups Volume** (optional, if `BACKUP_DIRECTORY` is set):
+   - Mount path: `/var/lib/self-hosted-ci-backups`
+
+Do **not** mount `/var/run/docker.sock` or any worker runtime directories into the API container.
+
+---
+
+## 5. Domain, HTTPS, and SSE Proxy Settings
+
+In **Dokploy → Application → Domains**:
+
+1. Add domain `ci-api.example.com` pointing to port `4000` with **HTTPS / Let's Encrypt** enabled.
+2. **Health checks**:
+   - Liveness: `/health/live`
+   - Readiness: `/health/ready` (returns `503 {"reason":"schema"}` until migrations are applied)
+3. **SSE (`/api/v1/events`) & Traefik / Reverse Proxy**:
+   - Ensure proxy buffering is disabled and idle timeouts are above **60 seconds** (the API sets `keepAliveTimeout = 65000` ms and `headersTimeout = 66000` ms).
+   - Start with **1 replica** for the API service.
+
+---
+
+## 6. Deploy, Migrate Database, and Initialize Admin
+
+### Step 1: Trigger Initial Build & Deploy in Dokploy
+
+Click **Deploy** in Dokploy so Nixpacks builds the workspace and starts the API container. Connect the API service to the same Docker network as your Dokploy PostgreSQL service if needed.
+
+### Step 2: Run Database Migrations
+
+Migrations are explicit—the API never auto-migrates. Open the **Dokploy Terminal** (or `docker exec` into the running API container on the server) and run with the `ci_migrator` role:
 
 ```bash
-docker run --rm -i --network <dokploy-db-network> --env DATABASE_URL self-hosted-ci-api:reviewed \
-  pnpm --filter @self-hosted-ci/api setup-admin admin@example.com
+MIGRATION_DATABASE_URL='postgresql://ci_migrator:PASSWORD@INTERNAL_DB_HOST:5432/ci' \
+  NODE_ENV=production \
+  node packages/database/dist/migrate.js
 ```
 
-Feed the password from a protected interactive pipe as described in local-development.md. Do not bake secrets into builds.
+Verify there is no schema drift:
 
-Configure HTTPS at `ci-api.example.com`. Liveness is `/health/live`, readiness `/health/ready`. Allow long-lived `/api/v1/events` connections, disable proxy buffering and set an idle timeout above 60 seconds. Limit ingress body size; the API already limits JSON to 512 KB. Start with one API replica; scheduler leadership supports contention, but replicated auth throttling needs edge enforcement. Persist the encryption key across redeployments and keep it with encrypted backups. Changing workers must not redeploy or move this backend.
+```bash
+MIGRATION_DATABASE_URL='postgresql://ci_migrator:PASSWORD@INTERNAL_DB_HOST:5432/ci' \
+  pnpm db:drift
+```
+
+Once migrations succeed, `/health/ready` will start returning `200`.
+
+### Step 3: Initialize the Administrator Account (Once)
+
+From the same container shell (using `DATABASE_URL` already set in the container, or passing it interactively):
+
+```bash
+pnpm --filter @self-hosted-ci/api setup-admin admin@example.com
+```
+
+Enter the admin password when prompted via stdin.
+
+---
+
+## 7. Deploy the Frontend on Vercel
+
+1. In **Vercel**, import the same Git repository.
+2. Configure **Project Settings**:
+   - **Root Directory**: `apps/web`
+   - **Framework Preset**: `Next.js`
+   - **Node.js Version**: `24.x`
+   - **Include files outside the root directory**: Enabled (required for the pnpm monorepo workspace; [`apps/web/vercel.json`](../apps/web/vercel.json) runs `pnpm install --frozen-lockfile` and `pnpm --filter @self-hosted-ci/web build`).
+3. **Environment Variables** in Vercel:
+   ```env
+   NEXT_PUBLIC_API_URL=https://ci-api.example.com
+   ```
+   Do **not** put `DATABASE_URL`, `COMMAND_ENCRYPTION_KEY`, or GitHub App keys in Vercel.
+4. **Domain**:
+   - Attach `ci.example.com` with HTTPS enabled.
+   - Verify `https://ci.example.com` is listed in `WEB_ORIGINS` on the Dokploy backend.
+5. **Deploy** on Vercel and verify:
+   - Sign in with the admin account created in Step 3.
+   - Confirm `/api/v1/events` SSE stream connects and session cookies persist across reloads.
+
+---
+
+## 8. Redeploy / Upgrade Checklist
+
+For every future backend release:
+
+1. **Back up** PostgreSQL (see [backup and restore](backup-restore.md)).
+2. **Deploy** the new commit in Dokploy (Nixpacks rebuilds `@self-hosted-ci/api` and `@self-hosted-ci/database`).
+3. **Migrate** if schema changed:
+   ```bash
+   MIGRATION_DATABASE_URL='postgresql://ci_migrator:PASSWORD@INTERNAL_DB_HOST:5432/ci' \
+     NODE_ENV=production \
+     node packages/database/dist/migrate.js
+   ```
+4. **Verify** `/health/ready` returns `200`.

@@ -1,0 +1,21 @@
+[variables]
+NODE_ENV = "production"
+PORT = "4000"
+NPM_CONFIG_PRODUCTION = "false"
+CI = "true"
+
+[phases.setup]
+nixPkgs = ["nodejs_24", "pnpm", "python3", "gnumake", "gcc", "postgresql"]
+
+[phases.install]
+cmds = ["pnpm install --frozen-lockfile"]
+
+[phases.build]
+cmds = [
+  "pnpm build:engine",
+  "pnpm build:packages",
+  "pnpm --filter @self-hosted-ci/api build"
+]
+
+[start]
+cmd = "node apps/api/dist/index.js"
