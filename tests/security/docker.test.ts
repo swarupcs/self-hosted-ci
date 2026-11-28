@@ -14,7 +14,11 @@ it("restricts container options and keeps credentials out of creation metadata",
     .mockImplementation(async (args) =>
       args[0] === "image"
         ? JSON.stringify([
-            { Architecture: architecture(), Config: { User: "1000:1000" } },
+            {
+              Os: "linux",
+              Architecture: architecture(),
+              Config: { User: "1000:1000" },
+            },
           ])
         : "container-id",
     );
@@ -35,7 +39,7 @@ it("restricts container options and keeps credentials out of creation metadata",
   expect(args).toContain("--memory-swap");
   expect(args).toContain("--pids-limit");
   expect(args).toContain(
-    "/runner:rw,exec,nosuid,nodev,uid=1000,gid=1000,size=8g",
+    "/runner:rw,exec,nosuid,nodev,uid=1000,gid=1000,size=1536m",
   );
   expect(args).toContain("/tmp:rw,nosuid,nodev,noexec,size=256m");
   expect(args).not.toContain("--privileged");
@@ -63,11 +67,25 @@ it("rejects unapproved budgets before reaching Docker", async () => {
 it("never destroys containers outside the instance ownership label", async () => {
   const docker = new Docker(config());
   const command = vi.spyOn(docker, "command").mockResolvedValue("");
-  await expect(docker.remove("manual-runner")).rejects.toThrow(
-    "Unknown managed",
-  );
+  await expect(docker.remove("manual-runner")).resolves.toBeUndefined();
   expect(command.mock.calls).toHaveLength(1);
   expect(command.mock.calls[0]![0]).toContain(
     "label=io.self-hosted-ci.instance=personal-ci",
   );
+});
+
+it("rejects approved image references with anonymous Docker volumes", async () => {
+  const docker = new Docker(config());
+  vi.spyOn(docker, "command").mockResolvedValue(
+    JSON.stringify([
+      {
+        Os: "linux",
+        Architecture: architecture(),
+        Config: { User: "1000:1000", Volumes: { "/runner": {} } },
+      },
+    ]),
+  );
+  const images = await docker.images();
+  expect(images).toHaveLength(3);
+  expect(images.every((image) => !image.verified)).toBe(true);
 });

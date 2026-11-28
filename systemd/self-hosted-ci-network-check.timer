@@ -1,0 +1,10 @@
+[Unit]
+Description=Periodically validate the CI runtime network policy
+
+[Timer]
+OnBootSec=45
+OnUnitActiveSec=30
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

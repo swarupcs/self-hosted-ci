@@ -1,0 +1,10 @@
+name: Disposable monorepo smoke
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  smoke:
+    uses: swarupcs/self-hosted-ci/.github/workflows/monorepo-ci.yml@main
+    with:
+      run-typecheck: true

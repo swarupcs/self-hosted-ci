@@ -1,9 +1,15 @@
 import { createServer } from "node:http";
-import { chmodSync, existsSync } from "node:fs";
+import { chmodSync, existsSync, statSync } from "node:fs";
+import { dirname } from "node:path";
 import { requestSchema } from "./broker.schema.js";
 import { Docker } from "./docker.adapter.js";
 import type { Config } from "../config/config.schema.js";
 export async function serveBroker(c: Config) {
+  const directory = statSync(dirname(c.runtime.socket));
+  if (!directory.isDirectory() || (directory.mode & 0o027) !== 0)
+    throw new Error(
+      "Broker socket requires a private, non-group-writable directory",
+    );
   const docker = new Docker(c);
   await docker.doctor();
   if (existsSync(c.runtime.socket))
@@ -12,6 +18,10 @@ export async function serveBroker(c: Config) {
     );
   let pending = Promise.resolve();
   const server = createServer((req, res) => {
+    if (req.method !== "POST" || req.url !== "/") {
+      res.writeHead(404).end();
+      return;
+    }
     let size = 0;
     const chunks: Buffer[] = [];
     req.on("data", (b: Buffer) => {
@@ -23,9 +33,8 @@ export async function serveBroker(c: Config) {
     });
     req.on("end", () => {
       const operation = async () => {
+        if (res.destroyed) return;
         try {
-          if (req.method !== "POST" || req.url !== "/")
-            throw new Error("Invalid endpoint");
           const r = requestSchema.parse(
             JSON.parse(Buffer.concat(chunks).toString()),
           );
@@ -33,6 +42,9 @@ export async function serveBroker(c: Config) {
           switch (r.op) {
             case "doctor":
               value = await docker.doctor();
+              break;
+            case "images":
+              value = await docker.images();
               break;
             case "list":
               value = await docker.list();
@@ -61,6 +73,7 @@ export async function serveBroker(c: Config) {
       pending = pending.then(operation, operation);
     });
   });
+  server.maxConnections = 16;
   server.requestTimeout = 10000;
   server.headersTimeout = 10000;
   await new Promise<void>((resolve, reject) => {

@@ -1,16 +1,27 @@
 import { execFile, spawn } from "node:child_process";
+import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import type { Config } from "../config/config.schema.js";
-import type { BrokerRequest, ContainerInfo } from "./broker.schema.js";
+import {
+  runnerName,
+  type BrokerRequest,
+  type ContainerInfo,
+} from "./broker.schema.js";
 import { architecture } from "../hardware/hardware.service.js";
 const exec = promisify(execFile);
 export class Docker {
-  constructor(readonly c: Config) {}
-  async command(args: string[]) {
+  readonly host: string;
+  constructor(readonly c: Config) {
+    this.host =
+      c.runtime.docker_host === "auto"
+        ? `unix:///run/user/${process.getuid?.() ?? 0}/docker.sock`
+        : c.runtime.docker_host;
+  }
+  async command(args: string[], timeout = 60000) {
     try {
       return (
-        await exec("docker", ["--host", this.c.runtime.docker_host, ...args], {
-          timeout: 60000,
+        await exec("docker", ["--host", this.host, ...args], {
+          timeout,
           maxBuffer: 4 * 1024 * 1024,
         })
       ).stdout.trim();
@@ -32,17 +43,19 @@ export class Docker {
     const { readFileSync, statSync, statfsSync } = await import("node:fs");
     const path = "/etc/self-hosted-ci/runtime-verified.json";
     const st = statSync(path);
-    if (st.uid !== 0 || (st.mode & 0o022) !== 0)
+    if (!st.isFile() || st.uid !== 0 || (st.mode & 0o022) !== 0)
       throw new Error(
         "Runtime attestation must be root-owned and immutable to service users",
       );
     const attestation = JSON.parse(readFileSync(path, "utf8"));
     const boot = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
     if (
+      Date.now() - st.mtimeMs > 120_000 ||
       attestation.bootId !== boot ||
-      attestation.dockerHost !== this.c.runtime.docker_host ||
+      attestation.dockerHost !== this.host ||
       !attestation.enforcement ||
-      !attestation.network
+      !attestation.network ||
+      !/^[a-f0-9]{64}$/.test(attestation.networkFingerprint ?? "")
     )
       throw new Error(
         "Run sudo bash scripts/verify-runtime.sh after each reboot or network change",
@@ -68,23 +81,58 @@ export class Docker {
       .filter(Boolean);
     if (!ids.length) return [];
     const rows = JSON.parse(await this.command(["inspect", ...ids]));
-    return rows.map((r: any) => ({
-      name: r.Name.replace(/^\//, ""),
-      id: r.Id,
-      running: r.State.Running,
-      exitCode: r.State.ExitCode,
-      oom: r.State.OOMKilled,
-      created: Date.parse(r.Created),
-    }));
+    return rows
+      .filter((r: any) => this.ownsName(r.Name.replace(/^\//, "")))
+      .map((r: any) => ({
+        name: r.Name.replace(/^\//, ""),
+        id: r.Id,
+        running: r.State.Running,
+        exitCode: r.State.ExitCode,
+        oom: r.State.OOMKilled,
+        created: Date.parse(r.Created),
+      }));
+  }
+  ownsName(name: string) {
+    return (
+      runnerName.safeParse(name).success &&
+      name
+        .replace(/^personal-ci-[0-9]+-/, "")
+        .replace(/-(amd64|arm64)-[a-f0-9]{12}$/, "") === this.c.instance.name
+    );
   }
   async owned(name: string) {
     const row = (await this.list()).find((r) => r.name === name);
     if (!row) throw new Error("Unknown managed container");
     return row;
   }
+  async approvedImage(reference: string) {
+    const rows = JSON.parse(
+      await this.command(["image", "inspect", reference], 5000),
+    );
+    const image = rows[0];
+    return (
+      image?.Os === "linux" &&
+      image?.Architecture === architecture() &&
+      image?.Config?.User === "1000:1000" &&
+      !Object.keys(image?.Config?.Volumes ?? {}).length
+    );
+  }
+  async images() {
+    const profiles = Object.values(this.c.profiles);
+    return Promise.all(
+      [...new Set(profiles.map((profile) => profile.image))].map(
+        async (image) => ({
+          image,
+          verified: await this.approvedImage(image).catch(() => false),
+        }),
+      ),
+    );
+  }
   async create(r: Extract<BrokerRequest, { op: "create" }>) {
     const p = this.c.profiles[r.profile];
     if (
+      !this.ownsName(r.name) ||
+      !r.name.endsWith(`-${architecture()}-${r.name.slice(-12)}`) ||
       !p ||
       r.cpu > p.cpu ||
       r.memoryMb !== p.memory_mb ||
@@ -92,12 +140,13 @@ export class Docker {
     )
       throw new Error("Unapproved resource profile");
     await this.doctor();
-    const image = JSON.parse(await this.command(["image", "inspect", p.image]));
-    if (
-      image[0]?.Architecture !== architecture() ||
-      image[0]?.Config.User !== "1000:1000"
-    )
-      throw new Error("Runner image must be native and run as 1000:1000");
+    if (!(await this.approvedImage(p.image)))
+      throw new Error(
+        "Runner image must be native, non-root and have no declared volumes",
+      );
+    const workspaceMb =
+      p.workspace_mb ??
+      Math.min(p.disk_gb * 1024, Math.floor(p.memory_mb * 0.75));
     return this.command([
       "create",
       "--name",
@@ -122,7 +171,7 @@ export class Docker {
       "no-new-privileges:true",
       "--read-only",
       "--tmpfs",
-      `/runner:rw,exec,nosuid,nodev,uid=1000,gid=1000,size=${r.diskGb}g`,
+      `/runner:rw,exec,nosuid,nodev,uid=1000,gid=1000,size=${workspaceMb}m`,
       "--tmpfs",
       "/tmp:rw,nosuid,nodev,noexec,size=256m",
       "--shm-size",
@@ -151,30 +200,49 @@ export class Docker {
   async start(name: string, jit: string) {
     const row = await this.owned(name);
     if (row.running) throw new Error("Container already running");
-    // Deliver the credential over stdin, never Docker metadata, environment or logs.
-    await new Promise<void>((resolve, reject) => {
-      const child = spawn(
-        "docker",
-        [
-          "--host",
-          this.c.runtime.docker_host,
-          "start",
-          "--attach",
-          "--interactive",
-          name,
-        ],
-        { stdio: ["pipe", "ignore", "ignore"] },
-      );
-      child.on("error", () => reject(new Error("Docker start failed")));
-      child.stdin.on("error", () => {});
-      child.stdin.end(jit + "\n");
-      child.on("spawn", () => resolve());
-      child.on("exit", () => {});
+    // Deliver the credential over stdin and confirm the owned container reached Running.
+    const child = spawn(
+      "docker",
+      ["--host", this.host, "start", "--attach", "--interactive", row.id],
+      { stdio: ["pipe", "ignore", "ignore"] },
+    );
+    let stopped = false;
+    let written = false;
+    child.once("error", () => {
+      stopped = true;
     });
+    child.once("exit", () => {
+      stopped = true;
+    });
+    child.stdin.once("error", () => {
+      stopped = true;
+    });
+    child.stdin.end(jit + "\n", () => {
+      written = true;
+    });
+    const deadline = Date.now() + 15000;
+    try {
+      while (!stopped && Date.now() < deadline) {
+        const running = await this.command(
+          ["inspect", "--format", "{{.State.Running}}", row.id],
+          3000,
+        );
+        if (!stopped && written && running === "true") return;
+        await delay(200);
+      }
+      throw new Error("Docker runner did not reach Running");
+    } catch {
+      child.kill();
+      throw new Error("Docker runner startup could not be confirmed");
+    }
   }
+
   async remove(name: string) {
-    await this.owned(name);
-    await this.command(["rm", "--force", "--volumes", name]);
+    const row = (await this.list()).find(
+      (container) => container.name === name,
+    );
+    if (!row) return;
+    await this.command(["rm", "--force", "--volumes", row.id]);
     if ((await this.list()).some((c) => c.name === name))
       throw new Error("Removal not confirmed");
   }

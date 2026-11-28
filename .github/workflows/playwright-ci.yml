@@ -5,10 +5,25 @@ on:
       node-version:
         type: string
         default: "24"
+      test-timeout-ms:
+        type: number
+        default: 30000
       playwright-workspace:
         type: string
         default: ""
         description: pnpm workspace package containing Playwright and its config
+      pnpm-version:
+        type: string
+        default: ""
+      working-directory:
+        type: string
+        default: "."
+      lockfile-path:
+        type: string
+        default: pnpm-lock.yaml
+      run-typecheck:
+        type: boolean
+        default: false
       run-lint:
         type: boolean
         default: true
@@ -25,18 +40,36 @@ jobs:
     if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     runs-on: [self-hosted, linux, personal-ci, playwright]
     timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - uses: pnpm/action-setup@f40ffcd9367d9f12939873eb1018b921a783ffaa # v4
+        with:
+          version: ${{ inputs.pnpm-version }}
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: ${{ inputs.node-version }}
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
+      - name: Identify dependency cache
+        shell: bash
+        id: dependency-cache
+        env:
+          LOCKFILE_HASH: ${{ hashFiles(inputs.lockfile-path) }}
+        run: |
+          [[ -n "$LOCKFILE_HASH" ]]
+          printf 'manager=%s\nnode=%s\n' "$(pnpm --version)" "$(node --version)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/self-hosted-ci-pnpm
+          key: ci-pnpm-v1-${{ github.repository }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.dependency-cache.outputs.manager }}-${{ steps.dependency-cache.outputs.node }}-${{ hashFiles(inputs.lockfile-path) }}
+      - run: pnpm install --frozen-lockfile --store-dir "$HOME/.cache/self-hosted-ci-pnpm"
       - if: inputs.run-lint
         run: pnpm lint
+      - if: inputs.run-typecheck
+        run: pnpm typecheck
       - if: inputs.run-tests
         run: pnpm test
       - if: inputs.run-build
@@ -44,20 +77,45 @@ jobs:
       - name: Run project-matched Chromium E2E
         shell: bash
         env:
+          PLAYWRIGHT_TEST_TIMEOUT: ${{ inputs.test-timeout-ms }}
           PLAYWRIGHT_WORKSPACE: ${{ inputs.playwright-workspace }}
         run: |
+          [[ "$PLAYWRIGHT_TEST_TIMEOUT" =~ ^[1-9][0-9]{0,5}$ ]]
           playwright=(pnpm)
           if [[ -n "$PLAYWRIGHT_WORKSPACE" ]]; then
             playwright+=(--filter "$PLAYWRIGHT_WORKSPACE" --fail-if-no-match)
           fi
+          node_runner=("${playwright[@]}" exec node)
           playwright+=(exec playwright)
           project_version=$("${playwright[@]}" --version)
           if [[ "$project_version" != "Version ${CI_BUNDLED_PLAYWRIGHT_VERSION:-}" ]]; then
             export PLAYWRIGHT_BROWSERS_PATH="$HOME/.cache/ms-playwright"
             "${playwright[@]}" install chromium
           fi
+          "${node_runner[@]}" - <<'JS'
+          let chromium;
+          try {
+            ({ chromium } = require('@playwright/test'));
+          } catch (error) {
+            if (error.code !== 'MODULE_NOT_FOUND') throw error;
+            ({ chromium } = require('playwright'));
+          }
+          (async () => {
+            const browser = await chromium.launch({ chromiumSandbox: true });
+            try {
+              const page = await browser.newPage();
+              await page.goto('data:text/html,<title>Sandbox smoke</title>');
+              if (await page.title() !== 'Sandbox smoke') throw new Error('Browser smoke failed');
+            } finally {
+              await browser.close();
+            }
+          })().catch(() => {
+            console.error('Sandboxed Chromium failed. Verify the host kernel and container policy before enabling this profile.');
+            process.exitCode = 1;
+          });
+          JS
           workers=1
           if [[ "${CI_LOW_RESOURCE_MODE:-true}" == false && "${CI_RUNNER_CPU_LIMIT:-0}" =~ ^([2-9]|[1-9][0-9]+)(\.[0-9]+)?$ ]]; then
             workers=2
           fi
-          "${playwright[@]}" test --workers="$workers"
+          "${playwright[@]}" test --workers="$workers" --timeout="$PLAYWRIGHT_TEST_TIMEOUT"

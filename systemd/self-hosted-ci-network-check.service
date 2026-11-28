@@ -1,0 +1,8 @@
+[Unit]
+Description=Check current network policy for the CI runtime
+After=self-hosted-ci-network.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash /opt/self-hosted-ci/scripts/check-network.sh
+TimeoutStartSec=15

@@ -17,9 +17,36 @@ for ((attempt=0; attempt<30; attempt++)); do
 done
 info=$(docker_ci info --format '{{json .}}')
 jq -e '.CgroupVersion == "2" and .CgroupDriver == "systemd" and any(.SecurityOptions[]; contains("rootless"))' <<< "$info" >/dev/null
+network_fingerprint=$(bash "$(dirname "$0")/check-network.sh" --fingerprint)
 name="personal-ci-probe-$$"
-trap 'docker_ci rm -fv "$name" >/dev/null 2>&1 || true' EXIT
-docker_ci create --name "$name" --read-only --cap-drop ALL --security-opt no-new-privileges:true --cpus .5 --memory 256m --memory-swap 256m --pids-limit 64 --tmpfs /runner:rw,exec,nosuid,nodev,uid=1000,gid=1000,size=2m --tmpfs /tmp:rw,noexec,nosuid,nodev,size=2m --dns 1.1.1.1 --entrypoint /bin/sleep "$PROBE_IMAGE" 120 >/dev/null
+probe_dir=$(mktemp -d)
+listener=
+cleanup() {
+  docker_ci rm -fv "$name" >/dev/null 2>&1 || true
+  if [[ -n "$listener" ]]; then kill "$listener" 2>/dev/null || true; fi
+  rm -rf -- "$probe_dir"
+}
+trap cleanup EXIT
+python3 - "$probe_dir/port" <<'PYTHON' &
+import http.server, pathlib, sys
+class Probe(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(204)
+        self.end_headers()
+    def log_message(self, *args):
+        pass
+with http.server.HTTPServer(("127.0.0.1", 0), Probe) as server:
+    pathlib.Path(sys.argv[1]).write_text(str(server.server_port))
+    server.serve_forever()
+PYTHON
+listener=$!
+for ((attempt=0; attempt<20; attempt++)); do
+  if [[ -s "$probe_dir/port" ]]; then break; fi
+  sleep .1
+done
+port=$(cat "$probe_dir/port")
+curl --noproxy '*' -fsS --max-time 2 "http://127.0.0.1:$port/" >/dev/null
+docker_ci create --name "$name" --read-only --cap-drop ALL --security-opt no-new-privileges:true --cpus .5 --memory 256m --memory-swap 256m --pids-limit 64 --tmpfs /runner:rw,exec,nosuid,nodev,uid=1000,gid=1000,size=2m --tmpfs /tmp:rw,noexec,nosuid,nodev,size=2m --dns 1.1.1.1 --entrypoint /bin/sleep "$PROBE_IMAGE" 180 >/dev/null
 docker_ci start "$name" >/dev/null
 [[ "$(docker_ci exec "$name" cat /sys/fs/cgroup/memory.max)" == 268435456 ]]
 [[ "$(docker_ci exec "$name" cat /sys/fs/cgroup/pids.max)" == 64 ]]
@@ -44,14 +71,22 @@ docker_ci exec "$name" sh -ec '
   if dd if=/dev/zero of=/runner/overflow bs=1M count=2 status=none 2>/dev/null; then exit 1; fi
 '
 docker_ci exec "$name" curl -fsS --connect-timeout 10 --max-time 20 https://github.com/ >/dev/null
-for target in http://169.254.169.254 http://10.0.2.2 http://127.0.0.1 http://10.0.0.1 http://172.16.0.1 http://192.168.0.1 'http://[::1]' 'http://[fd00:ec2::254]'; do
+for registry in https://ghcr.io/v2/ https://registry.npmjs.org/; do
+  docker_ci exec "$name" curl -sS --connect-timeout 10 --max-time 20 "$registry" >/dev/null
+done
+for target in "http://10.0.2.2:$port/" http://169.254.169.254 http://10.0.2.2 http://127.0.0.1 http://10.0.0.1 http://172.16.0.1 http://192.168.0.1 'http://[::1]' 'http://[fd00:ec2::254]'; do
   if docker_ci exec "$name" curl --noproxy '*' -sS --connect-timeout 2 --max-time 3 "$target" >/dev/null 2>&1; then echo "Network isolation failed: $target"; exit 1; fi
 done
-nft list table inet self_hosted_ci >/dev/null
-BOOT_ID=$(cat /proc/sys/kernel/random/boot_id) DOCKER_HOST_VALUE="$dhost" python3 - <<'PY'
+[[ "$(bash "$(dirname "$0")/check-network.sh" --fingerprint)" == "$network_fingerprint" ]] || {
+  echo 'Network policy changed during verification; retry.' >&2
+  exit 1
+}
+NETWORK_FINGERPRINT="$network_fingerprint" BOOT_ID=$(cat /proc/sys/kernel/random/boot_id) DOCKER_HOST_VALUE="$dhost" python3 - <<'PY'
 import json,os,pathlib
 p=pathlib.Path('/etc/self-hosted-ci/runtime-verified.json')
-p.write_text(json.dumps(dict(bootId=os.environ['BOOT_ID'],dockerHost=os.environ['DOCKER_HOST_VALUE'],enforcement=True,network=True)))
-p.chmod(0o644)
+pending=p.with_suffix('.tmp')
+pending.write_text(json.dumps(dict(bootId=os.environ['BOOT_ID'],dockerHost=os.environ['DOCKER_HOST_VALUE'],enforcement=True,network=True,networkFingerprint=os.environ['NETWORK_FINGERPRINT'])))
+pending.chmod(0o644)
+pending.replace(p)
 PY
 echo 'Runtime resource and network verification passed'

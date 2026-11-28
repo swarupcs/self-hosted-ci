@@ -1,10 +1,16 @@
 #!/bin/bash
 set -euo pipefail
 check_only=false
+dry_run=false
+install_mode=
 mode=
 original_directory=$PWD
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --reuse-existing-runtime|--fresh-install)
+      [[ -z "$install_mode" ]] || { echo 'Select one installation mode' >&2; exit 2; }
+      install_mode=${1#--}; shift ;;
+    --dry-run) dry_run=true; shift ;;
     --check-only) check_only=true; shift ;;
     --config) CI_CONFIG_FILE=${2:?Supply a config path}; shift 2 ;;
     --mode)
@@ -16,8 +22,14 @@ while [[ $# -gt 0 ]]; do
 done
 cd "$(dirname "$0")/.."
 bash scripts/preflight.sh
+if "$dry_run"; then
+  bash scripts/preflight.sh --inventory
+  echo "Install mode: ${install_mode:-reuse-existing-runtime}. Configuration: ${CI_CONFIG_FILE:-/etc/self-hosted-ci/config.yaml}."
+  echo 'Would validate configuration, verify runtime isolation, and start the manager paused.'
+  exit 0
+fi
 if "$check_only"; then
-  echo 'Host preflight passed. Runtime enforcement is tested during installation.'
+  bash scripts/preflight.sh --inventory
   exit 0
 fi
 for unit in self-hosted-ci.service self-hosted-ci-runtime.service; do
@@ -26,6 +38,31 @@ for unit in self-hosted-ci.service self-hosted-ci-runtime.service; do
     exit 1
   fi
 done
+install_mode=${install_mode:-reuse-existing-runtime}
+reuse_credentials=false
+if [[ -e /etc/self-hosted-ci/manager.env ]]; then
+  env_file=/etc/self-hosted-ci/manager.env
+  if [[ -L "$env_file" || "$(stat -c '%u' "$env_file")" != 0 ]] ||
+    (( (8#$(stat -c '%a' "$env_file") & 022) != 0 )); then
+    echo 'Existing manager.env must be a root-owned file with no group or other write access' >&2
+    exit 1
+  fi
+  set -a
+  # shellcheck source=/dev/null
+  source "$env_file"
+  set +a
+  GITHUB_KEY_FILE=${GITHUB_PRIVATE_KEY_PATH:-/etc/self-hosted-ci/github-app.pem}
+  [[ "${CONFIG_PATH:-/etc/self-hosted-ci/config.yaml}" == /etc/self-hosted-ci/config.yaml ]] || {
+    echo 'Existing CONFIG_PATH must match the runtime service configuration path' >&2
+    exit 1
+  }
+  reuse_credentials=true
+fi
+CI_CONFIG_FILE=${CI_CONFIG_FILE:-/etc/self-hosted-ci/config.yaml}
+if [[ -z "${PROBE_IMAGE:-}" ]]; then
+  PROBE_IMAGE=$(awk '/^    image: .*\/node@sha256:/ {print $2; exit}' config/config.example.yaml)
+fi
+export PROBE_IMAGE
 export CI_BOOTSTRAP_MODE="$mode"
 : "${CI_CONFIG_FILE:?Supply reviewed YAML with image digests and trusted repositories}"
 : "${PROBE_IMAGE:?Supply an approved node image digest}"
@@ -37,9 +74,29 @@ export CI_BOOTSTRAP_MODE="$mode"
 [[ "$GITHUB_KEY_FILE" == /* ]] || GITHUB_KEY_FILE="$original_directory/$GITHUB_KEY_FILE"
 export GITHUB_APP_ID GITHUB_KEY_FILE
 [[ "$GITHUB_APP_ID" =~ ^[0-9]+$ && -s "$GITHUB_KEY_FILE" ]] || { echo 'Invalid GitHub App ID or key path' >&2; exit 1; }
-bash scripts/install-dependencies.sh
-bash scripts/setup-users.sh
-bash scripts/setup-runtime.sh
+if [[ "$install_mode" == fresh-install ]]; then
+  if [[ -S /var/run/docker.sock || -d /var/lib/docker/volumes ]] ||
+    systemctl is-active --quiet docker.service; then
+    echo 'Rootful Docker is present. Use --reuse-existing-runtime on this host.' >&2
+    exit 1
+  fi
+  bash scripts/install-dependencies.sh
+  bash scripts/setup-users.sh
+  bash scripts/setup-runtime.sh
+else
+  bash scripts/preflight.sh --reuse-existing-runtime
+fi
+runuser -u ci-manager -- test -r "$GITHUB_KEY_FILE" || {
+  if "$reuse_credentials"; then echo 'The manager cannot read its existing key' >&2; exit 1; fi
+}
+if "$reuse_credentials"; then
+  for identity in ci-runtime github-runner; do
+    if id "$identity" >/dev/null 2>&1 && runuser -u "$identity" -- test -r "$GITHUB_KEY_FILE"; then
+      echo "GitHub App key is readable by $identity" >&2
+      exit 1
+    fi
+  done
+fi
 stage=$(mktemp -d)
 trap 'rm -rf -- "$stage"' EXIT
 cp -- "$CI_CONFIG_FILE" "$stage/config.yaml"
@@ -85,12 +142,18 @@ while IFS= read -r image; do
   }
 done <<< "$PROBE_IMAGE"$'\n'"$images"
 bash scripts/verify-runtime.sh
-install -m 0640 -o root -g ci-broker "$CI_STAGED_CONFIG" "$CONFIG_PATH"
+if [[ -f "$CONFIG_PATH" ]] && ! cmp -s "$CI_STAGED_CONFIG" "$CONFIG_PATH"; then
+  config_backup=$(mktemp "${CONFIG_PATH}.backup.XXXXXXXX")
+  cp -- "$CONFIG_PATH" "$config_backup"
+fi
+config_stage=$(mktemp "${CONFIG_PATH}.new.XXXXXXXX")
+install -m 0640 -o root -g ci-broker "$CI_STAGED_CONFIG" "$config_stage"
+mv -fT -- "$config_stage" "$CONFIG_PATH"
 printf 'PROBE_IMAGE=%s\n' "$PROBE_IMAGE" > /etc/self-hosted-ci/runtime.env
 chmod 0600 /etc/self-hosted-ci/runtime.env
-GITHUB_KEY_FILE="$stage/github-app.pem" bash scripts/setup-credentials.sh
+if ! "$reuse_credentials"; then GITHUB_KEY_FILE="$stage/github-app.pem" bash scripts/setup-credentials.sh; fi
 install -d -m 0755 /opt/self-hosted-ci
-cp -a dist node_modules package.json pnpm-lock.yaml scripts systemd /opt/self-hosted-ci/
+cp -a dist node_modules package.json pnpm-lock.yaml scripts systemd config /opt/self-hosted-ci/
 chown -R root:root /opt/self-hosted-ci
 chmod -R a+rX,go-w /opt/self-hosted-ci
 bash scripts/install-services.sh

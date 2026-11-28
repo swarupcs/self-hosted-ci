@@ -1,9 +1,10 @@
+import type { Config } from "../config/config.schema.js";
 import Database from "better-sqlite3";
 import { drizzle } from "drizzle-orm/better-sqlite3";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import * as schema from "./schema.js";
-import { notInArray } from "drizzle-orm";
+import { eq, notInArray } from "drizzle-orm";
 export type Runner = typeof schema.runners.$inferSelect;
 export type Job = typeof schema.jobs.$inferSelect;
 export class Store {
@@ -93,6 +94,12 @@ export class Store {
     return this.db
       .transaction(() => {
         if (this.state("paused") !== "false") return false;
+        const repo = this.orm
+          .select({ eligible: schema.repositories.eligible })
+          .from(schema.repositories)
+          .where(eq(schema.repositories.id, r.repoId))
+          .get();
+        if (!repo?.eligible) return false;
         const rows = this.active();
         if (
           rows.length >= limit.maximum ||
@@ -117,6 +124,34 @@ export class Store {
         this.patch(name, { status });
         this.db.prepare("DELETE FROM reservations WHERE name=?").run(name);
       })
+      .immediate();
+  }
+  maintain(retention: Config["retention"], now = Date.now()) {
+    const cutoff = (days: number) => now - days * 86_400_000;
+    return this.db
+      .transaction(() => ({
+        metrics: this.db
+          .prepare("DELETE FROM system_metrics WHERE time<?")
+          .run(cutoff(1)).changes,
+        audit: this.db
+          .prepare("DELETE FROM audit_events WHERE time<?")
+          .run(cutoff(retention.audit_days)).changes,
+        jobs: this.db
+          .prepare("DELETE FROM jobs WHERE status='completed' AND seen<?")
+          .run(cutoff(retention.jobs_days)).changes,
+        workflows: this.db
+          .prepare(
+            "DELETE FROM workflow_runs WHERE seen<? AND NOT EXISTS (SELECT 1 FROM jobs WHERE jobs.run_id=workflow_runs.id)",
+          )
+          .run(cutoff(retention.jobs_days)).changes,
+        runners: this.db
+          .prepare(
+            `DELETE FROM runners WHERE status IN ('destroyed','failed') AND created<?
+        AND NOT EXISTS (SELECT 1 FROM reservations WHERE reservations.name=runners.name)
+        AND NOT EXISTS (SELECT 1 FROM system_state WHERE key='cleanup:' || runners.name)`,
+          )
+          .run(cutoff(retention.runners_days)).changes,
+      }))
       .immediate();
   }
   close() {

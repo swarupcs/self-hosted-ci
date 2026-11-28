@@ -1,12 +1,22 @@
 import { z } from "zod";
 
-const profile = z.strictObject({
-  image: z.string().regex(/^[a-z0-9./:_-]+@sha256:[a-f0-9]{64}$/),
-  cpu: z.number().positive().max(64),
-  memory_mb: z.number().int().min(512).max(131072),
-  disk_gb: z.number().int().min(1).max(100).default(8),
-  timeout_minutes: z.number().int().min(1).max(360),
-});
+const profile = z
+  .strictObject({
+    image: z.string().regex(/^[a-z0-9./:_-]+@sha256:[a-f0-9]{64}$/),
+    cpu: z.number().positive().max(64),
+    memory_mb: z.number().int().min(512).max(131072),
+    workspace_mb: z.number().int().min(512).optional(),
+    disk_gb: z.number().int().min(1).max(100).default(8),
+    timeout_minutes: z.number().int().min(1).max(360),
+  })
+  .refine(
+    (p) => p.workspace_mb === undefined || p.workspace_mb <= p.memory_mb * 0.75,
+    {
+      path: ["workspace_mb"],
+      message:
+        "tmpfs workspace must leave at least 25% of the memory budget available",
+    },
+  );
 export const configSchema = z.strictObject({
   version: z.literal(1).default(1),
   instance: z
@@ -60,6 +70,13 @@ export const configSchema = z.strictObject({
       max_cpu_percent: 90,
       max_memory_percent: 85,
     }),
+  retention: z
+    .strictObject({
+      jobs_days: z.number().int().min(1).default(30),
+      runners_days: z.number().int().min(1).default(30),
+      audit_days: z.number().int().min(1).default(90),
+    })
+    .default({ jobs_days: 30, runners_days: 30, audit_days: 90 }),
   polling: z
     .strictObject({
       active_seconds: z.number().int().min(10).default(30),
@@ -87,14 +104,16 @@ export const configSchema = z.strictObject({
         .default("/run/self-hosted-ci-runtime/broker.sock"),
       docker_host: z
         .string()
-        .startsWith("unix://")
-        .default("unix:///run/user/1001/docker.sock"),
+        .regex(/^(auto|unix:\/\/\/run\/user\/[1-9][0-9]*\/docker\.sock)$/)
+        .default("auto"),
+      workspace: z.literal("tmpfs").default("tmpfs"),
       pids_limit: z.number().int().min(64).max(1024).default(512),
     })
     .default({
       socket: "/run/self-hosted-ci-runtime/broker.sock",
-      docker_host: "unix:///run/user/1001/docker.sock",
+      docker_host: "auto",
       pids_limit: 512,
+      workspace: "tmpfs",
     }),
   profiles: z
     .record(z.string().regex(/^[a-z][a-z0-9-]{0,23}$/), profile)

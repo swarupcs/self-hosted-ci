@@ -1,0 +1,14 @@
+name: Disposable Playwright smoke
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  smoke:
+    uses: swarupcs/self-hosted-ci/.github/workflows/playwright-ci.yml@main
+    with:
+      playwright-workspace: "@example/web"
+      run-lint: false
+      run-tests: false
+      run-build: false
+      test-timeout-ms: 30000

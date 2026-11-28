@@ -22,3 +22,11 @@ Local tests cannot certify a Linux host, GitHub installation or ARM64 workload. 
 No live GitHub end-to-end test using real credentials has run locally. Execute native CI/image workflows and record acceptance evidence before production release.
 
 The development verification includes Windows tests and an AMD64 Linux Node 24 container run with native better-sqlite3, build/type checks, and real Unix-socket transport. Docker operations and GitHub requests in these tests are mocked. Rootless host enforcement and native ARM64 execution remain unverified locally.
+
+## Disposable workload and cleanup
+
+Use the workflows in [examples](examples/) in disposable private repositories only. Run with a trusted branch and allow the configured polling interval for the first job. Test Node, the monorepo build, and the Playwright browser independently. Configure the consumer's Chromium project with `use.launchOptions.chromiumSandbox: true` to require sandboxing for its tests as well as the reusable workflow's startup probe. If sandbox startup fails on the host, leave the Playwright profile unavailable until a reviewed kernel, AppArmor and runtime configuration supports it.
+
+After the run, record the assigned runner name. Check `sudo -u ci-manager self-hosted-ci runners` and `sudo -u ci-manager self-hosted-ci health` until its reservation and cleanup state are gone. Inspect the assigned runner in the disposable repository's Actions settings and confirm its registration disappears. Verify the container is absent using the rootless runtime socket, deriving the UID with `id -u ci-runtime`. The runner's tmpfs mounts are destroyed with the container.
+
+`sudo bash /opt/self-hosted-ci/scripts/acceptance-test.sh` reads host state and prints PASS, FAIL, SKIP or NOT VERIFIED. `--online` also checks the App API without registering a runner. Creating a real runner, executing browser jobs, rebooting either host and testing recovery are separate live activities.

@@ -8,7 +8,15 @@ systemctl daemon-reload
 # Enabling linger may already have started this user's unit before delegation.
 systemctl restart "user@${uid}.service"
 runuser -u ci-runtime -- env XDG_RUNTIME_DIR="/run/user/$uid" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" dockerd-rootless-setuptool.sh install
-install -d -m 0700 -o ci-runtime -g ci-runtime /var/lib/ci-runtime/.config/systemd/user/docker.service.d
-printf '[Service]\nEnvironment=DOCKERD_ROOTLESS_ROOTLESSKIT_FLAGS=--disable-host-loopback\n' > /var/lib/ci-runtime/.config/systemd/user/docker.service.d/isolation.conf
+# Expand HOME inside the ci-runtime process.
+# shellcheck disable=SC2016
+runuser -u ci-runtime -- bash -c '
+  umask 077
+  directory="$HOME/.config/systemd/user/docker.service.d"
+  mkdir -p "$directory"
+  temporary=$(mktemp "$directory/.isolation.XXXXXXXX")
+  printf "[Service]\nEnvironment=DOCKERD_ROOTLESS_ROOTLESSKIT_FLAGS=--disable-host-loopback\n" > "$temporary"
+  mv -fT -- "$temporary" "$directory/isolation.conf"
+'
 runuser -u ci-runtime -- env XDG_RUNTIME_DIR="/run/user/$uid" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" systemctl --user daemon-reload
 runuser -u ci-runtime -- env XDG_RUNTIME_DIR="/run/user/$uid" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" systemctl --user restart docker
