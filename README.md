@@ -95,3 +95,7 @@ GitHub-managed caches are supported. Persistent local caches, automatic image pr
 - [Troubleshooting](docs/troubleshooting.md)
 - [Migration and recovery](docs/migration.md)
 - [Production validation](docs/validation.md)
+
+## License
+
+Released under the [MIT License](LICENSE).
