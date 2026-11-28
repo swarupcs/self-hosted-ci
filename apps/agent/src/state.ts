@@ -1,10 +1,18 @@
 import Database from "better-sqlite3";
 import { drizzle } from "drizzle-orm/better-sqlite3";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { randomUUID } from "node:crypto";
 import { eventSchema } from "@self-hosted-ci/shared";
 import type { z } from "zod";
+import * as schema from "./schema.js";
+
+/**
+ * Durable local state of one worker. SQLite in WAL mode with foreign keys; every mutation
+ * that must be atomic runs inside a synchronous better-sqlite3 transaction, so a crash
+ * leaves either the old or the new state. Workers never connect to central PostgreSQL.
+ */
 export class AgentState {
   db: Database.Database;
   orm;
@@ -22,47 +30,64 @@ export class AgentState {
    CREATE TABLE IF NOT EXISTS runners(name TEXT PRIMARY KEY,command_id TEXT NOT NULL REFERENCES commands(id),cpu REAL NOT NULL,memory_mb INTEGER NOT NULL,disk_gb REAL NOT NULL,deadline INTEGER NOT NULL,state TEXT NOT NULL);
    CREATE TABLE IF NOT EXISTS pending_events(id TEXT PRIMARY KEY,payload TEXT NOT NULL);
    CREATE TABLE IF NOT EXISTS metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL); PRAGMA user_version=1;`);
-    this.orm = drizzle(this.db);
+    this.orm = drizzle(this.db, { schema });
   }
   event(
     e: Omit<z.infer<typeof eventSchema>, "id" | "detail"> & { detail?: string },
   ) {
     const v = eventSchema.parse({ id: randomUUID(), detail: "", ...e });
-    this.db
-      .prepare("INSERT INTO pending_events VALUES(?,?)")
-      .run(v.id, JSON.stringify(v));
+    this.orm
+      .insert(schema.pendingEvents)
+      .values({ id: v.id, payload: JSON.stringify(v) })
+      .run();
   }
   events() {
-    return (
-      this.db
-        .prepare("SELECT payload FROM pending_events ORDER BY rowid LIMIT 100")
-        .all() as {
-        payload: string;
-      }[]
-    ).map((x) => eventSchema.parse(JSON.parse(x.payload)));
+    // rowid order is insertion order: events are reported in the order they happened.
+    return this.orm
+      .select({ payload: schema.pendingEvents.payload })
+      .from(schema.pendingEvents)
+      .orderBy(sql`rowid`)
+      .limit(100)
+      .all()
+      .map((x) => eventSchema.parse(JSON.parse(x.payload)));
   }
   ack(ids: string[]) {
-    const remove = this.db.prepare("DELETE FROM pending_events WHERE id=?");
-    this.db.transaction(() => {
-      for (const id of ids) remove.run(id);
-    })();
+    if (!ids.length) return;
+    this.orm
+      .delete(schema.pendingEvents)
+      .where(inArray(schema.pendingEvents.id, ids))
+      .run();
   }
-  runners() {
-    return this.db.prepare("SELECT * FROM runners").all() as {
-      name: string;
-      command_id: string;
-      cpu: number;
-      memory_mb: number;
-      disk_gb: number;
-      deadline: number;
-      state: string;
-    }[];
+  runners(): schema.RunnerRow[] {
+    return this.orm.select().from(schema.runners).all();
+  }
+  meta(key: string) {
+    return this.orm
+      .select({ value: schema.metadata.value })
+      .from(schema.metadata)
+      .where(eq(schema.metadata.key, key))
+      .get()?.value;
+  }
+  setMeta(key: string, value: string) {
+    this.orm
+      .insert(schema.metadata)
+      .values({ key, value })
+      .onConflictDoUpdate({ target: schema.metadata.key, set: { value } })
+      .run();
   }
   finish(id: string, ok: boolean) {
     this.db.transaction(() => {
-      const changed = this.db
-        .prepare("UPDATE commands SET state=? WHERE id=? AND state='accepted'")
-        .run(ok ? "completed" : "failed", id);
+      // Only an accepted command can finish, exactly once.
+      const changed = this.orm
+        .update(schema.commands)
+        .set({ state: ok ? "completed" : "failed" })
+        .where(
+          and(
+            eq(schema.commands.id, id),
+            eq(schema.commands.state, "accepted"),
+          ),
+        )
+        .run();
       if (changed.changes)
         this.event({
           commandId: id,

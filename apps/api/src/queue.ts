@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { PoolClient } from "pg";
+import { and, eq, sql } from "drizzle-orm";
+import { ormFor, schema } from "@self-hosted-ci/database";
 import { commandPayload } from "@self-hosted-ci/shared";
 import type { cipher } from "./crypto.js";
 export async function enqueue(
@@ -12,10 +14,18 @@ export async function enqueue(
 ) {
   const parsed = commandPayload.parse(payload),
     id = randomUUID();
-  await c.query(
-    `INSERT INTO agent_commands(id,server_id,generation,runner_name,type,payload,expires_at) VALUES($1,$2,$3,$4,$5,$6,now()+interval '5 minutes')`,
-    [id, serverId, generation, runner ?? null, parsed.type, crypt.seal(parsed)],
-  );
+  // Payloads are sealed before storage; they may carry JIT runner configuration.
+  await ormFor(c)
+    .insert(schema.agentCommands)
+    .values({
+      id,
+      serverId,
+      generation,
+      runnerName: runner ?? null,
+      type: parsed.type,
+      payload: crypt.seal(parsed),
+      expiresAt: sql`now() + interval '5 minutes'`,
+    });
   return id;
 }
 export async function audit(
@@ -25,19 +35,65 @@ export async function audit(
   target?: string,
   detail: unknown = {},
 ) {
-  await c.query(
-    "INSERT INTO audit_logs(actor,action,target,detail) VALUES($1,$2,$3,$4)",
-    [actor, action, target, JSON.stringify(detail)],
-  );
-  await c.query("INSERT INTO operational_events(type,detail) VALUES($1,$2)", [
-    action,
-    JSON.stringify({
+  const tx = ormFor(c);
+  await tx
+    .insert(schema.auditLogs)
+    .values({ actor, action, target: target ?? null, detail: detail ?? {} });
+  await tx.insert(schema.operationalEvents).values({
+    type: action,
+    detail: {
       target,
       ...(typeof detail === "object" && detail ? detail : { detail }),
-    }),
-  ]);
-  await c.query(
-    "INSERT INTO notifications(event,target,detail) SELECT $1,$2,$3 FROM notification_preferences WHERE id=1 AND enabled AND events ? $1",
-    [action, target, JSON.stringify(detail)],
-  );
+    },
+  });
+  // A notification is queued only when the administrator subscribed to this event.
+  const [subscribed] = await tx
+    .select({ id: schema.notificationPreferences.id })
+    .from(schema.notificationPreferences)
+    .where(
+      and(
+        eq(schema.notificationPreferences.id, 1),
+        eq(schema.notificationPreferences.enabled, true),
+        sql`${schema.notificationPreferences.events} ? ${action}`,
+      ),
+    );
+  if (subscribed)
+    await tx
+      .insert(schema.notifications)
+      .values({ event: action, target: target ?? null, detail: detail ?? {} });
+}
+
+export type ClaimedCommand = {
+  id: string;
+  generation: number;
+  payload: string;
+  expires_at: Date;
+};
+/**
+ * Claim up to 10 deliverable commands for one agent. Kept as reviewed SQL because it relies
+ * on PostgreSQL semantics the query builder would only obscure:
+ *  - `FOR UPDATE SKIP LOCKED` lets concurrent polls (or API replicas) claim disjoint rows;
+ *  - only the server's current fencing `generation` is delivered, so a fenced-off worker can
+ *    never receive commands issued after a forced cutover;
+ *  - provisioning is withheld unless the server is `active` or `standby`;
+ *  - redelivery is rate limited (15 s) and bounded (20 attempts), in `sequence` order.
+ */
+export async function claimCommands(
+  c: PoolClient,
+  server: { id: string; generation: number; state: string },
+) {
+  return (
+    await c.query<ClaimedCommand>(
+      `UPDATE agent_commands SET state='delivered',attempts=attempts+1,last_delivery=now()
+       WHERE id IN (
+         SELECT id FROM agent_commands
+         WHERE server_id=$1 AND generation=$2 AND state IN ('pending','delivered')
+           AND (type!='PROVISION_RUNNER' OR $3 IN ('active','standby'))
+           AND expires_at>now() AND attempts<20
+           AND (last_delivery IS NULL OR last_delivery<now()-interval '15 seconds')
+         ORDER BY sequence LIMIT 10 FOR UPDATE SKIP LOCKED)
+       RETURNING id,generation,payload,expires_at`,
+      [server.id, server.generation, server.state],
+    )
+  ).rows;
 }

@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { database, transaction } from "@self-hosted-ci/database";
+import { sql } from "drizzle-orm";
+import { database, schema, transaction } from "@self-hosted-ci/database";
 import { passwordHash } from "./crypto.js";
 // Read the password from stdin, never argv or logged environment values.
 const email = process.argv[2];
@@ -13,12 +14,18 @@ if (!email?.includes("@") || password.length < 16 || password.length > 256)
 const db = database();
 try {
   const encoded = await passwordHash(password);
-  await transaction(db, async (c) => {
+  await transaction(db, async (c, tx) => {
+    // Serializes concurrent setup runs; only the very first administrator is created.
     await c.query("SELECT pg_advisory_xact_lock(192734,3)");
-    await c.query(
-      "INSERT INTO users(id,email,password_hash) SELECT $1,$2,$3 WHERE NOT EXISTS(SELECT 1 FROM users)",
-      [randomUUID(), email.toLowerCase(), encoded],
-    );
+    const [existing] = await tx
+      .select({ n: sql<number>`count(*)::int` })
+      .from(schema.users);
+    if (!existing?.n)
+      await tx.insert(schema.users).values({
+        id: randomUUID(),
+        email: email.toLowerCase(),
+        passwordHash: encoded,
+      });
   });
   console.log(
     "Administrator initialization finished; existing accounts were preserved",

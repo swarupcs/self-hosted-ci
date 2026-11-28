@@ -1,6 +1,7 @@
 import express from "express";
 import { z } from "zod";
-import { transaction, type DB } from "@self-hosted-ci/database";
+import { and, eq, inArray, notInArray } from "drizzle-orm";
+import { ormFor, schema, transaction, type DB } from "@self-hosted-ci/database";
 import { policySchema, type RepositoryPolicy } from "@self-hosted-ci/shared";
 import type { PoolClient } from "pg";
 import type { GitHubSync } from "../github.js";
@@ -16,36 +17,48 @@ async function applyPolicy(
   p: RepositoryPolicy,
   actor: string,
 ) {
-  const r = (
-    await c.query("SELECT * FROM repositories WHERE id=$1 FOR UPDATE", [id])
-  ).rows[0];
+  const tx = ormFor(c),
+    t = schema.repositories;
+  const [r] = await tx
+    .select({
+      name: t.name,
+      eligible: t.eligible,
+      metadata: t.metadata,
+      policy: t.policy,
+    })
+    .from(t)
+    .where(eq(t.id, id))
+    .for("update");
   if (!r) throw notFound("Unknown repository");
+  const reasons = (r.metadata.eligibility ?? []) as string[];
   if (!r.eligible && (p.trusted || p.enabled))
     throw conflict(
-      `${r.name} is not eligible: ${(r.metadata?.eligibility ?? []).join("; ") || "review discovery state"}`,
+      `${r.name} is not eligible: ${reasons.join("; ") || "review discovery state"}`,
     );
   const servers = [p.serverId, p.fallbackServerId, ...p.serverIds].filter(
     (v): v is string => !!v,
   );
   if (servers.length) {
     const known = (
-      await c.query(
-        "SELECT id FROM servers WHERE id=ANY($1) AND state NOT IN ('revoked','decommissioned')",
-        [servers],
-      )
-    ).rows.map((x) => x.id);
+      await tx
+        .select({ id: schema.servers.id })
+        .from(schema.servers)
+        .where(
+          and(
+            inArray(schema.servers.id, servers),
+            notInArray(schema.servers.state, ["revoked", "decommissioned"]),
+          ),
+        )
+    ).map((x) => x.id);
     if (servers.some((s) => !known.includes(s)))
       throw conflict("Policy references an unknown or retired server");
   }
-  await c.query("UPDATE repositories SET policy=$2 WHERE id=$1", [
-    id,
-    JSON.stringify(p),
-  ]);
-  await c.query(
-    "INSERT INTO repository_trust_history(repo_id,policy) VALUES($1,$2)",
-    [id, JSON.stringify(p)],
-  );
-  const trustChanged = !!r.policy?.trusted !== p.trusted;
+  await tx.update(t).set({ policy: p }).where(eq(t.id, id));
+  // Every policy change is kept for trust auditing.
+  await tx
+    .insert(schema.repositoryTrustHistory)
+    .values({ repoId: id, policy: p });
+  const trustChanged = !!r.policy.trusted !== p.trusted;
   await audit(
     c,
     actor,
@@ -69,7 +82,7 @@ export function repositories(
     const id = z.coerce.number().int().positive().parse(req.params.id),
       p = policySchema.parse(req.body);
     await transaction(db, (c) =>
-      applyPolicy(c, id, p, res.locals.session.user_id),
+      applyPolicy(c, id, p, res.locals.session.userId),
     );
     res.json({ ok: true });
   });
@@ -111,9 +124,10 @@ export function repositories(
       const results = await transaction(db, async (c) => {
         const out: { id: number; ok: boolean; error?: string }[] = [];
         for (const id of input.ids) {
-          const r = (
-            await c.query("SELECT policy FROM repositories WHERE id=$1", [id])
-          ).rows[0];
+          const r = await ormFor(c).query.repositories.findFirst({
+            columns: { policy: true },
+            where: eq(schema.repositories.id, id),
+          });
           if (!r) {
             out.push({ id, ok: false, error: "Unknown repository" });
             continue;
@@ -132,7 +146,7 @@ export function repositories(
           }
           await c.query("SAVEPOINT bulk_item");
           try {
-            await applyPolicy(c, id, parsed.data, res.locals.session.user_id);
+            await applyPolicy(c, id, parsed.data, res.locals.session.userId);
             await c.query("RELEASE SAVEPOINT bulk_item");
             out.push({ id, ok: true });
           } catch (e) {
@@ -149,7 +163,7 @@ export function repositories(
         }
         await audit(
           c,
-          res.locals.session.user_id,
+          res.locals.session.userId,
           "repository.bulk",
           undefined,
           { count: input.ids.length, changes: input.changes },

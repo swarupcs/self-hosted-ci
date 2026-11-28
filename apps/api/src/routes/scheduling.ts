@@ -128,7 +128,7 @@ export function scheduling(db: DB, env: Environment): express.Router {
       );
       await audit(
         c,
-        res.locals.session.user_id,
+        res.locals.session.userId,
         "scheduling.updated",
         undefined,
         input,

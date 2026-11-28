@@ -18,7 +18,7 @@ This file separates implemented, automatically validated work from live acceptan
 
 - Turborepo, shadcn/ui and Zustand are not used. The build already orders workspaces explicitly; Radix primitives provide accessible dialogs; server state lives in TanStack Query.
 - Better Auth is replaced by the existing equivalent session implementation described in [authentication](authentication.md).
-- Coordination queries use parameterized SQL for locks and atomic transitions; Drizzle maps a subset of tables.
+- Drizzle models every table and serves standard reads and writes; coordination (scheduler, switching, command claiming, advisory locks) and analytics stay as reviewed parameterized SQL. See [database](database.md).
 
 ## Not executed (requires live infrastructure, by design of the safety restrictions)
 

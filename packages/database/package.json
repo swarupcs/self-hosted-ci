@@ -6,14 +6,26 @@
   "exports": "./dist/index.js",
   "scripts": {
     "build": "tsc",
-    "typecheck": "tsc --noEmit",
-    "migrate": "tsx src/migrate.ts"
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.scripts.json",
+    "migrate": "tsx src/migrate.ts",
+    "migrate:compiled": "node dist/migrate.js",
+    "generate": "drizzle-kit generate && tsx scripts/unqualify.ts",
+    "generate:custom": "drizzle-kit generate --custom && tsx scripts/unqualify.ts",
+    "check": "drizzle-kit check && tsx scripts/check.ts",
+    "drift": "tsx scripts/drift.ts",
+    "studio": "drizzle-kit studio --host 127.0.0.1 --port 4983"
   },
   "dependencies": {
-    "pg": "^8.16.3",
-    "drizzle-orm": "^0.45.1"
+    "drizzle-orm": "^0.45.1",
+    "pg": "^8.16.3"
   },
   "devDependencies": {
-    "@types/pg": "^8.15.6"
-  }
+    "@types/pg": "^8.15.6",
+    "drizzle-kit": "0.31.11"
+  },
+  "files": [
+    "dist",
+    "migrations",
+    "drizzle"
+  ]
 }

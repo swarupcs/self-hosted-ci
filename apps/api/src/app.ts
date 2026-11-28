@@ -7,8 +7,10 @@ import cookieParser from "cookie-parser";
 import helmet from "helmet";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
+import { and, eq, gt, isNull, notInArray, sql } from "drizzle-orm";
 import {
-  schemaVersion,
+  migrationStatus,
+  schema,
   systemSettings,
   transaction,
   type DB,
@@ -23,7 +25,7 @@ import { cipher, hash, token } from "./crypto.js";
 import { envSchema } from "./config.js";
 import type { Scheduler } from "./scheduler.js";
 import type { GitHubSync } from "./github.js";
-import { audit, enqueue } from "./queue.js";
+import { audit, claimCommands, enqueue } from "./queue.js";
 import { operations } from "./operations.js";
 import { actions } from "./actions.js";
 import { inspectWorkflowFile } from "./inventory.js";
@@ -34,6 +36,7 @@ import { scheduling } from "./routes/scheduling.js";
 import { repositories } from "./routes/repositories.js";
 import { insights } from "./routes/insights.js";
 import { openapi } from "./openapi.js";
+import "./types.js";
 
 interface ListQuery {
   from: string;
@@ -233,17 +236,23 @@ export function createApp(
       }
       const id = z.uuid().parse(req.get("x-github-delivery")),
         event = z.string().max(100).parse(req.get("x-github-event"));
-      await transaction(db, async (c) => {
-        const inserted = await c.query(
-          "INSERT INTO github_webhook_deliveries(id,event) VALUES($1,$2) ON CONFLICT DO NOTHING RETURNING id",
-          [id, event],
-        );
+      await transaction(db, async (_c, tx) => {
+        // Deliveries are deduplicated by GitHub's delivery ID.
+        const inserted = await tx
+          .insert(schema.githubWebhookDeliveries)
+          .values({ id, event })
+          .onConflictDoNothing()
+          .returning({ id: schema.githubWebhookDeliveries.id });
         // Webhooks only accelerate polling; GitHub state is always re-read through the API.
-        if (inserted.rowCount) {
-          await c.query("UPDATE repositories SET next_poll_at=now()");
-          await c.query(
-            "INSERT INTO scheduler_state(key,value) VALUES('github-sync-requested','true') ON CONFLICT(key) DO UPDATE SET value='true',updated_at=now()",
-          );
+        if (inserted.length) {
+          await tx.update(schema.repositories).set({ nextPollAt: sql`now()` });
+          await tx
+            .insert(schema.schedulerState)
+            .values({ key: "github-sync-requested", value: true })
+            .onConflictDoUpdate({
+              target: schema.schedulerState.key,
+              set: { value: true, updatedAt: sql`now()` },
+            });
         }
       });
       res.sendStatus(202);
@@ -255,14 +264,14 @@ export function createApp(
   app.get("/health/live", (_req, res) => res.json({ ok: true }));
   app.get("/health/ready", async (_req, res) => {
     try {
-      const migration = await db.pool.query(
-        "SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1",
-      );
-      if (Number(migration.rows[0]?.version) !== schemaVersion) {
+      // Read-only: the API never migrates. Pending or unknown migrations mean the
+      // deployment ran before `db:migrate` (or against a newer schema).
+      const status = await migrationStatus(db);
+      if (!status.current) {
         res.status(503).json({ ok: false, reason: "schema" });
         return;
       }
-      res.json({ ok: true, schemaVersion });
+      res.json({ ok: true, schema: status.latest });
     } catch {
       res.status(503).json({ ok: false, reason: "database" });
     }
@@ -275,21 +284,39 @@ export function createApp(
         .strictObject({ token: z.string().min(40).max(100) })
         .parse(req.body),
       credential = token();
-    const server = await transaction(db, async (c) => {
-      const e = (
-        await c.query(
-          "UPDATE server_enrollment_tokens SET used_at=now() WHERE token_hash=$1 AND used_at IS NULL AND expires_at>now() RETURNING server_id",
-          [hash(body.token)],
+    const server = await transaction(db, async (c, tx) => {
+      const tokens = schema.serverEnrollmentTokens;
+      // Single use: redeeming marks the token used in the same atomic statement.
+      const [e] = await tx
+        .update(tokens)
+        .set({ usedAt: sql`now()` })
+        .where(
+          and(
+            eq(tokens.tokenHash, hash(body.token)),
+            isNull(tokens.usedAt),
+            gt(tokens.expiresAt, sql`now()`),
+          ),
         )
-      ).rows[0];
+        .returning({ serverId: tokens.serverId });
       if (!e) return null;
-      const s = (
-        await c.query(
-          "UPDATE servers SET credential_hash=$2,credential_expires_at=now()+interval '90 days',state='standby' WHERE id=$1 AND state NOT IN ('revoked','decommissioned') RETURNING id,generation",
-          [e.server_id, hash(credential)],
+      const [s] = await tx
+        .update(schema.servers)
+        .set({
+          credentialHash: hash(credential),
+          credentialExpiresAt: sql`now() + interval '90 days'`,
+          state: "standby",
+        })
+        .where(
+          and(
+            eq(schema.servers.id, e.serverId),
+            notInArray(schema.servers.state, ["revoked", "decommissioned"]),
+          ),
         )
-      ).rows[0];
-      if (s) await audit(c, "agent", "agent.enrolled", e.server_id);
+        .returning({
+          id: schema.servers.id,
+          generation: schema.servers.generation,
+        });
+      if (s) await audit(c, "agent", "agent.enrolled", e.serverId);
       return s ?? null;
     });
     if (!server) {
@@ -427,16 +454,7 @@ export function createApp(
   });
   agent.get("/commands", async (_req, res) => {
     const s = res.locals.server;
-    const rows = await transaction(
-      db,
-      async (c) =>
-        (
-          await c.query(
-            `UPDATE agent_commands SET state='delivered',attempts=attempts+1,last_delivery=now() WHERE id IN (SELECT id FROM agent_commands WHERE server_id=$1 AND generation=$2 AND state IN ('pending','delivered') AND (type!='PROVISION_RUNNER' OR $3 IN ('active','standby')) AND expires_at>now() AND attempts<20 AND (last_delivery IS NULL OR last_delivery<now()-interval '15 seconds') ORDER BY sequence LIMIT 10 FOR UPDATE SKIP LOCKED) RETURNING *`,
-            [s.id, s.generation, s.state],
-          )
-        ).rows,
-    );
+    const rows = await transaction(db, (c) => claimCommands(c, s));
     res.json(
       rows.map((r) => ({
         version: 1,
@@ -477,12 +495,15 @@ export function createApp(
       res.sendStatus(401);
       return;
     }
-    const session = (
-      await db.pool.query(
-        "SELECT * FROM sessions WHERE token_hash=$1 AND expires_at>now()",
-        [hash(value)],
-      )
-    ).rows[0];
+    const [session] = await db.orm
+      .select()
+      .from(schema.sessions)
+      .where(
+        and(
+          eq(schema.sessions.tokenHash, hash(value)),
+          gt(schema.sessions.expiresAt, sql`now()`),
+        ),
+      );
     if (!session) {
       res.sendStatus(401);
       return;
@@ -490,7 +511,7 @@ export function createApp(
     if (
       !["GET", "HEAD"].includes(req.method) &&
       (!origins.includes(req.get("origin") ?? "") ||
-        hash(req.get("x-csrf-token") ?? "") !== session.csrf_hash)
+        hash(req.get("x-csrf-token") ?? "") !== session.csrfHash)
     ) {
       res.status(403).json({ error: "CSRF check failed" });
       return;
@@ -559,14 +580,17 @@ export function createApp(
         logDays: z.number().int().min(1).max(90),
       })
       .parse(req.body);
-    await transaction(db, async (c) => {
-      await c.query(
-        "INSERT INTO system_settings(key,value) VALUES('retention',$1) ON CONFLICT(key) DO UPDATE SET value=$1",
-        [JSON.stringify(input)],
-      );
+    await transaction(db, async (c, tx) => {
+      await tx
+        .insert(systemSettings)
+        .values({ key: "retention", value: input })
+        .onConflictDoUpdate({
+          target: systemSettings.key,
+          set: { value: input },
+        });
       await audit(
         c,
-        res.locals.session.user_id,
+        res.locals.session.userId,
         "settings.retention",
         undefined,
         input,
@@ -576,28 +600,51 @@ export function createApp(
   });
   admin.post("/profiles", async (req, res) => {
     const p = profileSchema.extend({ approved: z.boolean() }).parse(req.body);
-    await transaction(db, async (c) => {
-      await c.query(
-        "INSERT INTO runner_profile_versions(id,profile_id,config) SELECT $1,id,to_jsonb(p) FROM runner_profiles p WHERE name=$2 AND architecture=$3",
-        [randomUUID(), p.name, p.architecture],
-      );
-      await c.query(
-        `INSERT INTO runner_profiles(id,name,architecture,image,cpu,memory_mb,disk_gb,timeout_minutes,approved) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT(name,architecture) DO UPDATE SET image=$4,cpu=$5,memory_mb=$6,disk_gb=$7,timeout_minutes=$8,approved=$9`,
-        [
-          randomUUID(),
-          p.name,
-          p.architecture,
-          p.image,
-          p.cpu,
-          p.memoryMb,
-          p.diskGb,
-          p.timeoutMinutes,
-          p.approved,
-        ],
-      );
+    await transaction(db, async (c, tx) => {
+      const profiles = schema.runnerProfiles;
+      // Snapshot the previous definition (row as stored) before replacing it.
+      const [previous] = await tx
+        .select({
+          id: profiles.id,
+          config: sql<Record<string, unknown>>`to_jsonb(${profiles})`,
+        })
+        .from(profiles)
+        .where(
+          and(
+            eq(profiles.name, p.name),
+            eq(profiles.architecture, p.architecture),
+          ),
+        )
+        .for("update");
+      if (previous)
+        await tx.insert(schema.runnerProfileVersions).values({
+          id: randomUUID(),
+          profileId: previous.id,
+          config: previous.config,
+        });
+      const definition = {
+        image: p.image,
+        cpu: p.cpu,
+        memoryMb: p.memoryMb,
+        diskGb: p.diskGb,
+        timeoutMinutes: p.timeoutMinutes,
+        approved: p.approved,
+      };
+      await tx
+        .insert(profiles)
+        .values({
+          id: randomUUID(),
+          name: p.name,
+          architecture: p.architecture,
+          ...definition,
+        })
+        .onConflictDoUpdate({
+          target: [profiles.name, profiles.architecture],
+          set: definition,
+        });
       await audit(
         c,
-        res.locals.session.user_id,
+        res.locals.session.userId,
         p.approved ? "image.approved" : "profile.updated",
         p.name,
         {
@@ -622,13 +669,18 @@ export function createApp(
       res.sendStatus(503);
       return;
     }
-    const id = z.coerce.number().int().positive().parse(req.params.id),
-      w = (
-        await db.pool.query(
-          "SELECT w.*,r.name AS repo_name FROM workflows w JOIN repositories r ON r.id=w.repo_id WHERE w.id=$1",
-          [id],
-        )
-      ).rows[0];
+    const id = z.coerce.number().int().positive().parse(req.params.id);
+    const [w] = await db.orm
+      .select({
+        path: schema.workflows.path,
+        repo_name: schema.repositories.name,
+      })
+      .from(schema.workflows)
+      .innerJoin(
+        schema.repositories,
+        eq(schema.repositories.id, schema.workflows.repoId),
+      )
+      .where(eq(schema.workflows.id, id));
     if (!w) {
       res.sendStatus(404);
       return;
@@ -655,33 +707,44 @@ export function createApp(
   });
   admin.post("/runners/:name/terminate", recentAuth(env), async (req, res) => {
     const name = z.string().max(120).parse(req.params.name);
-    await transaction(db, async (c) => {
-      const r = (
-        await c.query(
-          "SELECT ri.*,s.generation FROM runner_instances ri JOIN servers s ON s.id=ri.server_id WHERE ri.name=$1 FOR UPDATE OF ri",
-          [name],
-        )
-      ).rows[0];
+    await transaction(db, async (c, tx) => {
+      const runners = schema.runnerInstances;
+      // Row lock on the runner so concurrent reconciliation cannot race the termination.
+      const [r] = await tx
+        .select({
+          name: runners.name,
+          state: runners.state,
+          serverId: runners.serverId,
+          generation: schema.servers.generation,
+        })
+        .from(runners)
+        .innerJoin(schema.servers, eq(schema.servers.id, runners.serverId))
+        .where(eq(runners.name, name))
+        .for("update", { of: runners });
       if (!r) throw new HttpError(404, "Unknown runner");
       if (["destroyed", "failed"].includes(r.state))
         throw conflict("Runner is already cleaned up");
       await enqueue(
         c,
         crypt,
-        r.server_id,
+        r.serverId,
         r.generation,
         { type: "TERMINATE_MANAGED_RUNNER", name: r.name },
         r.name,
       );
-      await c.query(
-        "UPDATE runner_instances SET state='terminating',updated_at=now() WHERE name=$1 AND state NOT IN ('cleanup_pending','orphaned')",
-        [name],
-      );
-      await c.query(
-        "INSERT INTO runner_lifecycle_events(runner_name,state) VALUES($1,'terminating')",
-        [name],
-      );
-      await audit(c, res.locals.session.user_id, "runner.terminate", r.name);
+      await tx
+        .update(runners)
+        .set({ state: "terminating", updatedAt: sql`now()` })
+        .where(
+          and(
+            eq(runners.name, name),
+            notInArray(runners.state, ["cleanup_pending", "orphaned"]),
+          ),
+        );
+      await tx
+        .insert(schema.runnerLifecycleEvents)
+        .values({ runnerName: name, state: "terminating" });
+      await audit(c, res.locals.session.userId, "runner.terminate", r.name);
     });
     res.json({ ok: true });
   });
@@ -696,36 +759,46 @@ export function createApp(
     let cursor = Number(req.get("last-event-id") ?? req.query.since ?? 0);
     if (!Number.isSafeInteger(cursor) || cursor < 0) cursor = 0;
     // Missed-event recovery is bounded to recent history.
-    if (cursor === 0)
-      cursor = Number(
-        (
-          await db.pool.query(
-            "SELECT coalesce(max(id),0) AS id FROM operational_events",
-          )
-        ).rows[0].id,
-      );
+    if (cursor === 0) {
+      const [latest] = await db.orm
+        .select({
+          id: sql<number>`coalesce(max(${schema.operationalEvents.id}), 0)::int8`,
+        })
+        .from(schema.operationalEvents);
+      cursor = Number(latest?.id ?? 0);
+    }
     let closed = false,
       busy = false;
     const tick = async () => {
       if (busy || closed) return;
       busy = true;
       try {
-        const valid = (
-          await db.pool.query(
-            "SELECT 1 FROM sessions WHERE token_hash=$1 AND expires_at>now()",
-            [res.locals.session.token_hash],
-          )
-        ).rowCount;
-        if (!valid) {
+        // The stream ends as soon as the session is revoked or expires.
+        const valid = await db.orm
+          .select({ one: sql`1` })
+          .from(schema.sessions)
+          .where(
+            and(
+              eq(schema.sessions.tokenHash, res.locals.session.tokenHash),
+              gt(schema.sessions.expiresAt, sql`now()`),
+            ),
+          );
+        if (!valid.length) {
           res.end();
           return;
         }
-        const rows = (
-          await db.pool.query(
-            "SELECT id,type,detail,created_at FROM operational_events WHERE id>$1 ORDER BY id LIMIT 100",
-            [cursor],
-          )
-        ).rows;
+        const events = schema.operationalEvents;
+        const rows = await db.orm
+          .select({
+            id: events.id,
+            type: events.type,
+            detail: events.detail,
+            created_at: events.createdAt,
+          })
+          .from(events)
+          .where(gt(events.id, cursor))
+          .orderBy(events.id)
+          .limit(100);
         for (const r of rows) {
           if (
             !res.write(
