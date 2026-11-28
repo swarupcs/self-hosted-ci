@@ -7,7 +7,7 @@ rm -f /etc/self-hosted-ci/runtime-verified.json
 uid=$(id -u ci-runtime)
 systemctl start "user@${uid}.service"
 dhost="unix:///run/user/$uid/docker.sock"
-docker_ci() { runuser -u ci-runtime -- docker --host "$dhost" "$@"; }
+docker_ci() { timeout 25s runuser -u ci-runtime -- docker --host "$dhost" "$@"; }
 # The lingered user's Docker unit may still be starting at boot.
 for ((attempt=0; attempt<30; attempt++)); do
   if timeout 2s runuser -u ci-runtime -- docker --host "$dhost" version --format '{{.Server.Version}}' >/dev/null 2>&1; then
@@ -17,7 +17,12 @@ for ((attempt=0; attempt<30; attempt++)); do
 done
 info=$(docker_ci info --format '{{json .}}')
 jq -e '.CgroupVersion == "2" and .CgroupDriver == "systemd" and any(.SecurityOptions[]; contains("rootless"))' <<< "$info" >/dev/null
+bash "$(dirname "$0")/check-registry.sh" ghcr.io
 network_fingerprint=$(bash "$(dirname "$0")/check-network.sh" --fingerprint)
+dns_json=$(jq -ce '.runnerDns | select(type == "array" and length > 0)' /etc/self-hosted-ci/network-dns.json)
+dns_lines=$(jq -r '.[]' <<< "$dns_json")
+dns_args=(--dns-search .)
+while IFS= read -r resolver; do dns_args+=(--dns "$resolver"); done <<< "$dns_lines"
 name="personal-ci-probe-$$"
 probe_dir=$(mktemp -d)
 listener=
@@ -46,7 +51,7 @@ for ((attempt=0; attempt<20; attempt++)); do
 done
 port=$(cat "$probe_dir/port")
 curl --noproxy '*' -fsS --max-time 2 "http://127.0.0.1:$port/" >/dev/null
-docker_ci create --name "$name" --read-only --cap-drop ALL --security-opt no-new-privileges:true --cpus .5 --memory 256m --memory-swap 256m --pids-limit 64 --tmpfs /runner:rw,exec,nosuid,nodev,uid=1000,gid=1000,size=2m --tmpfs /tmp:rw,noexec,nosuid,nodev,size=2m --dns 1.1.1.1 --entrypoint /bin/sleep "$PROBE_IMAGE" 180 >/dev/null
+docker_ci create --name "$name" --read-only --cap-drop ALL --security-opt no-new-privileges:true --cpus .5 --memory 256m --memory-swap 256m --pids-limit 64 --tmpfs /runner:rw,exec,nosuid,nodev,uid=1000,gid=1000,size=2m --tmpfs /tmp:rw,noexec,nosuid,nodev,size=2m "${dns_args[@]}" --entrypoint /bin/sleep "$PROBE_IMAGE" 180 >/dev/null
 docker_ci start "$name" >/dev/null
 [[ "$(docker_ci exec "$name" cat /sys/fs/cgroup/memory.max)" == 268435456 ]]
 [[ "$(docker_ci exec "$name" cat /sys/fs/cgroup/pids.max)" == 64 ]]
@@ -70,6 +75,14 @@ docker_ci exec "$name" sh -ec '
   dd if=/dev/zero of=/runner/fill bs=1M count=1 status=none
   if dd if=/dev/zero of=/runner/overflow bs=1M count=2 status=none 2>/dev/null; then exit 1; fi
 '
+for transport in udp tcp; do
+  options='attempts:1 timeout:3'
+  if [[ "$transport" == tcp ]]; then options+=' use-vc'; fi
+  if ! docker_ci exec -e "RES_OPTIONS=$options" "$name" getent ahosts ghcr.io. >/dev/null; then
+    echo "Rootless runner container DNS failed over $transport. Review runner-dns.txt and outbound port 53." >&2
+    exit 1
+  fi
+done
 docker_ci exec "$name" curl -fsS --connect-timeout 10 --max-time 20 https://github.com/ >/dev/null
 for registry in https://ghcr.io/v2/ https://registry.npmjs.org/; do
   docker_ci exec "$name" curl -sS --connect-timeout 10 --max-time 20 "$registry" >/dev/null
@@ -81,11 +94,11 @@ done
   echo 'Network policy changed during verification; retry.' >&2
   exit 1
 }
-NETWORK_FINGERPRINT="$network_fingerprint" BOOT_ID=$(cat /proc/sys/kernel/random/boot_id) DOCKER_HOST_VALUE="$dhost" python3 - <<'PY'
+RUNNER_DNS="$dns_json" NETWORK_FINGERPRINT="$network_fingerprint" BOOT_ID=$(cat /proc/sys/kernel/random/boot_id) DOCKER_HOST_VALUE="$dhost" python3 - <<'PY'
 import json,os,pathlib
 p=pathlib.Path('/etc/self-hosted-ci/runtime-verified.json')
 pending=p.with_suffix('.tmp')
-pending.write_text(json.dumps(dict(bootId=os.environ['BOOT_ID'],dockerHost=os.environ['DOCKER_HOST_VALUE'],enforcement=True,network=True,networkFingerprint=os.environ['NETWORK_FINGERPRINT'])))
+pending.write_text(json.dumps(dict(bootId=os.environ['BOOT_ID'],dockerHost=os.environ['DOCKER_HOST_VALUE'],enforcement=True,network=True,networkFingerprint=os.environ['NETWORK_FINGERPRINT'],runnerDns=json.loads(os.environ['RUNNER_DNS']))))
 pending.chmod(0o644)
 pending.replace(p)
 PY

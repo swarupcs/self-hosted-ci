@@ -12,9 +12,12 @@ it.skipIf(process.platform !== "linux")(
     const dir = mkdtempSync(join(tmpdir(), "ci-broker-"));
     const c = config();
     c.runtime.socket = join(dir, "broker.sock");
-    const doctor = vi
-      .spyOn(Docker.prototype, "doctor")
-      .mockResolvedValue({ rootless: true, cgroupV2: true, verified: true });
+    const doctor = vi.spyOn(Docker.prototype, "doctor").mockResolvedValue({
+      rootless: true,
+      cgroupV2: true,
+      verified: true,
+      runnerDns: ["1.1.1.1"],
+    });
     const list = vi.spyOn(Docker.prototype, "list").mockResolvedValue([]);
     const server = await serveBroker(c);
     try {

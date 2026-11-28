@@ -62,24 +62,21 @@ const c=YAML.parse(fs.readFileSync(path,'utf8'));
 c.runtime??={};c.runtime.docker_host=`unix:///run/user/${process.env.CI_RUNTIME_UID}/docker.sock`;
 configSchema.parse(c);fs.writeFileSync(path,YAML.stringify(c));
 JS
-install -m 0640 -o root -g ci-broker "$stage/config.yaml" /etc/self-hosted-ci/config.yaml
 export PROBE_IMAGE
 PROBE_IMAGE=${PROBE_IMAGE:-$(awk '/^    image: .*\/node@sha256:/ {print $2; exit}' "$stage/config.yaml")}
 [[ "$PROBE_IMAGE" =~ ^[a-z0-9./:_-]+@sha256:[a-f0-9]{64}$ ]] || { echo 'Supply immutable PROBE_IMAGE' >&2; exit 1; }
 bash scripts/setup-security.sh
-case "$(uname -m)" in x86_64) arch=amd64 ;; aarch64) arch=arm64 ;; *) exit 1 ;; esac
 images=$(node --input-type=module - <<'JS'
 import fs from 'node:fs';import YAML from 'yaml';
 const c=YAML.parse(fs.readFileSync(process.env.CI_STAGED_CONFIG,'utf8'));
 console.log([...new Set(Object.values(c.profiles).map(p=>p.image))].join('\n'));
 JS
 )
-while IFS= read -r image; do
-  runuser -u ci-runtime -- docker --host "unix:///run/user/$CI_RUNTIME_UID/docker.sock" pull --platform "linux/$arch" "$image"
-done <<< "$PROBE_IMAGE"$'\n'"$images"
+bash scripts/pull-runtime-images.sh <<< "$PROBE_IMAGE"$'\n'"$images"
+bash scripts/verify-runtime.sh
+install -m 0640 -o root -g ci-broker "$stage/config.yaml" /etc/self-hosted-ci/config.yaml
 printf 'PROBE_IMAGE=%s\n' "$PROBE_IMAGE" > /etc/self-hosted-ci/runtime.env
 chmod 0600 /etc/self-hosted-ci/runtime.env
-bash scripts/verify-runtime.sh
 install -d -m 0755 /opt/self-hosted-ci/apps /opt/self-hosted-ci/packages
 cp -a dist node_modules package.json pnpm-lock.yaml pnpm-workspace.yaml scripts systemd config /opt/self-hosted-ci/
 cp -a apps/agent /opt/self-hosted-ci/apps/

@@ -68,6 +68,7 @@ openssl rand -hex 32
 ```
 
 > **Cookie `SameSite` note for Vercel:**
+>
 > - If your Vercel frontend and Dokploy backend share the same apex domain (e.g. `ci.example.com` and `ci-api.example.com`), keep `COOKIE_SAME_SITE=lax`.
 > - If your Vercel frontend is on a different domain (e.g. `*.vercel.app` while the API is on `ci-api.example.com`), set `COOKIE_SAME_SITE=none`.
 > - Include every exact frontend origin in `WEB_ORIGINS` (comma-separated, no trailing slashes).

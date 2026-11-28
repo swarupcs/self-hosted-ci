@@ -136,18 +136,8 @@ const { profiles } = YAML.parse(fs.readFileSync(process.env.CI_STAGED_CONFIG, 'u
 console.log([...new Set(Object.values(profiles).map(profile => profile.image))].join('\n'));
 JS
 )
-case "$(uname -m)" in x86_64) arch=amd64 ;; aarch64) arch=arm64 ;; esac
-docker_ci() { runuser -u ci-runtime -- docker --host "unix:///run/user/$CI_RUNTIME_UID/docker.sock" "$@"; }
 bash scripts/setup-security.sh
-while IFS= read -r image; do
-  if ! docker_ci image inspect "$image" >/dev/null 2>&1; then
-    docker_ci pull --platform "linux/$arch" "$image"
-  fi
-  [[ "$(docker_ci image inspect --format '{{.Os}}/{{.Architecture}} {{.Config.User}}' "$image")" == "linux/$arch 1000:1000" ]] || {
-    echo "Image must be native and run as 1000:1000: $image" >&2
-    exit 1
-  }
-done <<< "$PROBE_IMAGE"$'\n'"$images"
+bash scripts/pull-runtime-images.sh <<< "$PROBE_IMAGE"$'\n'"$images"
 bash scripts/verify-runtime.sh
 if [[ -f "$CONFIG_PATH" ]] && ! cmp -s "$CI_STAGED_CONFIG" "$CONFIG_PATH"; then
   config_backup=$(mktemp "${CONFIG_PATH}.backup.XXXXXXXX")

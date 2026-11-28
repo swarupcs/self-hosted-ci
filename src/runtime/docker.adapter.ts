@@ -1,3 +1,4 @@
+import { isIP } from "node:net";
 import { execFile, spawn } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
@@ -51,6 +52,7 @@ export class Docker {
         "Runtime attestation must be root-owned and immutable to service users",
       );
     const attestation = JSON.parse(readFileSync(path, "utf8"));
+    const dns: unknown = attestation.runnerDns;
     const boot = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
     if (
       Date.now() - st.mtimeMs > 120_000 ||
@@ -58,6 +60,12 @@ export class Docker {
       attestation.dockerHost !== this.host ||
       !attestation.enforcement ||
       !attestation.network ||
+      !Array.isArray(dns) ||
+      dns.length < 1 ||
+      dns.length > 3 ||
+      !dns.every(
+        (entry: unknown) => typeof entry === "string" && isIP(entry) !== 0,
+      ) ||
       !/^[a-f0-9]{64}$/.test(attestation.networkFingerprint ?? "")
     )
       throw new Error(
@@ -68,6 +76,7 @@ export class Docker {
       rootless: true,
       cgroupV2: true,
       verified: true,
+      runnerDns: dns as string[],
       diskGb: (Number(disk.bavail) * Number(disk.bsize)) / 1073741824,
     };
   }
@@ -158,7 +167,7 @@ export class Docker {
       r.diskGb !== p.disk_gb
     )
       throw new Error("Unapproved resource profile");
-    await this.doctor();
+    const { runnerDns } = await this.doctor();
     if (!(await this.approvedImage(p.image)))
       throw new Error(
         "Runner image must be native, non-root and have no declared volumes",
@@ -195,8 +204,9 @@ export class Docker {
       "/tmp:rw,nosuid,nodev,noexec,size=256m",
       "--shm-size",
       "512m",
-      "--dns",
-      "1.1.1.1",
+      "--dns-search",
+      ".",
+      ...runnerDns.flatMap((resolver) => ["--dns", resolver]),
       "--init",
       "--interactive",
       "--log-driver",

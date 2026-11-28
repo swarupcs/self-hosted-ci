@@ -8,6 +8,7 @@ it("restricts container options and keeps credentials out of creation metadata",
     rootless: true,
     cgroupV2: true,
     verified: true,
+    runnerDns: ["9.9.9.9", "2620:fe::fe"],
   });
   const command = vi
     .spyOn(docker, "command")
@@ -32,6 +33,9 @@ it("restricts container options and keeps credentials out of creation metadata",
     low: true,
   });
   const args = command.mock.calls[1]![0];
+  expect(
+    args.slice(args.indexOf("--dns-search"), args.indexOf("--dns-search") + 6),
+  ).toEqual(["--dns-search", ".", "--dns", "9.9.9.9", "--dns", "2620:fe::fe"]);
   expect(args).toContain("--read-only");
   expect(args).toContain("--cap-drop");
   expect(args).toContain("ALL");
