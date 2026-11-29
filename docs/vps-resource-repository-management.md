@@ -9,7 +9,7 @@ This checklist tracks phased delivery. The first commit records the starting poi
 - [ ] Phase 4 partial. Host alerts, reboot observation, and managed runner maintenance preview are published. Runtime disk accounting, cleanup policy, and live reboot validation remain open.
 - [x] Phase 5. Inspect bounded repository metadata and workflows, report stack evidence, recommend profiles, and show self-hosted readiness. Dependency traversal and deep technology detection remain open.
 - [ ] Phase 6 partial. Private policy templates and one-selector draft workflow migration are published. Workflow source and default-branch drift are recorded, and referenced revisions are displayed. Full configuration drift coverage, a reviewed revision catalog, and broader adoption proposals remain open.
-- [ ] Phase 7 in progress. Verify migrations, mixed-version compatibility, security, dashboard behavior, and deployment instructions.
+- [ ] Phase 7 partial. Local build, compatibility, security, PostgreSQL and browser checks passed. Live VPS and GitHub App validation remain open.
 
 ## Starting point
 
@@ -73,3 +73,18 @@ A successful routing scan stores the observed workflow blob revision. A later sc
 2. Roll out the signed agent using [worker upgrades](upgrades.md). Review host metrics on a drained worker before opting into adaptive admission. Keep fixed mode for an older worker until its telemetry is available.
 3. Verify the five metric ranges, the maintenance preview, and durable reservations using a staging worker. On a disposable private repository, confirm that a source preview matches its protected default branch and an opened draft only changes the reviewed selector. Review the GitHub App grants before exercising the optional draft write path.
 4. Record remaining acceptance results in this checklist and the draft PR. Production AMD64/ARM64 timing, runtime filesystem and cache storage accounting, and cleanup/reboot exercises still require live infrastructure.
+
+## Validation checkpoint
+
+- `pnpm test` with a disposable PostgreSQL 18 instance passed 228 tests in 36 suites. Coverage includes heartbeat ownership and compatibility, runtime fencing and reservations, resource floors, inactive swap, reboot event deduplication, private trust, and draft migration retries.
+- `pnpm test:e2e` with system Chromium and real PostgreSQL passed six browser tests. The server-management test also passed after adding assertions for host memory, inactive swap, admission policy access and the maintenance preview.
+- `pnpm build`, lint, formatting, and `pnpm db:check` passed. App builds ran their TypeScript checks. A clean migration replay applied all 11 existing migrations, a second run had no pending migrations, and `pnpm db:drift` matched the schema.
+- Thirty local Linux host samples had a median collection time of 1.75 ms and a maximum serialized sample of 570 bytes. This measures file collection and serialization size on the development host. It excludes heartbeat network latency and production scheduler throughput.
+
+## Remaining acceptance work
+
+- [ ] Measure live AMD64 and ARM64 capacity, pressure handling, reboot recovery and provisioning latency on disposable or staging workers.
+- [ ] Build rootless runtime and cache disk accounting, safe cleanup policy, and additional placement strategies and recommendations.
+- [ ] Expand scanner dependency traversal, reviewed reusable workflow upgrades and coverage for drift beyond source revisions and the default branch.
+- [ ] Exercise a draft migration using the intended GitHub App installation on a disposable protected private repository.
+- [ ] Review the draft changes and production acceptance results before any merge.
