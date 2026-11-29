@@ -8,8 +8,8 @@ This checklist tracks phased delivery. The first commit records the starting poi
 - [x] Phase 3. Enforce worker-specific infrastructure floors and CI ceilings, with opt-in adaptive admission and capacity wait reasons. Additional placement scoring and recommendations remain open.
 - [ ] Phase 4 partial. Host alerts, reboot observation, and managed runner maintenance preview are published. Runtime disk accounting, cleanup policy, and live reboot validation remain open.
 - [x] Phase 5. Inspect bounded repository metadata and workflows, report stack evidence, recommend profiles, and show self-hosted readiness. Dependency traversal and deep technology detection remain open.
-- [ ] Phase 6 in progress. Add reviewed migration proposals, policy templates, drift, and repository activity.
-- [ ] Phase 7. Verify migrations, mixed-version compatibility, security, dashboard behavior, and deployment instructions.
+- [ ] Phase 6 partial. Private policy templates and one-selector draft workflow migration are published. Full drift history, workflow revision guidance, and broader adoption proposals remain open.
+- [ ] Phase 7 in progress. Verify migrations, mixed-version compatibility, security, dashboard behavior, and deployment instructions.
 
 ## Starting point
 
@@ -56,3 +56,11 @@ Open a repository’s **Onboarding** tab. The report inspects its default branch
 Per-job results show YAML locations, compatibility findings, approved profile candidates, architecture, allocations, and workers with verified images that match current placement rules. The checklist combines installation access, trust, visibility, CI enablement, reviewed routing and worker availability. Guarded selectors use the existing recognized routing patterns and observed synchronized variables. The live scheduler remains the authority for admission, dynamic capacity, and policy. Public self-hosted execution stays subject to current security restrictions.
 
 The focused scanner and routing suites passed 22 tests, including unsafe Playwright installation, malformed steps, and the distinction between a database client and infrastructure. Unresolved expressions, third-party composite or reusable definitions, vendored or nested manifests, and scanning beyond the request bounds still require review.
+
+## Reviewed policy and workflow changes
+
+The **Onboarding** tab can preview standard Node.js, monorepo, browser, and lightweight profiles for eligible private repositories. The template changes reviewed scheduling and routing preferences. The existing trust and enablement values are preserved. Apply requires recent administrator authentication and rejects a stale policy preview.
+
+The **Reviewed runner migration** panel previews a one-line diff for a supported literal GitHub-hosted Linux job. It preserves existing triggers, permissions, test commands and dependencies. The new selector falls back to the original hosted runner unless the event is a push to the protected default branch and the recognized routing flag is set. Unsupported events, anchored or architecture-specific selections, and additional infrastructure require independent review. The preview can be copied without GitHub write permissions.
+
+Opening a draft requires recent administrator authentication, explicit confirmation, an unchanged base and preview, and the installed GitHub App's **Contents: write**, **Workflows: write**, and **Pull requests: write**. The API verifies immutable repository identity and branch protection before proposing a change. The branch name derives from the reviewed change, and a retry verifies the existing commit before opening or returning its pull request. A mocked GitHub test covers an interrupted branch, duplicate drafts, and unrelated file changes. A real migration draft on a disposable repository and broader workflow adoption remain pending.

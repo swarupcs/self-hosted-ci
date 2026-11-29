@@ -539,6 +539,167 @@ export function RepositoryRouting({
   );
 }
 
+type TemplatePreview = {
+  before: Record<string, unknown>;
+  after: Record<string, unknown>;
+  fingerprint: string;
+};
+
+function PolicyTemplate({ id }: { id: string }) {
+  const [template, setTemplate] = useState("node");
+  const [preview, setPreview] = useState<TemplatePreview | null>(null);
+  const [busy, setBusy] = useState(false);
+  const path = `repositories/${id}/policy-template`;
+  const load = async () => {
+    setBusy(true);
+    try {
+      setPreview(await request(`${path}/preview`, "POST", { template }));
+    } catch (error) {
+      toast.error(
+        error instanceof Error ? error.message : "Template preview failed",
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <details className="panel">
+      <summary>Repository policy templates</summary>
+      <label>
+        Template{" "}
+        <select
+          value={template}
+          onChange={(e) => {
+            setTemplate(e.target.value);
+            setPreview(null);
+          }}
+          disabled={busy}
+        >
+          <option value="node">Standard Node.js</option>
+          <option value="monorepo">Monorepo</option>
+          <option value="playwright">Browser tests</option>
+          <option value="light">Lightweight</option>
+        </select>
+      </label>
+      <button onClick={() => void load()} disabled={busy}>
+        Preview policy
+      </button>
+      {preview && (
+        <>
+          <KeyValues
+            entries={Object.keys(preview.after)
+              .filter(
+                (key) =>
+                  JSON.stringify(preview.before[key]) !==
+                  JSON.stringify(preview.after[key]),
+              )
+              .map((key) => [
+                key,
+                `${preview.before[key] ?? "Default"} → ${preview.after[key]}`,
+              ])}
+          />
+          <Confirm
+            label="Apply reviewed policy"
+            detail="Apply the displayed profile, scheduling, and routing preferences. Existing trust and enablement are preserved."
+            run={async () => {
+              await request(path, "POST", {
+                template,
+                fingerprint: preview.fingerprint,
+              });
+              setPreview(null);
+            }}
+          />
+        </>
+      )}
+    </details>
+  );
+}
+
+type MigrationPreview = {
+  path: string;
+  line: number;
+  before: string;
+  after: string;
+  fingerprint: string;
+};
+
+function WorkflowMigration({
+  id,
+  workflowId,
+  job,
+  profile,
+}: {
+  id: string;
+  workflowId: number;
+  job: string;
+  profile: string;
+}) {
+  const [preview, setPreview] = useState<MigrationPreview | null>(null);
+  const [draft, setDraft] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const input = { workflowId, job, profile };
+  const path = `repositories/${id}/workflow-migration`;
+  const load = async () => {
+    setBusy(true);
+    setPreview(null);
+    setDraft(null);
+    try {
+      setPreview(await request(`${path}/preview`, "POST", input));
+    } catch (error) {
+      toast.error(
+        error instanceof Error ? error.message : "Migration preview failed",
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+  const diff = preview
+    ? `--- a/${preview.path}\n+++ b/${preview.path}\n@@ -${preview.line},1 +${preview.line},1 @@\n-${preview.before}\n+${preview.after}\n`
+    : "";
+  return (
+    <details>
+      <summary>Reviewed runner migration</summary>
+      <button disabled={busy} onClick={() => void load()}>
+        Preview workflow change
+      </button>
+      {preview && (
+        <>
+          <pre>{diff}</pre>
+          <button
+            onClick={() =>
+              void navigator.clipboard.writeText(diff).then(
+                () => toast.success("Diff copied"),
+                () => toast.error("Clipboard access unavailable"),
+              )
+            }
+          >
+            Copy diff
+          </button>
+          <Confirm
+            label="Open draft migration PR"
+            detail="Open a draft on a dedicated branch using the reviewed selector change."
+            run={async () => {
+              const result = await request(`${path}/draft`, "POST", {
+                ...input,
+                confirmed: true,
+                fingerprint: preview.fingerprint,
+              });
+              setDraft(result.url);
+            }}
+          />
+        </>
+      )}
+      {draft && (
+        <p>
+          <a href={draft} target="_blank" rel="noreferrer">
+            Open migration PR on GitHub
+          </a>
+        </p>
+      )}
+    </details>
+  );
+}
+
 function Onboarding({ id }: { id: string }) {
   const q = useQuery({
     queryKey: ["onboarding", id],
@@ -554,6 +715,7 @@ function Onboarding({ id }: { id: string }) {
       <p>
         <Badge value={d.status} /> {d.notice}
       </p>
+      {d.canUsePrivateTools && <PolicyTemplate id={id} />}
       {d.readiness && (
         <>
           <h3>Self-hosted readiness</h3>
@@ -649,6 +811,18 @@ function Onboarding({ id }: { id: string }) {
                     {j.profileName && (
                       <p>Profile to review · {j.profileName}</p>
                     )}
+                    {d.canUsePrivateTools &&
+                      d.trusted &&
+                      w.state === "active" &&
+                      j.migrationFallback &&
+                      j.profiles?.length > 0 && (
+                        <WorkflowMigration
+                          id={id}
+                          workflowId={w.workflowId}
+                          job={j.name}
+                          profile={j.profileName}
+                        />
+                      )}
                     {!!j.profiles?.length && (
                       <ul>
                         {j.profiles.map(

@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import express from "express";
 import { z } from "zod";
 import { and, eq, inArray, notInArray, sql } from "drizzle-orm";
@@ -35,6 +35,52 @@ import {
 import { recentAuth } from "./auth.js";
 import { inspectRepositoryStack } from "../repository-stack.js";
 import { readSettings, workerHealth } from "../scheduler.js";
+import {
+  migrationPreview,
+  publishMigrationDraft,
+} from "../workflow-migration.js";
+
+const templateId = z.enum(["node", "monorepo", "playwright", "light"]);
+const policyTemplates = {
+  node: { maximum: 1, priority: "normal", provisionRetries: 2 },
+  monorepo: { maximum: 1, priority: "normal", provisionRetries: 2 },
+  playwright: { maximum: 1, priority: "normal", provisionRetries: 2 },
+  light: { maximum: 1, priority: "low", provisionRetries: 1 },
+} as const;
+const templateInput = z.strictObject({ template: templateId });
+const migrationInput = z.strictObject({
+  workflowId: z.number().int().positive(),
+  job: z.string().regex(/^[a-zA-Z_][a-zA-Z0-9_-]{0,99}$/),
+  profile: z.string().regex(/^[a-z][a-z0-9-]{0,23}$/),
+});
+
+function templateProposal(
+  repo: {
+    id: number;
+    eligible: boolean;
+    metadata: Record<string, unknown>;
+    policy: unknown;
+  },
+  template: z.infer<typeof templateId>,
+) {
+  if (!repo.eligible || observedVisibility(repo) !== "private")
+    throw conflict("Templates apply to eligible private repositories");
+  const before = policySchema.safeParse(repo.policy);
+  if (!before.success)
+    throw conflict(
+      "Review the existing repository policy before applying a template",
+    );
+  const after = policySchema.parse({
+    ...before.data,
+    ...policyTemplates[template],
+    profile: template,
+    runnerRouting: "self-hosted",
+  });
+  const fingerprint = createHash("sha256")
+    .update(JSON.stringify([before.data, after]))
+    .digest("hex");
+  return { before: before.data, after, fingerprint };
+}
 
 async function applyPolicy(
   c: PoolClient,
@@ -170,6 +216,158 @@ export function repositories(
 ): express.Router {
   const router = express.Router();
   const recent = recentAuth(env);
+  router.post("/repositories/:id/policy-template/preview", async (req, res) => {
+    const id = z.coerce.number().int().positive().parse(req.params.id);
+    const { template } = templateInput.parse(req.body);
+    const {
+      rows: [repo],
+    } = await db.pool.query(
+      "SELECT id,eligible,metadata,policy FROM repositories WHERE id=$1",
+      [id],
+    );
+    if (!repo) throw notFound("Unknown repository");
+    res.json(templateProposal(repo, template));
+  });
+  router.post("/repositories/:id/policy-template", recent, async (req, res) => {
+    const id = z.coerce.number().int().positive().parse(req.params.id);
+    const input = templateInput
+      .extend({ fingerprint: z.string().regex(/^[a-f0-9]{64}$/) })
+      .parse(req.body);
+    await transaction(db, async (c) => {
+      await lockRepositoryPolicy(c);
+      const {
+        rows: [repo],
+      } = await c.query(
+        "SELECT id,eligible,metadata,policy FROM repositories WHERE id=$1 FOR UPDATE",
+        [id],
+      );
+      if (!repo) throw notFound("Unknown repository");
+      const proposal = templateProposal(repo, input.template);
+      if (proposal.fingerprint !== input.fingerprint)
+        throw conflict(
+          "Repository policy changed. Refresh the template preview.",
+        );
+      await applyPolicy(c, id, proposal.after, res.locals.session.userId, {
+        runnerRouting: proposal.after.runnerRouting,
+      });
+    });
+    res.json({ ok: true });
+  });
+
+  async function migrationTarget(
+    access: Pick<PoolClient, "query">,
+    id: number,
+    input: z.infer<typeof migrationInput>,
+    lock = false,
+  ) {
+    if (!sync) throw conflict("GitHub App is not configured");
+    const {
+      rows: [row],
+    } = await access.query(
+      `SELECT r.*,w.path,w.state AS workflow_state FROM repositories r
+      JOIN workflows w ON w.repo_id=r.id WHERE r.id=$1 AND w.id=$2${lock ? " FOR SHARE OF r,w" : ""}`,
+      [id, input.workflowId],
+    );
+    if (!row) throw notFound("Unknown repository workflow");
+    const policy = policySchema.safeParse(row.policy).data;
+    const branch = row.metadata?.default_branch;
+    if (
+      !row.eligible ||
+      row.metadata?.installed !== true ||
+      row.metadata?.visibilityPending ||
+      observedVisibility(row) !== "private" ||
+      !policy?.trusted ||
+      !policy.branches.includes(branch) ||
+      !policy.events.includes("push") ||
+      row.workflow_state !== "active"
+    )
+      throw conflict(
+        "An eligible, trusted private repository with an active workflow and approved default-branch pushes is required",
+      );
+    const profile = (
+      await access.query(
+        "SELECT architecture FROM runner_profiles WHERE name=$1 AND approved",
+        [input.profile],
+      )
+    ).rows;
+    if (
+      (policy.profile && policy.profile !== input.profile) ||
+      !profile.some((item) => policy.architectures.includes(item.architecture))
+    )
+      throw conflict(
+        "An approved profile matching repository architecture and policy is required",
+      );
+    return {
+      ...input,
+      branch,
+      instance: sync.github.c.instance?.name ?? "personal-ci",
+      repoId: id,
+      repo: row.name,
+      path: row.path,
+    };
+  }
+  router.post(
+    "/repositories/:id/workflow-migration/preview",
+    async (req, res) => {
+      const input = migrationInput.parse(req.body);
+      const id = z.coerce.number().int().positive().parse(req.params.id);
+      const target = await migrationTarget(db.pool, id, input);
+      const { fingerprint, baseSha, before, after, line, variable } =
+        await migrationPreview(sync!.github, target);
+      res.json({
+        fingerprint,
+        baseSha,
+        path: target.path,
+        before,
+        after,
+        line,
+        variable,
+      });
+    },
+  );
+  router.post(
+    "/repositories/:id/workflow-migration/draft",
+    recent,
+    async (req, res) => {
+      const { fingerprint, confirmed, ...input } = migrationInput
+        .extend({
+          fingerprint: z.string().regex(/^[a-f0-9]{64}$/),
+          confirmed: z.literal(true),
+        })
+        .parse(req.body);
+      const id = z.coerce.number().int().positive().parse(req.params.id);
+      const result = await transaction(db, async (c) => {
+        await c.query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))", [
+          "workflow-routing-draft:" + id + ":" + input.workflowId,
+        ]);
+        const target = await migrationTarget(c, id, input, true);
+        const preview = await migrationPreview(sync!.github, target);
+        if (preview.fingerprint !== fingerprint || !confirmed)
+          throw conflict(
+            "The workflow or default-branch head changed. Refresh the migration preview.",
+          );
+        const draft = await publishMigrationDraft(
+          sync!.github,
+          target,
+          preview,
+        );
+        await audit(
+          c,
+          res.locals.session.userId,
+          "repository.workflow-migration.draft",
+          String(id),
+          {
+            workflowId: input.workflowId,
+            job: input.job,
+            number: draft.number,
+            existing: draft.existing,
+          },
+        );
+        return draft;
+      });
+      res.json(result);
+    },
+  );
   router.patch("/repositories/:id/policy", recent, async (req, res) => {
     const id = z.coerce.number().int().positive().parse(req.params.id),
       p = policySchema.parse(req.body);
@@ -679,6 +877,7 @@ export function repositories(
           path: w.path,
           state: w.state,
           editUrl: `${repo.metadata?.html_url ?? ""}/edit/${repo.metadata?.default_branch ?? "main"}/${w.path}`,
+          workflowId: Number(w.id),
           ...inspection,
           jobs,
         });
@@ -718,6 +917,7 @@ export function repositories(
       trusted: !!repo.policy?.trusted,
       actionsEnabled: workflows.length > 0,
       workflows: reports,
+      canUsePrivateTools: repo.eligible && access && admittedVisibility,
       stack,
       readiness: [
         {

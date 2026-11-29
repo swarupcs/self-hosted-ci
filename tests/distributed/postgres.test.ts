@@ -374,6 +374,61 @@ describe.skipIf(!url)(
       await new Scheduler(db, fake, cipher(key)).tick();
       expect(calls).toBe(1);
     });
+    it("previews private policy templates and preserves approval semantics", async () => {
+      await db.pool.query(
+        "INSERT INTO repositories(id,name,eligible,policy,metadata) VALUES(55,'template-repo',true,$1,$2)",
+        [
+          {
+            trusted: false,
+            enabled: false,
+            branches: ["main"],
+            events: ["push"],
+          },
+          { private: true, installed: true, default_branch: "main" },
+        ],
+      );
+      const apply = (path: string, data: object) =>
+        request(app)
+          .post(`/api/v1/repositories/55/policy-template${path}`)
+          .set("Cookie", cookie)
+          .set("Origin", env.WEB_ORIGINS)
+          .set("X-CSRF-Token", csrf)
+          .send(data);
+      const preview = await apply("/preview", { template: "light" });
+      expect(preview.status).toBe(200);
+      expect(preview.body.after).toMatchObject({
+        trusted: false,
+        enabled: false,
+        profile: "light",
+        runnerRouting: "self-hosted",
+        priority: "low",
+      });
+      expect(
+        (await apply("", { template: "light", fingerprint: "a".repeat(64) }))
+          .status,
+      ).toBe(409);
+      expect(
+        (
+          await apply("", {
+            template: "light",
+            fingerprint: preview.body.fingerprint,
+          })
+        ).status,
+      ).toBe(200);
+      const {
+        rows: [{ policy }],
+      } = await db.pool.query("SELECT policy FROM repositories WHERE id=55");
+      expect(policy).toMatchObject({
+        profile: "light",
+        trusted: false,
+        enabled: false,
+        runnerRouting: "self-hosted",
+      });
+      await db.pool.query(
+        "DELETE FROM repository_trust_history WHERE repo_id=55",
+      );
+      await db.pool.query("DELETE FROM repositories WHERE id=55");
+    });
     it("does not terminate an unrelated actual job when the intended job completes", async () => {
       const fake = {
           runners: async () => [],

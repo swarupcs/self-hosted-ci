@@ -65,6 +65,30 @@ const routes: [method: string, path: string, auth: Auth, summary: string][] = [
     "Workflow onboarding report",
   ],
   [
+    "post",
+    "/api/v1/repositories/{id}/policy-template/preview",
+    "session",
+    "Preview a repository policy template",
+  ],
+  [
+    "post",
+    "/api/v1/repositories/{id}/policy-template",
+    "session+recent",
+    "Apply a reviewed repository policy template",
+  ],
+  [
+    "post",
+    "/api/v1/repositories/{id}/workflow-migration/preview",
+    "session",
+    "Preview a guarded workflow selector",
+  ],
+  [
+    "post",
+    "/api/v1/repositories/{id}/workflow-migration/draft",
+    "session+recent",
+    "Open a draft with the reviewed workflow change",
+  ],
+  [
     "patch",
     "/api/v1/repositories/{id}/policy",
     "session",
