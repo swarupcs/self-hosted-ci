@@ -48,12 +48,14 @@ cleanup() {
     # before removing the guard. The runner preflight proved CI was empty.
     if [[ ! -f /etc/systemd/system/self-hosted-ci-network-recover.service ]] &&
       nft list table inet self_hosted_ci_quarantine >/dev/null 2>&1; then
-      bash "$install_root/scripts/setup-security.sh" &&
+      if bash "$install_root/scripts/setup-security.sh"; then
         nft delete table inet self_hosted_ci_quarantine || true
+      fi
     fi
     # Leave the agent and timer stopped for a deliberate rollback check.
-    systemctl restart self-hosted-ci-network.service &&
+    if systemctl restart self-hosted-ci-network.service; then
       systemctl start self-hosted-ci-runtime.service || true
+    fi
     echo "Previous worker release retained or restored. Inspect CI logs before resuming. Backup: $backup" >&2
   fi
   if [[ -d "$stage" ]]; then rm -rf -- "$stage"; fi
