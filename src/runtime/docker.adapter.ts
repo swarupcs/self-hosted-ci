@@ -1,4 +1,5 @@
-import { isIP } from "node:net";
+import { statfsSync } from "node:fs";
+import { runtimeAttestation, RuntimeError } from "./readiness.js";
 import { execFile, spawn } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
@@ -34,49 +35,29 @@ export class Docker {
     }
   }
   async doctor() {
-    const info = JSON.parse(
-      await this.command(["info", "--format", "{{json .}}"]),
-    );
+    const { runnerDns, verifiedAt, checkedAt } = runtimeAttestation(this.host);
+    let info;
+    try {
+      info = JSON.parse(
+        await this.command(["info", "--format", "{{json .}}"], 5000),
+      );
+    } catch {
+      throw new RuntimeError("ROOTLESS_DOCKER_UNAVAILABLE");
+    }
     if (
       !info.SecurityOptions?.some((s: string) => s.includes("rootless")) ||
       info.CgroupVersion !== "2" ||
       info.CgroupDriver !== "systemd"
     )
-      throw new Error("Rootless Docker with systemd cgroup v2 is required");
-    // The installer records verification only after enforcement and network probes.
-    const { readFileSync, statSync, statfsSync } = await import("node:fs");
-    const path = "/etc/self-hosted-ci/runtime-verified.json";
-    const st = statSync(path);
-    if (!st.isFile() || st.uid !== 0 || (st.mode & 0o022) !== 0)
-      throw new Error(
-        "Runtime attestation must be root-owned and immutable to service users",
-      );
-    const attestation = JSON.parse(readFileSync(path, "utf8"));
-    const dns: unknown = attestation.runnerDns;
-    const boot = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
-    if (
-      Date.now() - st.mtimeMs > 120_000 ||
-      attestation.bootId !== boot ||
-      attestation.dockerHost !== this.host ||
-      !attestation.enforcement ||
-      !attestation.network ||
-      !Array.isArray(dns) ||
-      dns.length < 1 ||
-      dns.length > 3 ||
-      !dns.every(
-        (entry: unknown) => typeof entry === "string" && isIP(entry) !== 0,
-      ) ||
-      !/^[a-f0-9]{64}$/.test(attestation.networkFingerprint ?? "")
-    )
-      throw new Error(
-        "Run sudo bash scripts/verify-runtime.sh after each reboot or network change",
-      );
+      throw new RuntimeError("ROOTLESS_DOCKER_UNSUPPORTED");
     const disk = statfsSync(info.DockerRootDir);
     return {
       rootless: true,
       cgroupV2: true,
       verified: true,
-      runnerDns: dns as string[],
+      runnerDns,
+      verifiedAt,
+      checkedAt,
       diskGb: (Number(disk.bavail) * Number(disk.bsize)) / 1073741824,
     };
   }
@@ -229,6 +210,7 @@ export class Docker {
   async start(name: string, jit: string) {
     const row = await this.owned(name);
     if (row.running) throw new Error("Container already running");
+    await this.doctor();
     // Deliver the credential over stdin and confirm the owned container reached Running.
     const child = spawn(
       "docker",

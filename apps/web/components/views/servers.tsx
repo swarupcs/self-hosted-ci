@@ -655,6 +655,122 @@ function WorkerReadiness({
   );
 }
 
+const recoveryLabels: Record<string, string> = {
+  recovering: "Verification in progress",
+  backoff: "Waiting to retry verification",
+  exhausted: "Recovery failed. Administrator review required.",
+  recovered: "Recovered",
+};
+
+const recoveryReasons: Record<string, string> = {
+  NETWORK_FINGERPRINT_CHANGED: "The host network state changed.",
+  NETWORK_FINGERPRINT_FAILED: "The checker could not read the network state.",
+  VERIFICATION_RECORD_MISSING: "The runtime has no verification record.",
+  VERIFICATION_RECORD_INVALID: "The verification record is invalid.",
+  VERIFICATION_SCHEMA_UNSUPPORTED:
+    "The verification record needs to be regenerated.",
+  VERIFICATION_RECORD_EXPIRED: "The last fingerprint check is too old.",
+  VERIFICATION_IN_PROGRESS:
+    "The verification service holds the admission lock.",
+  ROOTLESS_DOCKER_UNAVAILABLE:
+    "The restricted runtime cannot reach rootless Docker.",
+  ROOTLESS_DOCKER_UNSUPPORTED:
+    "Rootless Docker with systemd cgroup v2 is required.",
+  RUNTIME_BROKER_UNAVAILABLE: "The agent cannot reach the broker.",
+  RUNTIME_SOCKET_PERMISSION_DENIED:
+    "The agent cannot access the restricted broker socket.",
+  RUNTIME_PROTOCOL_ERROR: "The broker returned an unexpected response.",
+  RUNTIME_OPERATION_REJECTED: "The broker rejected an operation.",
+  AGENT_RECONCILIATION_FAILED: "The agent has not reconciled local runners.",
+  ISOLATION_QUARANTINE_FAILED: "The CI egress guard could not be updated.",
+  RUNNER_CONTAINMENT_FAILED:
+    "The recovery service could not confirm that managed runners stopped.",
+  SECURITY_POLICY_FAILED: "The CI firewall policy could not be applied.",
+  SECURITY_VERIFICATION_FAILED:
+    "A full runtime or network isolation probe failed.",
+};
+
+function runtimeTime(epoch?: number | null) {
+  return epoch
+    ? new Date(epoch * 1000)
+        .toISOString()
+        .replace("T", " ")
+        .replace(".000Z", " UTC")
+    : null;
+}
+
+function RuntimeRecovery({
+  runtime,
+  verified,
+}: {
+  runtime: {
+    brokerResponsive: boolean;
+    issue?: string;
+    verifiedAt?: number;
+    checkedAt?: number;
+    recovery?: {
+      phase: string;
+      code: string;
+      attempt: number;
+      lastAttemptAt: number;
+      nextAttemptAt: number | null;
+      lastVerifiedAt: number | null;
+      lastCheckedAt: number | null;
+    };
+  };
+  verified: boolean;
+}) {
+  const recovery = runtime.recovery;
+  const code =
+    recovery && recovery.phase !== "recovered" ? recovery.code : runtime.issue;
+  return (
+    <section className="panel" aria-labelledby="runtime-recovery">
+      <h3 id="runtime-recovery">Runtime recovery</h3>
+      <KeyValues
+        entries={[
+          [
+            "Broker connection",
+            runtime.brokerResponsive ? "Responsive" : "Unavailable",
+          ],
+          [
+            "Runner admission",
+            verified ? "Security verification passed" : "Blocked",
+          ],
+          [
+            "Last full verification",
+            runtimeTime(runtime.verifiedAt ?? recovery?.lastVerifiedAt),
+          ],
+          [
+            "Last successful fingerprint check",
+            runtimeTime(runtime.checkedAt ?? recovery?.lastCheckedAt),
+          ],
+          [
+            "Recovery status",
+            recovery ? recoveryLabels[recovery.phase] : "No recovery reported",
+          ],
+          ["Last recovery attempt", runtimeTime(recovery?.lastAttemptAt)],
+          ["Attempt", recovery?.attempt],
+          ["Next eligible retry", runtimeTime(recovery?.nextAttemptAt)],
+        ]}
+      />
+      {code && (
+        <p>
+          {recoveryReasons[code]} <code>{code}</code>
+        </p>
+      )}
+      {recovery?.phase === "exhausted" && !verified && (
+        <p className="muted">
+          Review the worker journal and correct the failure. Retry on the worker
+          with{" "}
+          <code>
+            sudo systemctl start self-hosted-ci-network-recover.service
+          </code>
+          .
+        </p>
+      )}
+    </section>
+  );
+}
 export function ServerDetail({ id }: { id: string }) {
   const q = useQuery({
     queryKey: ["server", id],
@@ -832,6 +948,12 @@ export function ServerDetail({ id }: { id: string }) {
               {s.readiness && (
                 <WorkerReadiness id={id} readiness={s.readiness} />
               )}
+              {cap.runtimeStatus && (
+                <RuntimeRecovery
+                  runtime={cap.runtimeStatus}
+                  verified={cap.verified}
+                />
+              )}
               <KeyValues
                 entries={[
                   [
@@ -887,7 +1009,7 @@ export function ServerDetail({ id }: { id: string }) {
                       ],
                     ]}
                   />
-                  {!cap.verified && (
+                  {!cap.verified && !cap.runtimeStatus && (
                     <p className="muted">
                       Review the affected inputs on the worker. After draining
                       CI work, reverify with{" "}

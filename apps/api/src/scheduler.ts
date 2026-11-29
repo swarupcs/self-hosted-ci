@@ -66,8 +66,11 @@ export function workerHealth(worker: WorkerReport, offlineSeconds: number) {
   if (!freshHeartbeat(worker, offlineSeconds, now))
     issues.push("No recent heartbeat");
   if (!report.success) issues.push("No valid capability report");
-  else if (!report.data.verified)
-    issues.push("Runtime or security isolation verification failed");
+  else {
+    const recovery = report.data.runtimeStatus?.recovery;
+    if (!report.data.verified || (recovery && recovery.phase !== "recovered"))
+      issues.push("Runtime or security isolation verification failed");
+  }
   if (
     !worker.credential_expires_at ||
     !(new Date(worker.credential_expires_at).getTime() > now)
@@ -163,7 +166,10 @@ export class Scheduler {
         name: s.name,
         state: s.state,
         priority: s.priority ?? 100,
-        healthy: this.healthy(s),
+        healthy:
+          this.healthy(s) &&
+          (!s.agent_state?.scheduling ||
+            s.agent_state.scheduling === "enabled"),
         architecture: s.capabilities?.architecture ?? null,
         load: s.reserved / (cfg.success ? cfg.data.maximum : 1),
       };
@@ -257,13 +263,7 @@ export class Scheduler {
               cap.images.some((i) => i.verified && i.image === p.image),
           );
           if (!p) continue;
-          const outcome = await this.reserve(
-            job,
-            policy.maximum,
-            server,
-            cap,
-            p,
-          );
+          const outcome = await this.reserve(job, policy.maximum, server, p);
           if (typeof outcome === "string") {
             last = `${server.name}: ${outcome}`;
             continue;
@@ -304,17 +304,10 @@ export class Scheduler {
     job: Row,
     repoMaximum: number,
     server: Row,
-    cap: ReturnType<typeof capabilitiesSchema.parse>,
     p: Row,
   ): Promise<
     { name: string; cpu: number; memoryMb: number; diskGb: number } | string
   > {
-    const name = `personal-ci-${job.repo_id}-${this.instance}-${cap.architecture}-${randomBytes(6).toString("hex")}`;
-    const request = {
-      cpu: cap.cpu <= 2 ? Math.min(p.cpu, 1.5) : p.cpu,
-      memoryMb: p.memory_mb,
-      diskGb: p.disk_gb,
-    };
     return transaction(this.db, async (c) => {
       const latest = readSettings(
         (
@@ -329,6 +322,17 @@ export class Scheduler {
         ])
       ).rows[0];
       if (latest.paused) return "Global scheduling was paused";
+      const health = workerHealth(s, this.offlineSeconds);
+      const cap = health.capabilities;
+      if (!cap || health.issues.length)
+        return "Worker runtime readiness changed before reservation";
+      if (s.agent_state?.scheduling && s.agent_state.scheduling !== "enabled")
+        return "Worker scheduling is paused or draining";
+      if (
+        cap.architecture !== p.architecture ||
+        !cap.images.some((image) => image.verified && image.image === p.image)
+      )
+        return "Worker image or architecture changed before reservation";
       if (!["active", "standby"].includes(s.state))
         return `Server is ${s.state}`;
       if (latest.mode === "single" && latest.activeServerId !== s.id) {
@@ -336,6 +340,12 @@ export class Scheduler {
           latest.failover.enabled && latest.failover.fallbackServerId === s.id;
         if (!fallback) return "Server is not the active execution server";
       }
+      const name = `personal-ci-${job.repo_id}-${this.instance}-${cap.architecture}-${randomBytes(6).toString("hex")}`;
+      const request = {
+        cpu: cap.cpu <= 2 ? Math.min(p.cpu, 1.5) : p.cpu,
+        memoryMb: p.memory_mb,
+        diskGb: p.disk_gb,
+      };
       const global = Number(
         (await c.query("SELECT count(*) FROM job_reservations")).rows[0].count,
       );

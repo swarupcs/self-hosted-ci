@@ -8,6 +8,8 @@ it("restricts container options and keeps credentials out of creation metadata",
     rootless: true,
     cgroupV2: true,
     verified: true,
+    verifiedAt: 123,
+    checkedAt: 124,
     runnerDns: ["9.9.9.9", "2620:fe::fe"],
   });
   const command = vi
@@ -92,4 +94,27 @@ it("rejects approved image references with anonymous Docker volumes", async () =
   const images = await docker.images();
   expect(images).toHaveLength(3);
   expect(images.every((image) => !image.verified)).toBe(true);
+});
+
+it("rejects starting a provisioned container after invalidation", async () => {
+  const docker = new Docker(config());
+  vi.spyOn(docker, "list").mockResolvedValue([
+    {
+      name: "personal-ci-1-personal-ci-amd64-abcdef123456",
+      id: "abcdef123456",
+      running: false,
+      exitCode: 0,
+      oom: false,
+      created: 0,
+    },
+  ]);
+  vi.spyOn(docker, "doctor").mockRejectedValue(
+    new Error("VERIFICATION_RECORD_MISSING"),
+  );
+  await expect(
+    docker.start(
+      "personal-ci-1-personal-ci-amd64-abcdef123456",
+      "test-only-jit",
+    ),
+  ).rejects.toThrow("VERIFICATION_RECORD_MISSING");
 });

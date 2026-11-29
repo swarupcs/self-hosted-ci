@@ -1,0 +1,10 @@
+[Unit]
+Description=Retry Self-Hosted CI network recovery
+After=self-hosted-ci-network.service
+ConditionPathExists=/etc/self-hosted-ci/runtime.env
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/self-hosted-ci/runtime.env
+ExecStart=/bin/bash /opt/self-hosted-ci/scripts/network-recovery.sh --retry
+TimeoutStartSec=300

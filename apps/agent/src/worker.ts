@@ -5,9 +5,11 @@ import {
   commandSchema,
   capabilitiesSchema,
   runtimeVerificationFailureSchema,
+  recoveryStatusSchema,
   fits,
   type Command,
 } from "@self-hosted-ci/shared";
+import { RuntimeError } from "@self-hosted-ci/engine/runtime/readiness";
 import { Broker } from "@self-hosted-ci/engine/runtime/broker.client";
 import { detectHardware } from "@self-hosted-ci/engine/hardware/hardware.service";
 import type { Config } from "@self-hosted-ci/engine/config/config.schema";
@@ -24,6 +26,15 @@ function runtimeVerificationFailure() {
     );
   } catch {
     // This record is diagnostic only. The broker still verifies the runtime.
+    return undefined;
+  }
+}
+
+function recoveryStatus() {
+  try {
+    const path = "/etc/self-hosted-ci/runtime-recovery.json";
+    return recoveryStatusSchema.parse(JSON.parse(readFileSync(path, "utf8")));
+  } catch {
     return undefined;
   }
 }
@@ -57,30 +68,56 @@ export class Worker {
       upgrade: upgrade ? JSON.parse(upgrade) : null,
     };
   }
-  async capabilities() {
-    const policy = await this.broker.call<{
-      profiles: Config["profiles"];
-      resources: Config["resources"];
-      maximum: number;
-    }>({ op: "policy" });
-    if (policy) {
-      this.c.profiles = policy.profiles;
-      this.c.resources = policy.resources;
-      this.c.scheduler.maximum = policy.maximum;
+  async capabilities(reconciled = true) {
+    const hardware = detectHardware(this.storage);
+    const recovery = recoveryStatus();
+    let brokerResponsive = false;
+    let verified = false;
+    let issue: RuntimeError["code"] | "AGENT_RECONCILIATION_FAILED" | undefined;
+    let verifiedAt: number | undefined;
+    let checkedAt: number | undefined;
+    let images: { image: string; verified: boolean }[] = [];
+    try {
+      const policy = await this.broker.call<{
+        profiles: Config["profiles"];
+        resources: Config["resources"];
+        maximum: number;
+      }>({ op: "policy" }, 5000);
+      brokerResponsive = true;
+      if (policy) {
+        this.c.profiles = policy.profiles;
+        this.c.resources = policy.resources;
+        this.c.scheduler.maximum = policy.maximum;
+      }
+      const proof = await this.broker.call<{
+        verified: boolean;
+        verifiedAt?: number;
+        checkedAt?: number;
+      }>({ op: "doctor" }, 6000);
+      ({ verified, verifiedAt, checkedAt } = proof);
+    } catch (error) {
+      issue =
+        error instanceof RuntimeError ? error.code : "RUNTIME_PROTOCOL_ERROR";
     }
-    const h = detectHardware(this.storage);
-    const doctor = await this.broker
-      .call<{ verified: boolean }>({ op: "doctor" })
-      .catch(() => ({ verified: false }));
-    const images = await this.broker
-      .call<{ image: string; verified: boolean }[]>({ op: "images" })
-      .catch(() => []);
-    const containers = await this.broker.list();
-    const unknown = containers.some(
-      (x) => !this.state.runners().some((r) => r.name === x.name),
-    );
+    if (brokerResponsive) {
+      try {
+        images = await this.broker.call({ op: "images" }, 5000);
+        const containers = await this.broker.list(5000);
+        const known = new Set(
+          this.state.runners().map((runner) => runner.name),
+        );
+        if (
+          containers.some((container) => !known.has(container.name)) ||
+          !reconciled
+        )
+          issue ??= "AGENT_RECONCILIATION_FAILED";
+      } catch (error) {
+        issue ??=
+          error instanceof RuntimeError ? error.code : "RUNTIME_PROTOCOL_ERROR";
+      }
+    }
     return capabilitiesSchema.parse({
-      ...h,
+      ...hardware,
       system: {
         os: os.type(),
         release: os.release(),
@@ -88,8 +125,15 @@ export class Worker {
         agentVersion,
         runtimeVersion: process.version,
       },
-      verified: doctor.verified && !unknown,
+      verified: verified === true && !issue && recovery?.phase !== "recovering",
       runtimeVerificationFailure: runtimeVerificationFailure(),
+      runtimeStatus: {
+        brokerResponsive,
+        issue,
+        verifiedAt,
+        checkedAt,
+        recovery,
+      },
       images,
     });
   }
@@ -101,8 +145,13 @@ export class Worker {
     })();
   }
   async reconcile() {
-    const rows = await this.broker.list();
-    for (const r of this.state.runners()) {
+    const rows = await this.broker.list(5000);
+    const runners = this.state.runners();
+    const known = new Set(runners.map((runner) => runner.name));
+    for (const row of rows)
+      if (!row.running && !known.has(row.name))
+        await this.broker.call({ op: "remove", name: row.name }, 6000);
+    for (const r of runners) {
       const container = rows.find((x) => x.name === r.name);
       if (!container?.running || Date.now() > r.deadline) {
         await this.cleanup(r.name);
@@ -174,7 +223,7 @@ export class Worker {
     try {
       await this.perform(command);
       this.state.finish(command.id, true);
-    } catch {
+    } catch (error) {
       const p = command.payload;
       if (p.type === "PROVISION_RUNNER") {
         // Cleanup must be confirmed before a failure is reported as releasing capacity.
@@ -182,7 +231,11 @@ export class Worker {
         this.state.db.prepare("DELETE FROM runners WHERE name=?").run(p.name);
         this.state.event({ name: p.name, type: "runner.destroyed" });
       }
-      this.state.finish(command.id, false);
+      this.state.finish(
+        command.id,
+        false,
+        error instanceof RuntimeError ? error.code : undefined,
+      );
     }
   }
   async perform(command: Command) {

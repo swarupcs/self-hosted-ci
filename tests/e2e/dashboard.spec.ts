@@ -115,6 +115,20 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
         linux: true,
         cgroupV2: true,
         verified,
+        runtimeStatus: verified
+          ? undefined
+          : {
+              brokerResponsive: true,
+              recovery: {
+                phase: "exhausted",
+                code: "SECURITY_VERIFICATION_FAILED",
+                attempt: 5,
+                lastAttemptAt: 1800000000,
+                nextAttemptAt: null,
+                lastVerifiedAt: 1799999000,
+                lastCheckedAt: 1799999900,
+              },
+            },
         runtimeVerificationFailure: verified
           ? undefined
           : {
@@ -206,6 +220,13 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
     ).toBeVisible();
     await expect(
       page.getByText("Runtime and isolation verified"),
+    ).toBeVisible();
+    const recovery = page.getByRole("region", { name: "Runtime recovery" });
+    await expect(
+      recovery.getByText("Recovery failed. Administrator review required."),
+    ).toBeVisible();
+    await expect(
+      recovery.getByText("SECURITY_VERIFICATION_FAILED", { exact: true }),
     ).toBeVisible();
     await expect(
       page.getByText("Last network verification invalidation"),

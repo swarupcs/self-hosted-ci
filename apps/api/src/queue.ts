@@ -81,6 +81,7 @@ export type ClaimedCommand = {
 export async function claimCommands(
   c: PoolClient,
   server: { id: string; generation: number; state: string },
+  allowProvision: boolean,
 ) {
   return (
     await c.query<ClaimedCommand>(
@@ -88,12 +89,12 @@ export async function claimCommands(
        WHERE id IN (
          SELECT id FROM agent_commands
          WHERE server_id=$1 AND generation=$2 AND state IN ('pending','delivered')
-           AND (type!='PROVISION_RUNNER' OR $3 IN ('active','standby'))
+           AND (type!='PROVISION_RUNNER' OR ($4 AND $3 IN ('active','standby')))
            AND expires_at>now() AND attempts<20
            AND (last_delivery IS NULL OR last_delivery<now()-interval '15 seconds')
          ORDER BY sequence LIMIT 10 FOR UPDATE SKIP LOCKED)
        RETURNING id,generation,payload,expires_at`,
-      [server.id, server.generation, server.state],
+      [server.id, server.generation, server.state, allowProvision],
     )
   ).rows;
 }

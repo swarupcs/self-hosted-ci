@@ -286,6 +286,19 @@ describe.skipIf(!url)(
         changedInputs: ["firewall", "dns"],
         unreadableInputs: ["routes"],
       };
+      const runtimeStatus = {
+        brokerResponsive: true,
+        issue: "VERIFICATION_RECORD_MISSING",
+        recovery: {
+          phase: "backoff",
+          code: "SECURITY_POLICY_FAILED",
+          attempt: 1,
+          lastAttemptAt: 1000,
+          nextAttemptAt: 1030,
+          lastVerifiedAt: 900,
+          lastCheckedAt: 970,
+        },
+      };
       const report = (failure: unknown) =>
         request(app)
           .post("/api/v1/agent/heartbeat")
@@ -296,16 +309,20 @@ describe.skipIf(!url)(
               ...capabilities("arm64"),
               verified: false,
               runtimeVerificationFailure: failure,
+              runtimeStatus,
             },
             events: [],
             runners: [],
           });
       try {
-        expect((await report(runtimeVerificationFailure)).status).toBe(200);
+        const response = await report(runtimeVerificationFailure);
+        expect(response.status).toBe(200);
+        expect(response.body.runtimeRecoverySupported).toBe(true);
         const detail = await get("/api/v1/servers/" + server.id);
         expect(detail.body.capabilities).toMatchObject({
           verified: false,
           runtimeVerificationFailure,
+          runtimeStatus,
         });
         expect(
           (
