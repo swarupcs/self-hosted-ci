@@ -462,14 +462,17 @@ function workflowRevisionChanges(
       }
     }
   }
+  const branchChange =
+    from?.defaultBranch &&
+    to?.defaultBranch &&
+    from.defaultBranch !== to.defaultBranch
+      ? { before: from.defaultBranch, after: to.defaultBranch }
+      : undefined;
   return {
     workflowIds,
     ...(revisions.length ? { revisions } : {}),
     ...(categories.length ? { categories } : {}),
-    defaultBranch: Boolean(
-      from?.defaultBranch &&
-      to?.defaultBranch &&
-      from.defaultBranch !== to.defaultBranch,
-    ),
+    defaultBranch: Boolean(branchChange),
+    ...(branchChange ? { branchChange } : {}),
   };
 }

@@ -493,6 +493,7 @@ describe.skipIf(!url)(
           detail: {
             target: "1",
             defaultBranch: true,
+            branchChange: { before: "main", after: "trunk" },
             workflowIds: [42],
             revisions: [
               { workflowId: 42, before: "a".repeat(40), after: "b".repeat(40) },

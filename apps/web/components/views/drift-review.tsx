@@ -13,6 +13,7 @@ type Item = {
   detail: {
     categories?: { workflowId: number; changed: string[] }[];
     defaultBranch?: boolean;
+    branchChange?: { before: string; after: string };
     revisions?: { workflowId: number; before: string; after: string }[];
   };
   review: { state: string; assignee: string | null } | null;
@@ -106,7 +107,18 @@ export function DriftInbox() {
               "Unassigned"}{" "}
             · {timeAgo(item.observedAt)}
           </p>
-          {item.detail.defaultBranch && <p>Default branch changed</p>}
+          {item.detail.defaultBranch && (
+            <p>
+              Default branch changed
+              {item.detail.branchChange && (
+                <>
+                  {" "}
+                  · {item.detail.branchChange.before} →{" "}
+                  {item.detail.branchChange.after}
+                </>
+              )}
+            </p>
+          )}
           {item.detail.categories?.map((change) => (
             <p key={change.workflowId}>
               Workflow {change.workflowId} · {change.changed.join(", ")}

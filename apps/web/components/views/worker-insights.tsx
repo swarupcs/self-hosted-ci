@@ -49,7 +49,11 @@ const summary = (value: Forecast, unit: string) => {
           "insufficient-data": "Insufficient recent history",
           projected: "Unavailable",
         }[value.state];
-  return `${state} · floor or ceiling ${value.limit} ${unit} · ${value.samples} hourly samples`;
+  const latest =
+    value.latest === null
+      ? "No measurement"
+      : `Last measured ${value.latest.toFixed(1)} ${unit}`;
+  return `${state} · ${latest} · limit ${value.limit} ${unit} · ${value.samples} hourly samples`;
 };
 
 export function WorkerInsights() {

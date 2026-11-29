@@ -113,7 +113,7 @@ export function pressureRecovery(
   };
 }
 
-export function workerInsights(db: DB) {
+export function workerInsights(db: DB): express.Router {
   const router = express.Router();
   router.get("/scheduling/worker-insights", async (_req, res) => {
     const now = new Date();

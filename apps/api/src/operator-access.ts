@@ -37,7 +37,7 @@ export function operatorAccess(
   sync: GitHubSync | undefined,
   secure: boolean,
   origins: string[],
-) {
+): express.Router {
   const routes = express.Router();
   const cookie = operatorCookie(secure);
   routes.use(async (req, res, next) => {
@@ -198,7 +198,10 @@ export function operatorAccess(
   return routes;
 }
 
-export function operatorAdministration(db: DB, env: Environment) {
+export function operatorAdministration(
+  db: DB,
+  env: Environment,
+): express.Router {
   const routes = express.Router();
   routes.get("/operator-accounts", async (_req, res) => {
     const { rows } = await db.pool.query(

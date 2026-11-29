@@ -57,7 +57,11 @@ export function exactWorkflowDiff(path: string, before: string, after: string) {
   );
 }
 
-export function driftReview(db: DB, env: Environment, sync?: GitHubSync) {
+export function driftReview(
+  db: DB,
+  env: Environment,
+  sync?: GitHubSync,
+): express.Router {
   const routes = express.Router();
   routes.get("/workflow-drift", async (_req, res) => {
     const [events, reviewers] = await Promise.all([
@@ -65,7 +69,8 @@ export function driftReview(db: DB, env: Environment, sync?: GitHubSync) {
         .query(`SELECT a.id::text, a.created_at AS "observedAt",r.name AS repository,a.detail,c.value AS review
         FROM audit_logs a LEFT JOIN repositories r ON r.id::text=a.target
         LEFT JOIN system_settings c ON c.key='workflow-drift-review:' || a.id::text
-        WHERE a.action='repository.workflow-drift' ORDER BY a.created_at DESC,a.id DESC LIMIT 100`),
+        WHERE a.action='repository.workflow-drift'
+        ORDER BY (coalesce(c.value->>'state','open') IN ('open','in-review')) DESC,a.created_at DESC,a.id DESC LIMIT 100`),
       db.pool.query("SELECT id,email FROM users ORDER BY email LIMIT 100"),
     ]);
     res.json({ items: events.rows, reviewers: reviewers.rows });

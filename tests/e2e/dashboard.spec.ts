@@ -630,16 +630,14 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
     await db.pool
       .query(`INSERT INTO jobs(id,repo_id,run_id,attempt,status,conclusion,labels,metadata)
       VALUES(911,91,910,1,'completed','failure','[]','{"name":"operator check"}')`);
-    await page
-      .context()
-      .addCookies([
-        {
-          name: "ci_operator_session",
-          value: token,
-          url: "http://localhost:4015",
-          httpOnly: true,
-        },
-      ]);
+    await page.context().addCookies([
+      {
+        name: "ci_operator_session",
+        value: token,
+        url: "http://localhost:4015",
+        httpOnly: true,
+      },
+    ]);
     await page.goto("/settings");
     await expect(
       page.getByRole("heading", { name: "Repository CI" }),

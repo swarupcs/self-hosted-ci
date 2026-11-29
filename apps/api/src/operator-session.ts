@@ -1,7 +1,8 @@
 import type { Response } from "express";
-import type { DB } from "@self-hosted-ci/database";
+import { transaction, type DB } from "@self-hosted-ci/database";
 import type { Environment } from "./config.js";
 import { hash, token } from "./crypto.js";
+import { audit } from "./queue.js";
 
 export const operatorCookie = (secure: boolean) =>
   secure ? "__Host-ci_operator_session" : "ci_operator_session";
@@ -26,12 +27,19 @@ export async function issueOperatorSession(
     return false;
   const value = token();
   const maxAge = 12 * 60 * 60_000;
-  const inserted = await db.pool.query(
-    `INSERT INTO operator_sessions(token_hash,operator_id,expires_at)
-     SELECT $1,id,now()+interval '12 hours' FROM operator_accounts WHERE github_id=$2 AND enabled`,
-    [hash(value), githubId],
-  );
-  if (!inserted.rowCount) return false;
+  const authenticated = await transaction(db, async (c) => {
+    const {
+      rows: [row],
+    } = await c.query(
+      `INSERT INTO operator_sessions(token_hash,operator_id,expires_at)
+     SELECT $1,id,now()+interval '12 hours' FROM operator_accounts WHERE github_id=$2 AND enabled RETURNING operator_id`,
+      [hash(value), githubId],
+    );
+    if (!row) return false;
+    await audit(c, "operator:" + row.operator_id, "operator.login");
+    return true;
+  });
+  if (!authenticated) return false;
   res.cookie(operatorCookie(secure), value, {
     httpOnly: true,
     secure,
