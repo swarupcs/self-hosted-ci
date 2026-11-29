@@ -65,6 +65,7 @@ import { openapi } from "./openapi.js";
 import { sanitizeLog } from "./failure-evidence.js";
 import { performanceRoutes } from "./performance-routes.js";
 import { failureRoutes } from "./failure-routes.js";
+import { hostTransitions } from "./host-events.js";
 import "./types.js";
 
 const runnerTiming = z.strictObject({
@@ -453,16 +454,27 @@ export function createApp(
           : undefined;
       const hostResources =
         accepted ?? (existing.success ? existing.data : undefined);
+      const recordedHealth = previous?.agent_state?.hostHealth;
+      const transition =
+        accepted && hostTransitions(accepted, existing.data, recordedHealth);
       await c.query(
         "UPDATE servers SET heartbeat_at=now(),capabilities=$2,agent_state=$3 WHERE id=$1",
         [
           s.id,
           JSON.stringify(data.capabilities),
           data.agent || hostResources
-            ? JSON.stringify({ ...data.agent, hostResources })
+            ? JSON.stringify({
+                ...data.agent,
+                hostResources,
+                hostHealth: transition ? transition.state : recordedHealth,
+              })
             : null,
         ],
       );
+      if (transition) {
+        for (const event of transition.events)
+          await audit(c, `worker:${s.id}`, event, s.id);
+      }
       // Telemetry is sampled once per minute per server to bound PostgreSQL growth.
       await c.query(
         "INSERT INTO server_metrics(server_id,data) SELECT $1,$2 WHERE NOT EXISTS(SELECT 1 FROM server_metrics WHERE server_id=$1 AND created_at>now()-interval '55 seconds')",

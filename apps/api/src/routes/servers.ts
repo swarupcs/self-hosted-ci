@@ -242,6 +242,37 @@ export function servers(
     if (!rows[0]) throw notFound("Unknown server");
     res.json(resourcePolicySchema.parse(rows[0].value ?? {}));
   });
+  router.get("/servers/:id/maintenance-preview", async (req, res) => {
+    const id = z.uuid().parse(req.params.id);
+    const {
+      rows: [worker],
+    } = await db.pool.query(
+      "SELECT state,heartbeat_at,agent_state FROM servers WHERE id=$1",
+      [id],
+    );
+    if (!worker) throw notFound("Unknown server");
+    const [managed, history] = await Promise.all([
+      db.pool.query(
+        `SELECT ri.name,ri.state,ri.actual_job_id,ri.disk_gb,(jr.runner_name IS NOT NULL) AS reserved
+        FROM runner_instances ri LEFT JOIN job_reservations jr ON jr.runner_name=ri.name
+        WHERE ri.server_id=$1 AND ri.state NOT IN ('destroyed','failed') ORDER BY ri.created_at LIMIT 100`,
+        [id],
+      ),
+      db.pool.query(
+        `SELECT id,type,created_at FROM operational_events WHERE detail->>'target'=$1
+        AND type IN ('worker.host-reboot','worker.host-oom','worker.host-disk-low','worker.host-disk-recovered')
+        AND created_at>=now()-interval '30 days' ORDER BY created_at DESC LIMIT 50`,
+        [id],
+      ),
+    ]);
+    res.json({
+      state: worker.state,
+      heartbeatAt: worker.heartbeat_at,
+      diskConstrained: worker.agent_state?.hostHealth?.diskConstrained ?? null,
+      managedRunners: managed.rows,
+      hostEvents: history.rows,
+    });
+  });
   router.put("/servers/:id/resource-policy", async (req, res) => {
     const id = z.uuid().parse(req.params.id);
     const policy = resourcePolicySchema.parse(req.body);

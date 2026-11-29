@@ -6,8 +6,8 @@ This checklist tracks phased delivery. The first commit records the starting poi
 - [x] Phase 1. Audit worker telemetry, reservations, cleanup, recovery, and repository controls. Identify what can be extended without changing existing defaults.
 - [x] Phase 2. Report and retain bounded core host telemetry, with freshness and history in the server dashboard. Additional per-device/runtime inventory remains in Phase 4.
 - [x] Phase 3. Enforce worker-specific infrastructure floors and CI ceilings, with opt-in adaptive admission and capacity wait reasons. Additional placement scoring and recommendations remain open.
-- [ ] Phase 4 in progress. Extend diagnostics, safe managed cleanup, maintenance, reboot recovery, and alerts.
-- [ ] Phase 5. Inspect technology stacks and workflow compatibility, recommend profiles, and explain onboarding readiness.
+- [ ] Phase 4 partial. Host alerts, reboot observation, and managed runner maintenance preview are published. Runtime disk accounting, cleanup policy, and live reboot validation remain open.
+- [ ] Phase 5 in progress. Inspect technology stacks and workflow compatibility, recommend profiles, and explain onboarding readiness.
 - [ ] Phase 6. Add reviewed migration proposals, policy templates, drift, and repository activity.
 - [ ] Phase 7. Verify migrations, mixed-version compatibility, security, dashboard behavior, and deployment instructions.
 
@@ -40,3 +40,11 @@ Open **Servers → server → Metrics → Edit resource policy**. The default fi
 Adaptive mode requires a fresh upgraded-agent report. Two observations 45–180 seconds apart with the same elevated CPU, memory or I/O pressure signal, or measured swap activity, halve the configured concurrency ceiling rounded down. A worker configured for one runner temporarily stops admitting new work under sustained pressure. Once current pressure subsides, normal admission checks apply again. Swap allocation is shown separately from active swapping. Existing runners are left running. To roll the API back after setting an explicit resource policy, pause scheduling until the compatible API has returned or equivalent static limits have been reviewed.
 
 The PostgreSQL scheduler regression confirms an audited configured CPU limit stops provisioning before registration, then verifies only one reservation can be acquired after the policy is relaxed. Unit tests cover reserve floors, pressure duration, stale readings and inactive swap. Existing priority, worker ordering, image checks and reservation locks still select and fence placement.
+
+## Worker health and maintenance
+
+Open **Servers → server → Health → Maintenance preview** for managed runner records, current reservations, and the last 30 days of host events. Disk allocations in the preview are the amounts requested; runtime usage and cleanup estimates require separate measurements. Use the existing drain and reconcile operations for approved maintenance. A boot time change is a diagnostic signal. Reconciliation still requires local runner cleanup and GitHub confirmation before releasing capacity.
+
+The heartbeat records new host OOM kills on the same boot, a detected reboot, and state-filesystem pressure or recovery. Disk alerts enter below 5% available blocks or 2% free inodes and clear at 7% available blocks and 3% free inodes. Transition notifications are bounded by a five-minute worker cooldown. Subscribe to `worker.host-reboot`, `worker.host-oom`, `worker.host-disk-low`, and `worker.host-disk-recovered` through the existing notification preferences if needed. Existing signed delivery uses `NOTIFICATION_WEBHOOK_URL` and `NOTIFICATION_WEBHOOK_SECRET`.
+
+A PostgreSQL integration test sends a newer boot sample twice and verifies a single worker-specific event. Preview performs read-only database queries and accesses no Docker storage. Runtime filesystem and cache inventories, cleanup automation, and a live reboot exercise remain pending.

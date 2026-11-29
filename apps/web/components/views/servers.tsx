@@ -141,6 +141,87 @@ const networkInputLabels = {
   dns: "DNS",
 };
 
+const hostEventNames = {
+  "worker.host-reboot": "Worker reboot observed",
+  "worker.host-oom": "Host OOM kill observed",
+  "worker.host-disk-low": "Low space or inodes on the agent state filesystem",
+  "worker.host-disk-recovered": "Agent state filesystem recovered",
+};
+
+function MaintenancePreview({ id }: { id: string }) {
+  const [open, setOpen] = useState(false);
+  const preview = useQuery({
+    queryKey: ["server-maintenance-preview", id],
+    queryFn: () =>
+      request<{
+        diskConstrained: boolean | null;
+        managedRunners: {
+          name: string;
+          state: string;
+          reserved: boolean;
+          disk_gb: number;
+        }[];
+        hostEvents: {
+          id: string;
+          type: keyof typeof hostEventNames;
+          created_at: string;
+        }[];
+      }>(`servers/${id}/maintenance-preview`),
+    enabled: open,
+    refetchInterval: open ? 30_000 : false,
+  });
+  return (
+    <details onToggle={(e) => setOpen(e.currentTarget.open)}>
+      <summary>Maintenance preview</summary>
+      {preview.isLoading && <Loading />}
+      {preview.error && (
+        <Failure error={preview.error} retry={() => preview.refetch()} />
+      )}
+      {preview.data && (
+        <>
+          <h3>Managed runner records</h3>
+          <p className="muted">
+            Reservations stay held until cleanup is confirmed locally and on
+            GitHub. Disk values are requested allocations.
+          </p>
+          {preview.data.managedRunners.length ? (
+            <ul className="list">
+              {preview.data.managedRunners.map((runner) => (
+                <li key={runner.name}>
+                  <Link href={`/runners/${encodeURIComponent(runner.name)}`}>
+                    {runner.name}
+                  </Link>{" "}
+                  <Badge value={runner.state} />
+                  {" · "}
+                  {runner.disk_gb} GiB requested
+                  {runner.reserved ? " · reserved" : ""}
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p>No unresolved managed runner records.</p>
+          )}
+          <h3>Host health history</h3>
+          {preview.data.diskConstrained && (
+            <p>The last reported state filesystem is constrained.</p>
+          )}
+          {preview.data.hostEvents.length ? (
+            <ul className="list">
+              {preview.data.hostEvents.map((event) => (
+                <li key={event.id}>
+                  {hostEventNames[event.type]} · {timeAgo(event.created_at)}
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p>No health transitions recorded.</p>
+          )}
+        </>
+      )}
+    </details>
+  );
+}
+
 function networkInputNames(inputs: string[]) {
   return Object.entries(networkInputLabels)
     .filter(([input]) => inputs.includes(input))
@@ -1246,6 +1327,7 @@ export function ServerDetail({ id }: { id: string }) {
           [
             "Health",
             <section key="h">
+              <MaintenancePreview id={id} />
               {s.readiness && (
                 <WorkerReadiness id={id} readiness={s.readiness} />
               )}

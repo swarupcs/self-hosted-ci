@@ -202,6 +202,7 @@ describe.skipIf(!url)(
           });
       const sample = {
         sampledAt: Date.now(),
+        bootTime: Date.now() - 86_400_000,
         logicalCpus: 6,
         load: [0.1, 0.2, 0.3],
         memory: {
@@ -253,6 +254,20 @@ describe.skipIf(!url)(
         expect(history.status).toBe(200);
         expect(history.body.items[0]).toMatchObject({ cpu: 1, memory: 15 });
       }
+      const reboot = {
+        ...sample,
+        sampledAt: sample.sampledAt + 1000,
+        bootTime: sample.bootTime + 3600_000,
+      };
+      expect((await beat(reboot)).status).toBe(200);
+      expect((await beat(reboot)).status).toBe(200);
+      const preview = await request(app)
+        .get(`/api/v1/servers/${serverId}/maintenance-preview`)
+        .set("Cookie", cookie);
+      expect(preview.status).toBe(200);
+      expect(
+        preview.body.hostEvents.map((event: { type: string }) => event.type),
+      ).toEqual(["worker.host-reboot"]);
     });
     it("persists one reservation under concurrent scheduler ticks and delivers an authenticated command", async () => {
       const image = "ghcr.io/example/runner@sha256:" + "a".repeat(64),
