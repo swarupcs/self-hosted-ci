@@ -45,6 +45,17 @@ receive read-only GitHub repository access and need no signing, database,
 or GitHub App secrets. The existing GitHub App continues serving job scheduling
 and repository sync. The release workflow uses GitHub Actions authentication.
 
+Provision the build runners before registering them. On each disposable
+Ubuntu 24.04 builder, install the native build and test prerequisites.
+
+```bash
+sudo apt-get update
+sudo apt-get install -y build-essential ca-certificates git jq python3
+```
+
+On the publisher, provide Bash, Git, GNU tar, OpenSSL and flock. The workflow
+installs Node and pnpm on the builders and publisher.
+
 On the protected publisher, create the key pair once. Deliver the public key
 to Dokploy and the workers using an independent trusted channel.
 
