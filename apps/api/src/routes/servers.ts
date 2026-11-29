@@ -14,7 +14,8 @@ import { hash, token, type cipher } from "../crypto.js";
 import { enqueue, audit } from "../queue.js";
 import { conflict, HttpError, notFound } from "../errors.js";
 import type { Environment } from "../config.js";
-import type { Scheduler } from "../scheduler.js";
+import { readSettings, workerHealth, type Scheduler } from "../scheduler.js";
+import { classifySeedProfiles } from "../profile-seed.js";
 import { recentAuth } from "./auth.js";
 
 const pending = pendingSwitchStates.map((s) => `'${s}'`).join(",");
@@ -86,11 +87,14 @@ export function servers(
       .from(t)
       .where(eq(t.id, id));
     if (!s) throw notFound("Unknown server");
+    const health = workerHealth(s, env.AGENT_OFFLINE_THRESHOLD_SECONDS);
+    const architecture = health.capabilities?.architecture ?? null;
     const ri = schema.runnerInstances,
       jr = schema.jobReservations,
       ev = schema.agentEvents,
-      sw = schema.serverSwitchOperations;
-    const [reserved, runners, events, switches, settings] = await Promise.all([
+      sw = schema.serverSwitchOperations,
+      rp = schema.runnerProfiles;
+    const detail = await Promise.all([
       db.orm
         .select({
           count: sql<number>`count(*)::int`,
@@ -145,13 +149,64 @@ export function servers(
       db.orm.query.systemSettings.findFirst({
         where: eq(schema.systemSettings.key, "scheduler"),
       }),
+      architecture
+        ? db.orm
+            .select()
+            .from(rp)
+            .where(eq(rp.architecture, architecture))
+            .orderBy(rp.name)
+        : [],
     ]);
+    const [reserved, runners, events, switches, settings, nativeProfiles] =
+      detail;
+    const { paused, mode, activeServerId } = readSettings(settings?.value);
+    const imageReports = health.capabilities?.images ?? [];
+    const verifiedImages = new Set(
+      imageReports
+        .filter((report) => report.verified)
+        .map((report) => report.image),
+    );
+    const approvedProfiles = nativeProfiles
+      .filter((profile) => profile.approved)
+      .map(({ id, name, image }) => ({
+        id,
+        name,
+        image,
+        status: verifiedImages.has(image)
+          ? "verified"
+          : imageReports.some((report) => report.image === image)
+            ? "unverified"
+            : "missing",
+      }));
+    const seedCandidates =
+      architecture === "amd64"
+        ? classifySeedProfiles(nativeProfiles, {
+            worker: { server: s.name, architecture, verified: verifiedImages },
+          })
+            .filter((outcome) => outcome.kind === "insert")
+            .map((outcome) => outcome.profile.name)
+        : [];
+    const workerIssues = [...health.issues];
+    if (!["active", "standby"].includes(s.state))
+      workerIssues.push(`Worker state is ${s.state}`);
+    if (health.capabilities?.pressure)
+      workerIssues.push("Worker reports resource pressure");
+    const localScheduling = s.agent_state?.scheduling;
+    if (localScheduling === "paused" || localScheduling === "draining")
+      workerIssues.push(`Local scheduling is ${localScheduling}`);
     const cfg = serverConfigSchema.safeParse(s.configuration);
     const cap = s.capabilities as { cpu?: number; memoryMb?: number };
     const r = reserved[0] ?? { count: 0, cpu: 0, memory_mb: 0, disk_gb: 0 };
     res.json({
       ...serverView(s, env.AGENT_OFFLINE_THRESHOLD_SECONDS),
-      active: settings?.value.activeServerId === id,
+      active: activeServerId === id,
+      readiness: {
+        workerIssues,
+        scheduling: { paused, mode, activeServerId },
+        architecture,
+        approvedProfiles,
+        seedCandidates,
+      },
       reserved: r,
       capacity:
         cfg.success && cap.cpu

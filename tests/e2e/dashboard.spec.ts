@@ -186,6 +186,17 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
       page.getByRole("heading", { name: "Standby ARM64" }),
     ).toBeVisible();
     await page.getByRole("tab", { name: "Health" }).click();
+    const readiness = page.getByRole("region", { name: "Worker readiness" });
+    await expect(
+      readiness.getByText("Attention", { exact: true }),
+    ).toBeVisible();
+    await expect(readiness.getByText("Paused", { exact: true })).toBeVisible();
+    await expect(
+      readiness.getByText("Another worker · single mode"),
+    ).toBeVisible();
+    await expect(
+      readiness.getByText("No approved profiles for arm64"),
+    ).toBeVisible();
     await expect(
       page.getByText("Runtime and isolation verified"),
     ).toBeVisible();
@@ -197,6 +208,14 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
     await page.getByRole("button", { name: "Cancel" }).click();
     // Draining asks for confirmation and is accepted by the API.
     await page.goto("/servers/" + active);
+    await page.getByRole("tab", { name: "Health" }).click();
+    await expect(
+      readiness.getByText("This worker · single mode"),
+    ).toBeVisible();
+    await expect(readiness.getByText("1 of 1 verified on amd64")).toBeVisible();
+    await expect(
+      readiness.getByRole("list", { name: "Approved runner profiles" }),
+    ).toContainText("node verified");
     await page.getByRole("button", { name: "Drain", exact: true }).click();
     await expect(page.getByRole("dialog")).toContainText(
       "let running jobs finish",

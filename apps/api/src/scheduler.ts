@@ -42,6 +42,40 @@ export function readSettings(value: unknown): SchedulerSettings {
   });
 }
 
+type WorkerReport = {
+  heartbeat_at?: string | Date | null;
+  credential_expires_at?: string | Date | null;
+  capabilities?: unknown;
+};
+
+function freshHeartbeat(
+  worker: WorkerReport | null | undefined,
+  offlineSeconds: number,
+  now = Date.now(),
+) {
+  return (
+    !!worker?.heartbeat_at &&
+    now - new Date(worker.heartbeat_at).getTime() < offlineSeconds * 1000
+  );
+}
+
+export function workerHealth(worker: WorkerReport, offlineSeconds: number) {
+  const now = Date.now();
+  const report = capabilitiesSchema.safeParse(worker.capabilities);
+  const issues: string[] = [];
+  if (!freshHeartbeat(worker, offlineSeconds, now))
+    issues.push("No recent heartbeat");
+  if (!report.success) issues.push("No valid capability report");
+  else if (!report.data.verified)
+    issues.push("Runtime or security isolation verification failed");
+  if (
+    !worker.credential_expires_at ||
+    !(new Date(worker.credential_expires_at).getTime() > now)
+  )
+    issues.push("Agent credential is missing or expired");
+  return { capabilities: report.data, issues };
+}
+
 export class Scheduler {
   readonly offlineSeconds: number;
   constructor(
@@ -56,21 +90,10 @@ export class Scheduler {
     return this.github.c?.instance?.name ?? "personal-ci";
   }
   fresh(s: Row | null | undefined) {
-    return (
-      !!s?.heartbeat_at &&
-      Date.now() - new Date(s.heartbeat_at).getTime() <
-        this.offlineSeconds * 1000
-    );
+    return freshHeartbeat(s, this.offlineSeconds);
   }
   healthy(s: Row) {
-    const cap = capabilitiesSchema.safeParse(s.capabilities);
-    return (
-      this.fresh(s) &&
-      cap.success &&
-      cap.data.verified &&
-      !!s.credential_expires_at &&
-      new Date(s.credential_expires_at).getTime() > Date.now()
-    );
+    return workerHealth(s, this.offlineSeconds).issues.length === 0;
   }
   async tick() {
     // A session lock spans GitHub side effects and their durable checkpoints.

@@ -6,6 +6,7 @@ import { passwordHash, cipher } from "../../apps/api/src/crypto.js";
 import { Scheduler } from "../../apps/api/src/scheduler.js";
 import { confirmOperations } from "../../apps/api/src/actions.js";
 import { maintain } from "../../apps/api/src/maintenance.js";
+import { amd64Profiles } from "../../apps/api/src/profile-seed.js";
 import type { GitHubSync } from "../../apps/api/src/github.js";
 import type { GitHub } from "../../src/github/github.client.js";
 
@@ -190,6 +191,64 @@ describe.skipIf(!url)(
       await admin.pool.end();
     });
 
+    it("shows worker readiness and suggests reviewed profiles without seeding them", async () => {
+      const server = servers.amd!;
+      const detail = () => get("/api/v1/servers/" + server.id);
+      const seed = amd64Profiles.find(
+        (profile) => profile.name === "monorepo",
+      )!;
+      const unverifiedImage = "ghcr.io/example/runner@sha256:" + "e".repeat(64);
+      const report = {
+        ...capabilities("amd64"),
+        verified: false,
+        images: [
+          ...capabilities("amd64").images,
+          { image: seed.image, verified: true },
+          { image: unverifiedImage, verified: false },
+        ],
+      };
+      const [missing, unverified] = [randomUUID(), randomUUID()];
+      try {
+        expect((await detail()).body.readiness).toMatchObject({
+          workerIssues: [],
+          scheduling: { paused: true, mode: "single", activeServerId: null },
+          architecture: "amd64",
+          approvedProfiles: [{ name: "node", status: "verified" }],
+          seedCandidates: [],
+        });
+        await db.pool.query(
+          "INSERT INTO runner_profiles (id,name,architecture,image,cpu,memory_mb,disk_gb,timeout_minutes,approved) VALUES($1,'missing','amd64',$3,1,2048,8,30,true),($2,'unverified','amd64',$4,1,2048,8,30,true)",
+          [missing, unverified, armImage, unverifiedImage],
+        );
+        const sent = await request(app)
+          .post("/api/v1/agent/heartbeat")
+          .set("Authorization", "Bearer " + server.credential)
+          .send({ version: 1, capabilities: report, events: [], runners: [] });
+        expect(sent.status).toBe(200);
+        expect((await detail()).body.readiness).toMatchObject({
+          workerIssues: ["Runtime or security isolation verification failed"],
+          approvedProfiles: [
+            { name: "missing", status: "missing" },
+            { name: "node", status: "verified" },
+            { name: "unverified", status: "unverified" },
+          ],
+          seedCandidates: ["monorepo"],
+        });
+        expect(
+          (
+            await db.pool.query(
+              "SELECT 1 FROM runner_profiles WHERE name='monorepo' AND architecture='amd64'",
+            )
+          ).rowCount,
+        ).toBe(0);
+      } finally {
+        await db.pool.query("DELETE FROM runner_profiles WHERE id IN ($1,$2)", [
+          missing,
+          unverified,
+        ]);
+        expect((await heartbeat("amd")).status).toBe(200);
+      }
+    });
     it("exposes connection state, provider metadata, OpenAPI and sign-in providers", async () => {
       const list = await get("/api/v1/servers");
       expect(
