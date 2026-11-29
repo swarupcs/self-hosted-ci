@@ -313,6 +313,72 @@ it.skipIf(!url)(
       const next = await poll();
       expect(next.body).toHaveLength(1);
       expect(next.body[0].payload.type).toBe("PROVISION_RUNNER");
+
+      const revokedRunner = next.body[0].payload.name;
+      const raw = JSON.stringify({
+        action: "publicized",
+        installation: { id: 14 },
+        repository: { id: 10 },
+      });
+      const signature = createHmac("sha256", "disposable-queue-test")
+        .update(raw)
+        .digest("hex");
+      const revoked = await request(app)
+        .post("/api/v1/github/webhook")
+        .set("Content-Type", "application/json")
+        .set("X-GitHub-Event", "repository")
+        .set("X-GitHub-Delivery", randomUUID())
+        .set("X-Hub-Signature-256", "sha256=" + signature)
+        .send(raw);
+      expect(revoked.status).toBe(202);
+      expect(
+        (
+          await db.pool.query(
+            "SELECT payload,expires_at<=now() AS expired FROM agent_commands WHERE id=$1",
+            [next.body[0].id],
+          )
+        ).rows[0],
+      ).toEqual({ payload: "", expired: true });
+      expect(
+        (
+          await db.pool.query(
+            "SELECT 1 FROM job_reservations WHERE runner_name=$1",
+            [revokedRunner],
+          )
+        ).rowCount,
+      ).toBe(1);
+      await scheduler.tick();
+      const cleanup = await poll();
+      expect(
+        cleanup.body.map(
+          (row: { payload: { type: string } }) => row.payload.type,
+        ),
+      ).toEqual(["TERMINATE_MANAGED_RUNNER"]);
+      expect(
+        (
+          await db.pool.query(
+            "SELECT 1 FROM job_reservations WHERE runner_name=$1",
+            [revokedRunner],
+          )
+        ).rowCount,
+      ).toBe(1);
+      expect(
+        (
+          await heartbeat([
+            { id: randomUUID(), name: revokedRunner, type: "runner.destroyed" },
+          ])
+        ).status,
+      ).toBe(200);
+      await scheduler.tick();
+      expect(
+        (
+          await db.pool.query(
+            "SELECT 1 FROM job_reservations WHERE runner_name=$1",
+            [revokedRunner],
+          )
+        ).rowCount,
+      ).toBe(0);
+      expect(jit).toHaveBeenCalledTimes(2);
     } finally {
       stop?.();
       await vi.waitFor(() => {

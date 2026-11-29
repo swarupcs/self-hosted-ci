@@ -182,3 +182,32 @@ it("backs off secondary throttles without a retry header", async () => {
   ).rejects.toThrow("403");
   expect(github.blockedUntil).toBeGreaterThan(Date.now());
 });
+
+it("rechecks the immutable GitHub repository identity before sending a JIT request", async () => {
+  let current = {
+    id: 10,
+    private: true,
+    visibility: "private",
+    owner: { login: "your-github-username" },
+  };
+  const requests: string[] = [];
+  const github = new GitHub(
+    config(),
+    api((url) => {
+      requests.push(url);
+      return url.endsWith("/generate-jitconfig")
+        ? json({ runner: { id: 12 } })
+        : json(current);
+    }),
+  );
+  const register = () =>
+    github.jit("app", "managed-runner", ["self-hosted"], 10);
+  current = { ...current, private: false, visibility: "public" };
+  await expect(register()).rejects.toMatchObject({ status: 409 });
+  current = { ...current, id: 11, private: true, visibility: "private" };
+  await expect(register()).rejects.toMatchObject({ status: 409 });
+  expect(requests).toHaveLength(2);
+  current = { ...current, id: 10 };
+  await expect(register()).resolves.toEqual({ runner: { id: 12 } });
+  expect(requests.at(-1)).toMatch(/generate-jitconfig$/);
+});

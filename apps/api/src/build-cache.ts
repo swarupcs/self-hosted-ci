@@ -1,3 +1,4 @@
+import { privateAdmission } from "./repository-policy.js";
 import { createHash, randomUUID } from "node:crypto";
 import { constants, createWriteStream } from "node:fs";
 import { lstat, open, realpath, unlink } from "node:fs/promises";
@@ -66,10 +67,11 @@ export class BuildCache {
     access: Access,
     write = false,
     client: Pick<PoolClient, "query"> = this.db.pool,
+    oidcIssuedAt?: number,
   ) {
     const row = (
       await client.query(
-        `SELECT c.*,r.name,r.eligible,r.policy FROM build_cache_namespaces c JOIN repositories r ON r.id=c.repo_id WHERE c.repo_id=$1`,
+        `SELECT c.*,r.name,(${privateAdmission}) AS eligible,r.policy,r.metadata->>'trustInvalidatedAt' AS trust_epoch,r.metadata->>'full_name' AS full_name FROM build_cache_namespaces c JOIN repositories r ON r.id=c.repo_id WHERE c.repo_id=$1`,
         [access.repo],
       )
     ).rows[0];
@@ -77,6 +79,10 @@ export class BuildCache {
     if (
       !row?.enabled ||
       !row.eligible ||
+      (row.trust_epoch &&
+        (oidcIssuedAt === undefined
+          ? access.trustEpoch !== row.trust_epoch
+          : oidcIssuedAt * 1000 <= Date.parse(row.trust_epoch))) ||
       !policy.success ||
       !policy.data.trusted ||
       !policy.data.enabled ||

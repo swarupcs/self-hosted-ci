@@ -20,13 +20,21 @@ export function cacheTransfers(cache: BuildCache): express.Router {
   const route = express.Router();
   route.post("/api/v1/build-cache/token", async (req, res) => {
     const claims = await cache.credentials.github(token(req));
-    const row = await cache.authorize({
-      repo: claims.repository_id,
-      ref: claims.ref,
-      event: claims.event_name,
-      exp: claims.exp,
-    });
+    const row = await cache.authorize(
+      {
+        repo: claims.repository_id,
+        ref: claims.ref,
+        event: claims.event_name,
+        exp: claims.exp,
+      },
+      false,
+      undefined,
+      claims.iat,
+    );
     if (
+      (row.full_name &&
+        claims.repository.toLowerCase() !==
+          String(row.full_name).toLowerCase()) ||
       claims.repository.split("/").length !== 2 ||
       claims.repository.split("/")[1]!.toLowerCase() !==
         String(row.name).toLowerCase()
@@ -37,6 +45,7 @@ export function cacheTransfers(cache: BuildCache): express.Router {
         claims.repository_id,
         claims.ref,
         claims.event_name,
+        row.trust_epoch ?? undefined,
       ),
       expiresIn: 3600,
     });

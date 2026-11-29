@@ -16,6 +16,7 @@ import {
   timeAgo,
   type Options,
 } from "../ui";
+import { EffectiveRepositoryPolicy } from "./repository-policy";
 import { AuditFor } from "./servers";
 
 export function useServerOptions(): Options {
@@ -90,6 +91,11 @@ export function BulkRepositories({
   clear: () => void;
 }) {
   const options = useServerOptions();
+  const [bulkPreview, setBulkPreview] = useState<{
+    changes: Record<string, unknown>;
+    ids: string;
+    items: any[];
+  }>();
   if (!ids.length) return null;
   const run = async (changes: Record<string, unknown>) => {
     const r = await request("repositories/bulk", "POST", {
@@ -142,8 +148,62 @@ export function BulkRepositories({
           initial={{ profile: null, maximum: 1 }}
           submit={(v) => run(v)}
         />
+        <Editor
+          title="Preview bulk eligibility and routing"
+          label="Eligibility and routing"
+          description="Stage changes for the selected repositories. Public trust is reviewed individually."
+          initial={{
+            eligibilityOverride: "",
+            runnerRouting: "",
+            reconcileRouting: false,
+          }}
+          options={{
+            eligibilityOverride: ["", "inherit", "allow", "deny"].map((v) => ({
+              value: v,
+              label: v || "Keep eligibility",
+            })),
+            runnerRouting: ["", "default", "self-hosted", "github-hosted"].map(
+              (v) => ({ value: v, label: v || "Keep runner preference" }),
+            ),
+          }}
+          submit={async (value) => {
+            const changes = Object.fromEntries(
+              Object.entries(value).filter(([, setting]) => !!setting),
+            );
+            const result = await request("repositories/bulk/preview", "POST", {
+              ids,
+              changes,
+            });
+            setBulkPreview({
+              changes,
+              ids: ids.join(","),
+              items: result.items,
+            });
+          }}
+        />
         <button onClick={clear}>Clear selection</button>
       </div>
+      {bulkPreview?.ids === ids.join(",") && (
+        <>
+          <ul className="list">
+            {bulkPreview.items.map((item) => (
+              <li key={item.id}>
+                {item.name ?? item.id} ·{" "}
+                {item.error ??
+                  `${item.before.override} → ${item.after.override} · ${item.before.effectiveRunner} → ${item.after.effectiveRunner}`}
+              </li>
+            ))}
+          </ul>
+          <Confirm
+            label="Apply bulk changes"
+            detail="Apply the changes shown above. Requires recent authentication."
+            run={async () => {
+              await run(bulkPreview.changes);
+              setBulkPreview(undefined);
+            }}
+          />
+        </>
+      )}
     </div>
   );
 }
@@ -170,7 +230,11 @@ export function RepositoryDetail({ id }: { id: string }) {
           <Badge
             value={
               r.metadata?.visibility ??
-              (r.metadata?.private ? "private" : "public")
+              (r.metadata?.private === false
+                ? "public"
+                : r.eligible
+                  ? "private"
+                  : "unknown")
             }
             tone="neutral"
           />{" "}
@@ -194,6 +258,7 @@ export function RepositoryDetail({ id }: { id: string }) {
         </p>
       </div>
       <RepositoryActions row={r} />
+      <EffectiveRepositoryPolicy id={id} />
       <Tabs
         tabs={[
           [
@@ -402,11 +467,15 @@ export function RepositoryRouting({
           <KeyValues
             entries={[
               ["Desired routing", w.desired],
+              ["Effective policy", w.effective?.effectiveRunner],
               ["Observed routing", w.actual],
               ["Onboarding", <Badge key="state" value={w.status} />],
               ["Synchronization", w.synchronization],
             ]}
           />
+          {w.effective?.effectiveRunner === "blocked" && (
+            <p className="notice">{w.effective.reasons.join(" · ")}</p>
+          )}
           {w.error && <p className="notice">{w.error}</p>}
           {w.inspection?.jobs.map((job: any) => (
             <p key={job.name}>
@@ -442,6 +511,21 @@ export function RepositoryRouting({
                   <pre>{change.replacement}</pre>
                 </div>
               ))}
+              <button
+                onClick={async () => {
+                  const changes = w.migration
+                    .map(
+                      (change: any) => change.job + "\n" + change.replacement,
+                    )
+                    .join("\n\n");
+                  await navigator.clipboard.writeText(
+                    `Update ${w.path} for ${w.name} using the proposed runner selections below. Keep GitHub-hosted execution for untrusted events. Preserve the existing jobs, permissions, and security checks. Validate the workflow and open a pull request for review.\n\n${changes}`,
+                  );
+                  toast.success("Copied migration prompt");
+                }}
+              >
+                Copy Codex migration prompt
+              </button>
               {w.reviewUrl && (
                 <a href={w.reviewUrl} target="_blank" rel="noreferrer">
                   Open workflow on GitHub

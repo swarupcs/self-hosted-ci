@@ -1,14 +1,25 @@
-import { sql } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { schema, transaction, type DB } from "@self-hosted-ci/database";
-import { compatible, policySchema } from "@self-hosted-ci/shared";
+import {
+  compatible,
+  policySchema,
+  type RepositorySettings,
+} from "@self-hosted-ci/shared";
 import type { GitHub } from "@self-hosted-ci/engine/github/github.client";
+import { audit } from "./queue.js";
+import {
+  defaultRepositorySettings,
+  effectiveRepositoryPolicy,
+} from "./repository-policy.js";
 import { inspectRunnerRouting, routingMigration } from "./inventory.js";
 
 export const routingStateKey = (id: number) => "runner-routing:" + id;
+export const routingRequestKey = (id: number) => "runner-routing-request:" + id;
 export function desiredRouting(
   policy: unknown,
   eligible: boolean,
   workflowId?: number,
+  metadata?: Record<string, unknown>,
 ) {
   const parsed = policySchema.safeParse(policy);
   const override =
@@ -21,7 +32,13 @@ export function desiredRouting(
       : parsed.success
         ? parsed.data.runnerRouting
         : undefined;
-  return eligible && setting !== "github-hosted"
+  const preferred =
+    metadata?.routingOverridesAllowed !== false &&
+    setting &&
+    setting !== "default"
+      ? setting
+      : metadata?.defaultRunner;
+  return eligible && preferred !== "github-hosted"
     ? "self-hosted"
     : "github-hosted";
 }
@@ -33,12 +50,7 @@ type Repository = {
   name: string;
   eligible: boolean;
   policy: unknown;
-  metadata: {
-    private?: unknown;
-    default_branch?: unknown;
-    html_url?: unknown;
-    eligibility?: unknown;
-  };
+  metadata: Record<string, unknown>;
 };
 const statusOf = (error: unknown) =>
   (error as { status?: number } | null)?.status;
@@ -53,8 +65,16 @@ export async function reconcileRepositoryRouting(
   github: GitHub,
   repo: Repository,
   workflows: Workflow[],
+  options: { force?: boolean; settings?: RepositorySettings } = {},
 ) {
+  const settings = options.settings ?? defaultRepositorySettings;
+  const requested = await db.orm.query.githubSyncState.findFirst({
+    where: eq(schema.githubSyncState.key, routingRequestKey(repo.id)),
+  });
+  const automatic =
+    options.force || requested || settings.automaticRoutingReconciliation;
   const policy = policySchema.safeParse(repo.policy);
+  const effective = effectiveRepositoryPolicy(repo, settings);
   const instance = github.c.instance?.name ?? "personal-ci";
   const base = { owner: github.c.github.owner, repo: repo.name };
   const profiles = await db.orm.select().from(schema.runnerProfiles);
@@ -71,11 +91,16 @@ export async function reconcileRepositoryRouting(
       .map(({ name, architecture }) => ({ name, architecture }));
   const defaultProfile =
     policy.success && policy.data.profile ? policy.data.profile : "node";
+  const identityReasons =
+    repo.metadata.identityReasons ?? repo.metadata.eligibility;
   const manage =
-    repo.eligible ||
-    (Array.isArray(repo.metadata.eligibility) &&
-      repo.metadata.eligibility.length === 1 &&
-      repo.metadata.eligibility[0] === "Public repositories are rejected");
+    repo.metadata.installed !== false &&
+    !repo.metadata.visibilityPending &&
+    (repo.eligible ||
+      (Array.isArray(identityReasons) &&
+        identityReasons.every(
+          (reason) => reason === "Public repositories are rejected",
+        )));
   const reports = await Promise.all(
     workflows.slice(0, 30).map(async (workflow) => {
       let inspection: Report | undefined;
@@ -105,8 +130,10 @@ export async function reconcileRepositoryRouting(
         error =
           "Workflow could not be inspected. Check the workflow path and Contents read permission.";
       }
+      const effective = effectiveRepositoryPolicy(repo, settings, workflow.id);
       return {
         ...workflow,
+        effective,
         inspection: inspection && {
           ...inspection,
           switches: inspection.switches.map((entry) => ({
@@ -115,7 +142,7 @@ export async function reconcileRepositoryRouting(
           })),
         },
         error,
-        desired: desiredRouting(repo.policy, repo.eligible, workflow.id),
+        desired: effective.desiredRunner,
         actual: "unknown" as string,
         status: error ? "inspection-failed" : "review-required",
         synchronization: undefined as string | undefined,
@@ -187,10 +214,12 @@ export async function reconcileRepositoryRouting(
   }
   for (const [variable, users] of groups) {
     const targets = new Set(users.map((w) => w.desired));
+    const blocked =
+      targets.has("self-hosted") &&
+      users.some((w) => !w.effective.admissionEligible);
     const shared = reports.some(
       (w) => w.inspection?.references.includes(variable) && !users.includes(w),
     );
-    const wanted = targets.has("self-hosted") ? "true" : "false";
     const ready = users.every((w) => {
       const route = w.inspection!.switches.find(
         (entry) => entry.variable === variable,
@@ -199,6 +228,8 @@ export async function reconcileRepositoryRouting(
         policy.success &&
         policy.data.trusted &&
         policy.data.enabled &&
+        !policy.data.paused &&
+        repo.eligible &&
         w.state === "active" &&
         route.branch === repo.metadata.default_branch &&
         policy.data.branches.includes(route.branch) &&
@@ -206,6 +237,7 @@ export async function reconcileRepositoryRouting(
         route.matchingProfiles.length > 0
       );
     });
+    const wanted = targets.has("self-hosted") ? "true" : "false";
     let current: string | undefined;
     let synchronization: string;
     try {
@@ -223,6 +255,12 @@ export async function reconcileRepositoryRouting(
       if (!manage || incomplete || shared || targets.size > 1)
         synchronization =
           "Variable cannot be managed safely because workflow coverage or routing preferences conflict.";
+      else if (blocked)
+        synchronization =
+          "Self-hosted execution is blocked by repository policy.";
+      else if (!automatic && !(current?.toLowerCase() === "true" && !ready))
+        synchronization =
+          "Automatic routing is disabled. Request reconciliation to apply this preference.";
       else if (wanted === "true" && !ready)
         synchronization =
           "Approve and enable the repository, allow pushes on its default branch, and provide a matching approved runner profile.";
@@ -250,6 +288,18 @@ export async function reconcileRepositoryRouting(
                 "PATCH /repos/{owner}/{repo}/actions/variables/{name}",
                 { ...parameters, value: wanted },
               );
+            await audit(
+              c,
+              "github",
+              "repository.routing.reconciled",
+              String(repo.id),
+              {
+                variable,
+                previous: current ?? null,
+                next: wanted,
+                reason: "Compatible workflow routing reconciled",
+              },
+            );
           });
           current = wanted;
         }
@@ -277,25 +327,41 @@ export async function reconcileRepositoryRouting(
     }
   }
   for (const item of reports) {
+    if (
+      item.effective.effectiveRunner === "blocked" &&
+      !item.error &&
+      !item.effective.admissionEligible
+    )
+      item.status = "blocked";
     if (!item.routes.length) continue;
     const actual = new Set(item.routes.map((route) => route.actual));
     item.actual = actual.size > 1 ? "mixed" : item.routes[0]!.actual;
-    item.status = item.routes.some((route) => route.status === "sync-failed")
-      ? "sync-failed"
-      : item.routes.every((route) => route.status === "configured")
-        ? "configured"
-        : "review-required";
+    item.status =
+      item.status === "blocked"
+        ? "blocked"
+        : item.routes.some((route) => route.status === "sync-failed")
+          ? "sync-failed"
+          : item.routes.every((route) => route.status === "configured")
+            ? "configured"
+            : "review-required";
     item.synchronization = [
       ...new Set(item.routes.map((route) => route.synchronization)),
     ].join(" ");
   }
   const value = {
     checkedAt: new Date().toISOString(),
-    desired: desiredRouting(repo.policy, repo.eligible),
+    desired: effective.desiredRunner,
+    effective,
     workflows: reports,
     incomplete,
   };
   await saveRoutingReport(db, repo.id, value);
+  if (requested && !reports.some((w) => w.status === "sync-failed" || w.error))
+    await db.orm
+      .delete(schema.githubSyncState)
+      .where(
+        sql`${schema.githubSyncState.key}=${requested.key} AND value=${JSON.stringify(requested.value)}::jsonb`,
+      );
   return value;
 }
 

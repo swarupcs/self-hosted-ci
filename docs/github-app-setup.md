@@ -20,3 +20,5 @@ For automatic runner routing in the distributed deployment, add repository
 **Contents: read** and **Variables: read and write**, then approve the new
 permissions on the installation. See [repository onboarding](repository-onboarding.md)
 for the supported workflow contracts and reviewed migration procedure.
+
+For repository visibility and routing settings, see [Repository eligibility and runner routing](repository-eligibility.md).

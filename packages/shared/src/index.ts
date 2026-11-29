@@ -2,6 +2,10 @@ import { z } from "zod";
 import { policyEnvelope } from "@self-hosted-ci/engine/runtime/management.schema";
 import { runtimeErrorCode } from "@self-hosted-ci/engine/runtime/readiness";
 import { releaseEnvelope } from "@self-hosted-ci/engine/security/releases";
+export {
+  repositorySettingsSchema,
+  type RepositorySettings,
+} from "./repository-settings.js";
 export const architecture = z.enum(["amd64", "arm64"]);
 export const runnerName = z
   .string()
@@ -216,6 +220,15 @@ export const runnerRoutingOverride = z.enum([
   "self-hosted",
   "github-hosted",
 ]);
+export const repositoryEligibilityOverride = z.enum([
+  "inherit",
+  "allow",
+  "deny",
+]);
+export const publicTrustInput = z.strictObject({
+  workflows: z.array(z.number().int().positive()).min(1).max(50),
+  branches: z.array(z.string().min(1).max(255)).min(1).max(50),
+});
 const priority = z.enum(["low", "normal", "high", "critical"]);
 const priorityRules = z
   .record(z.string().min(1).max(255), priority)
@@ -227,6 +240,13 @@ export const policySchema = z
     branchPriorities: priorityRules.optional(),
     workflowPriorities: priorityRules.optional(),
     jobPriorities: priorityRules.optional(),
+    eligibilityOverride: repositoryEligibilityOverride.optional(),
+    publicTrust: publicTrustInput
+      .extend({
+        approvedBy: z.string().min(1),
+        approvedAt: z.iso.datetime(),
+      })
+      .optional(),
     runnerRouting: runnerRoutingOverride.optional(),
     workflowRouting: z
       .record(z.string().regex(/^\d+$/), runnerRoutingOverride)

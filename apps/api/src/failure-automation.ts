@@ -1,3 +1,7 @@
+import {
+  privateAdmission,
+  runAfterRepositoryReview,
+} from "./repository-policy.js";
 import { randomUUID } from "node:crypto";
 import { transaction, type DB } from "@self-hosted-ci/database";
 import { policySchema } from "@self-hosted-ci/shared";
@@ -35,6 +39,7 @@ export function permitsAutomation(
     branch: string;
     event: "push" | "workflow_dispatch";
     workflow_id: string;
+    repo_metadata?: Record<string, unknown>;
   },
   rerun = false,
 ) {
@@ -48,8 +53,12 @@ export function permitsAutomation(
     policy.data.branches.includes(row.branch) &&
     policy.data.events.includes(row.event) &&
     (!rerun ||
-      desiredRouting(policy.data, row.eligible, Number(row.workflow_id)) ===
-        "self-hosted")
+      desiredRouting(
+        policy.data,
+        row.eligible,
+        Number(row.workflow_id),
+        row.repo_metadata,
+      ) === "self-hosted")
   );
 }
 
@@ -73,7 +82,7 @@ async function automaticRerun(db: DB, sync: GitHubSync, repos: string[]) {
     if (scheduler?.paused !== false) return;
     const candidates = (
       await client.query(
-        `SELECT j.id,j.repo_id,j.run_id,wr.attempt,wr.workflow_id,wr.branch,wr.event,r.name,r.policy,r.eligible,
+        `SELECT j.id,j.repo_id,j.run_id,wr.attempt,wr.workflow_id,wr.branch,wr.event,r.name,r.policy,(${privateAdmission} AND ${runAfterRepositoryReview}) AS eligible,r.metadata AS repo_metadata,
          ri.failure_reason,ri.name AS runner
        FROM jobs j JOIN workflow_runs wr ON wr.id=j.run_id JOIN repositories r ON r.id=j.repo_id
        JOIN runner_instances ri ON ri.actual_job_id=j.id
@@ -143,7 +152,7 @@ export async function failureAutomation(
   if (!process.env.CI_FAILURE_AI || !aiRepos.length) return;
   const rows = (
     await db.pool.query(
-      `SELECT j.id,f.category,f.title,f.evidence,f.next_action,wr.branch,wr.event,wr.workflow_id,r.eligible,r.policy,
+      `SELECT j.id,f.category,f.title,f.evidence,f.next_action,wr.branch,wr.event,wr.workflow_id,(${privateAdmission} AND ${runAfterRepositoryReview}) AS eligible,r.policy,r.metadata AS repo_metadata,
      runner.profile,runner.architecture
      FROM job_failures f JOIN jobs j ON j.id=f.job_id AND j.attempt=f.attempt
      JOIN workflow_runs wr ON wr.id=j.run_id JOIN repositories r ON r.id=j.repo_id

@@ -17,6 +17,11 @@ import {
 } from "@self-hosted-ci/shared";
 import type { GitHub } from "@self-hosted-ci/engine/github/github.client";
 import type { cipher } from "./crypto.js";
+import {
+  privateAdmission,
+  repositorySecurityInvalidated,
+  runAfterRepositoryReview,
+} from "./repository-policy.js";
 import { desiredRouting } from "./runner-routing.js";
 import { switchPreview } from "./switching.js";
 import { enqueue, audit } from "./queue.js";
@@ -149,7 +154,7 @@ export class Scheduler {
     }
     const jobs = (
       await this.db.pool.query(
-        `SELECT j.*,r.name AS repo_name,r.policy,r.eligible,wr.workflow_id,wr.branch,wr.event,wr.head_repo_id,wr.metadata AS run_metadata,f.retry_after,f.attempts AS failures FROM jobs j JOIN repositories r ON r.id=j.repo_id JOIN workflow_runs wr ON wr.id=j.run_id LEFT JOIN registration_failures f ON f.job_id=j.id WHERE j.status='queued' AND j.attempt=wr.attempt AND NOT EXISTS(SELECT 1 FROM job_reservations x WHERE x.job_id=j.id) ORDER BY (${priorityScore}) DESC,r.last_served_at NULLS FIRST,(${queueAge}) DESC,j.id LIMIT 100`,
+        `SELECT j.*,r.name AS repo_name,r.policy,r.metadata AS repo_metadata,(${privateAdmission} AND ${runAfterRepositoryReview}) AS eligible,wr.workflow_id,wr.branch,wr.event,wr.head_repo_id,wr.metadata AS run_metadata,f.retry_after,f.attempts AS failures FROM jobs j JOIN repositories r ON r.id=j.repo_id JOIN workflow_runs wr ON wr.id=j.run_id LEFT JOIN registration_failures f ON f.job_id=j.id WHERE j.status='queued' AND j.attempt=wr.attempt AND NOT EXISTS(SELECT 1 FROM job_reservations x WHERE x.job_id=j.id) ORDER BY (${priorityScore}) DESC,r.last_served_at NULLS FIRST,(${queueAge}) DESC,j.id LIMIT 100`,
       )
     ).rows;
     if (!jobs.length) return;
@@ -191,13 +196,18 @@ export class Scheduler {
         }
         const policy = parsed.data;
         const reason = !job.eligible
-          ? "Repository is not eligible (public, fork, archived, disabled or another owner)"
+          ? (job.repo_metadata?.eligibility?.[0] ??
+            "Repository is blocked by identity, visibility or eligibility policy")
           : !policy.trusted
             ? "Repository is not trusted"
             : !policy.enabled
               ? "CI is disabled for this repository"
-              : desiredRouting(policy, job.eligible, job.workflow_id) ===
-                  "github-hosted"
+              : desiredRouting(
+                    policy,
+                    job.eligible,
+                    job.workflow_id,
+                    job.repo_metadata,
+                  ) === "github-hosted"
                 ? "Routing policy selects GitHub-hosted execution"
                 : policy.paused
                   ? "Repository scheduling is paused"
@@ -332,7 +342,7 @@ export class Scheduler {
       ).rows[0];
       const current = (
         await c.query(
-          `SELECT r.eligible,r.policy,wr.workflow_id,wr.branch,wr.event,
+          `SELECT (${privateAdmission} AND ${runAfterRepositoryReview}) AS eligible,r.policy,r.metadata AS repo_metadata,wr.workflow_id,wr.branch,wr.event,
                   wr.head_repo_id,j.labels
              FROM jobs j JOIN repositories r ON r.id=j.repo_id
              JOIN workflow_runs wr ON wr.id=j.run_id
@@ -350,8 +360,12 @@ export class Scheduler {
         !policy.data.trusted ||
         !policy.data.enabled ||
         policy.data.paused ||
-        desiredRouting(policy.data, current.eligible, current.workflow_id) ===
-          "github-hosted" ||
+        desiredRouting(
+          policy.data,
+          current.eligible,
+          current.workflow_id,
+          current.repo_metadata,
+        ) === "github-hosted" ||
         !policy.data.branches.includes(current.branch) ||
         !policy.data.events.includes(current.event) ||
         String(current.head_repo_id) !== String(job.repo_id)
@@ -463,16 +477,30 @@ export class Scheduler {
     r: { name: string; cpu: number; memoryMb: number; diskGb: number },
     timeoutMinutes: number,
   ) {
+    const canRegister = (
+      await this.db.pool.query(
+        `SELECT 1 FROM runner_instances ri JOIN repositories r ON r.id=ri.repo_id
+          WHERE ri.name=$1 AND ri.failure_reason IS NULL AND ${privateAdmission}
+            AND r.policy->>'trusted'='true' AND r.policy->>'enabled'='true'`,
+        [r.name],
+      )
+    ).rowCount;
+    if (!canRegister) return false;
     let jit: { runner: { id: number }; encoded_jit_config: string };
     try {
       // The durable intent exists before GitHub is called. Recovery removes registrations by unique name.
-      jit = await this.github.jit(job.repo_name, r.name, [
-        "self-hosted",
-        "linux",
-        this.instance,
-        p.name,
-        cap.architecture === "amd64" ? "x64" : "arm64",
-      ]);
+      jit = await this.github.jit(
+        job.repo_name,
+        r.name,
+        [
+          "self-hosted",
+          "linux",
+          this.instance,
+          p.name,
+          cap.architecture === "amd64" ? "x64" : "arm64",
+        ],
+        Number(job.repo_id),
+      );
     } catch (error) {
       const status =
         typeof error === "object" && error && "status" in error
@@ -511,7 +539,51 @@ export class Scheduler {
       });
       return false;
     }
-    await transaction(this.db, async (c) => {
+    return transaction(this.db, async (c) => {
+      const current = (
+        await c.query(
+          `SELECT (${privateAdmission} AND ${runAfterRepositoryReview}) AS eligible,r.policy,r.metadata,wr.workflow_id,
+                 wr.branch,wr.event,(j.status='queued' AND j.attempt=wr.attempt AND wr.head_repo_id=r.id) AS permitted_job
+           FROM repositories r JOIN jobs j ON j.repo_id=r.id JOIN workflow_runs wr ON wr.id=j.run_id
+           WHERE j.id=$1 FOR SHARE OF r`,
+          [job.id],
+        )
+      ).rows[0];
+      const intent = (
+        await c.query(
+          "SELECT failure_reason FROM runner_instances WHERE name=$1 FOR UPDATE",
+          [r.name],
+        )
+      ).rows[0];
+      const policy = policySchema.safeParse(current?.policy);
+      if (
+        !intent ||
+        intent.failure_reason ||
+        !current?.eligible ||
+        !current.permitted_job ||
+        !policy.success ||
+        !policy.data.trusted ||
+        !policy.data.enabled ||
+        policy.data.paused ||
+        !policy.data.branches.includes(current.branch) ||
+        !policy.data.events.includes(current.event) ||
+        desiredRouting(
+          policy.data,
+          true,
+          current.workflow_id,
+          current.metadata,
+        ) !== "self-hosted"
+      ) {
+        await c.query(
+          "UPDATE runner_instances SET github_id=$2,state='cleanup_pending',failure_reason=coalesce(failure_reason,$3),updated_at=now() WHERE name=$1",
+          [
+            r.name,
+            jit.runner.id,
+            "Repository or job authorization changed during registration",
+          ],
+        );
+        return false;
+      }
       await c.query(
         "UPDATE runner_instances SET github_id=$2,state='command_pending',updated_at=now() WHERE name=$1",
         [r.name, jit.runner.id],
@@ -543,8 +615,8 @@ export class Scheduler {
         jobId: job.id,
         serverId: server.id,
       });
+      return true;
     });
-    return true;
   }
   async reconcile() {
     await this.db.pool.query(
@@ -562,10 +634,15 @@ export class Scheduler {
       if (r.state === "registration_pending") {
         // Only stale intents are abandoned; a fresh one may still be registering in this tick.
         if (Date.now() - new Date(r.updated_at).getTime() < 60000) continue;
-        const remote = (await this.github.runners(r.repo_name)).find(
-          (x) => x.name === r.name,
-        );
-        if (remote) await this.github.remove(r.repo_name, remote.id);
+        try {
+          const remote = (await this.github.runners(r.repo_name)).find(
+            (runner) => runner.name === r.name,
+          );
+          if (remote) await this.github.remove(r.repo_name, remote.id);
+        } catch {
+          // Retain this reservation when GitHub removal cannot be confirmed.
+          continue;
+        }
         await transaction(this.db, async (c) => {
           await this.recordFailure(
             c,
@@ -587,13 +664,17 @@ export class Scheduler {
       } else if (r.state === "cleanup_pending") {
         // A locally confirmed cleanup can delete the known registration
         // directly. GitHub returns 404 when an ephemeral runner already left.
-        if (r.github_id)
-          await this.github.remove(r.repo_name, Number(r.github_id));
-        else {
-          const remote = (await this.github.runners(r.repo_name)).find(
-            (x) => x.name === r.name,
-          );
-          if (remote) await this.github.remove(r.repo_name, remote.id);
+        try {
+          if (r.github_id)
+            await this.github.remove(r.repo_name, Number(r.github_id));
+          else {
+            const remote = (await this.github.runners(r.repo_name)).find(
+              (runner) => runner.name === r.name,
+            );
+            if (remote) await this.github.remove(r.repo_name, remote.id);
+          }
+        } catch {
+          continue;
         }
         await transaction(this.db, async (c) => {
           if (!r.actual_job_id)
@@ -650,10 +731,19 @@ export class Scheduler {
           )
         ).rowCount;
         if (
-          (r.job_status === "completed" || expired) &&
+          (r.job_status === "completed" ||
+            expired ||
+            r.failure_reason === repositorySecurityInvalidated) &&
           r.state !== "terminating"
         )
-          await this.terminate(r.name, r.server_id, r.generation);
+          await this.terminate(
+            r.name,
+            r.server_id,
+            r.generation,
+            r.failure_reason === repositorySecurityInvalidated
+              ? r.failure_reason
+              : undefined,
+          );
       }
     }
     // Pending cleanup retries are safe and retain reservations until the agent confirms removal.
@@ -666,7 +756,12 @@ export class Scheduler {
       );
     });
   }
-  async terminate(name: string, serverId: string, generation: number) {
+  async terminate(
+    name: string,
+    serverId: string,
+    generation: number,
+    securityReason?: string,
+  ) {
     await transaction(this.db, async (c) => {
       await enqueue(
         c,
@@ -680,6 +775,14 @@ export class Scheduler {
         "UPDATE runner_instances SET state='terminating',updated_at=now() WHERE name=$1",
         [name],
       );
+      if (securityReason)
+        await audit(
+          c,
+          "scheduler",
+          "runner.terminated-by-repository-policy",
+          name,
+          { reason: securityReason, serverId },
+        );
       await c.query(
         "INSERT INTO runner_lifecycle_events(runner_name,state) VALUES($1,'terminating')",
         [name],

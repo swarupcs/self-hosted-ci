@@ -10,6 +10,7 @@ import {
   Loading,
   timeAgo,
 } from "../ui";
+import { RepositoryPolicySettings } from "./repository-policy";
 import { TwoStep } from "./two-step";
 
 export function Settings() {
@@ -41,6 +42,7 @@ export function Settings() {
   };
   return (
     <>
+      <RepositoryPolicySettings />
       <article className="panel">
         <h2>Notifications</h2>
         <p className="muted">

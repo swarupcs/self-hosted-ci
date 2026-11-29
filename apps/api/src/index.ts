@@ -75,6 +75,7 @@ server.keepAliveTimeout = 65000;
 server.headersTimeout = 66000;
 let busy = false,
   lastSync = 0,
+  inventoryRequested = false,
   lastApproval = 0,
   stopping = false;
 const schedulingTask = coalescedTask(
@@ -92,24 +93,12 @@ const hintTask = coalescedTask(
       "Targeted GitHub synchronization failed; durable hints will be retried",
     ),
 );
-const stopSignals = env.EVENT_DRIVEN_QUEUE
-  ? signals.listen(
-      db,
-      (signal) => {
-        if (signal === "github") hintTask.wake();
-        else schedulingTask.wake();
-      },
-      () =>
-        log.warn(
-          "Queue notification listener unavailable; periodic reconciliation continues",
-        ),
-    )
-  : undefined;
 const loop = async () => {
   if (busy || stopping) return;
   busy = true;
   try {
-    if (sync && Date.now() - lastSync > 10000) {
+    if (sync && (inventoryRequested || Date.now() - lastSync > 10000)) {
+      inventoryRequested = false;
       await sync.sync();
       await confirmOperations(db);
       lastSync = Date.now();
@@ -148,8 +137,27 @@ const loop = async () => {
       .catch(() => {});
   } finally {
     busy = false;
+    if (inventoryRequested) queueMicrotask(() => void loop());
   }
 };
+const stopSignals = env.EVENT_DRIVEN_QUEUE
+  ? signals.listen(
+      db,
+      (signal) => {
+        if (signal === "github") hintTask.wake();
+        else if (signal === "inventory") {
+          if (sync) {
+            inventoryRequested = true;
+            void loop();
+          }
+        } else schedulingTask.wake();
+      },
+      () =>
+        log.warn(
+          "Queue notification listener unavailable; periodic reconciliation continues",
+        ),
+    )
+  : undefined;
 const reconcileQueue = () => {
   hintTask.wake();
   schedulingTask.wake();
