@@ -3,7 +3,7 @@
 - [x] Branch from the merged VPS and repository-management work.
 - [x] Add capacity forecasts and profile demand attribution.
 - [x] Add worker reliability scorecards.
-- [ ] Add a durable drift review inbox with exact diffs and reviewed fix drafts.
+- [x] Add a durable drift review inbox with exact diffs and reviewed fix drafts.
 - [ ] Add repository-scoped operator roles with server-side permissions.
 - [ ] Validate the rollout and document the limits.
 
@@ -16,3 +16,9 @@ Publish changes after each milestone and keep the pull request in draft for revi
 Open **Scheduling → Worker forecasts and reliability**. Forecasts fit seven days of completed hourly means to each server's configured CPU and memory ceilings and disk floor. They need 24 sufficiently recent samples and only show crossings within seven days. Profile demand uses the reserved CPU, memory and disk integrated over the allocation lifetime. Shared host utilization can come from other services.
 
 Scorecards compare per-worker queue-to-start time for confirmed GitHub assignments, failed provisioning observed before startup, and measured pressure episodes. A recovery estimate requires both a preceding healthy observation and a subsequent healthy observation without a telemetry gap. Small samples suppress p95 rather than extrapolating a percentile.
+
+## Drift inbox
+
+Open **Administration → Workflow drift**. Administrators can assign a reviewer and record disposition on each observed event. Newly observed source changes retain the two verified Git blob IDs. The inbox shows the precise observed diff and, where the current protected branch still matches, the inverse diff for a restore draft. Older events can still be assigned and reviewed. Events without both source IDs lack an exact source diff.
+
+Opening a restore draft requires recent administrator authentication and a matching preview fingerprint. The API rechecks repository trust, identity, workflow state and branch protection, then uses the existing dedicated-branch draft publisher. The endpoint only proposes a restore of recorded source.

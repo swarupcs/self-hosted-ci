@@ -79,6 +79,7 @@ import {
 } from "./views/actions";
 import { RunnerActions, RunnerDetail } from "./views/runners";
 import { Scheduling } from "./views/scheduling";
+import { DriftInbox } from "./views/drift-review";
 import { FailureIntelligence } from "./views/failures";
 import { Analytics, Metrics, Security } from "./views/insights";
 import { Backups, Settings } from "./views/settings";
@@ -120,6 +121,7 @@ const groups: { label: string; items: [string, string, LucideIcon][] }[] = [
       ["security", "Security", Shield],
       ["backups", "Backups", Database],
       ["audit", "Audit logs", ClipboardList],
+      ["workflow-drift", "Workflow drift", ClipboardList],
       ["settings", "Settings", SettingsIcon],
     ],
   },
@@ -963,6 +965,8 @@ function Content({ section, id }: { section: string; id?: string }) {
       return <Settings />;
     case "backups":
       return <Backups />;
+    case "workflow-drift":
+      return <DriftInbox />;
     case "metrics":
       return <Metrics />;
     default:
