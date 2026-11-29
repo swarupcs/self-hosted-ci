@@ -5,20 +5,27 @@ import { and, eq, inArray, notInArray, sql } from "drizzle-orm";
 import { ormFor, schema, transaction, type DB } from "@self-hosted-ci/database";
 import {
   policySchema,
+  compatible,
+  selectCandidates,
   repositoryEligibilityOverride,
   runnerRoutingOverride,
   type RepositoryPolicy,
 } from "@self-hosted-ci/shared";
 import type { PoolClient } from "pg";
 import type { GitHubSync } from "../github.js";
-import { inspectWorkflowFile, onboardingSnippet } from "../inventory.js";
+import { inspectRunnerRouting, onboardingSnippet } from "../inventory.js";
 import { audit } from "../queue.js";
 import { conflict, notFound } from "../errors.js";
 import type { Environment } from "../config.js";
-import { routingRequestKey, routingStateKey } from "../runner-routing.js";
+import {
+  desiredRouting,
+  routingRequestKey,
+  routingStateKey,
+} from "../runner-routing.js";
 import { notifyQueue } from "../queue-signals.js";
 import {
   effectiveRepositoryPolicy,
+  observedVisibility,
   invalidateRepositoryExecution,
   lockRepositoryPolicy,
   materializePolicy,
@@ -26,6 +33,8 @@ import {
   repositorySecurityInvalidated,
 } from "../repository-policy.js";
 import { recentAuth } from "./auth.js";
+import { inspectRepositoryStack } from "../repository-stack.js";
+import { readSettings, workerHealth } from "../scheduler.js";
 
 async function applyPolicy(
   c: PoolClient,
@@ -461,58 +470,246 @@ export function repositories(
       await db.pool.query("SELECT * FROM repositories WHERE id=$1", [id])
     ).rows[0];
     if (!repo) throw notFound("Unknown repository");
-    const workflows = (
-      await db.pool.query(
-        "SELECT * FROM workflows WHERE repo_id=$1 ORDER BY name LIMIT 20",
+    const branch =
+      typeof repo.metadata?.default_branch === "string"
+        ? repo.metadata.default_branch
+        : undefined;
+    const access =
+      repo.metadata?.installed !== false && !repo.metadata?.visibilityPending;
+    const [
+      workflowRows,
+      profiles,
+      workers,
+      savedRouting,
+      schedulingSettings,
+      stack,
+    ] = await Promise.all([
+      db.pool.query(
+        "SELECT * FROM workflows WHERE repo_id=$1 ORDER BY (state='active') DESC,name LIMIT 21",
         [id],
-      )
-    ).rows;
-    const profile =
-      (
-        await db.pool.query(
-          "SELECT value->>'defaultProfile' AS p FROM system_settings WHERE key='scheduler'",
-        )
-      ).rows[0]?.p ?? "node";
+      ),
+      db.pool.query(
+        "SELECT name,architecture,image,cpu,memory_mb FROM runner_profiles WHERE approved ORDER BY name,architecture",
+      ),
+      db.pool.query(
+        "SELECT id,name,state,priority,capabilities,heartbeat_at,credential_expires_at,agent_state FROM servers WHERE state IN ('active','standby') ORDER BY priority,id LIMIT 100",
+      ),
+      db.orm.query.githubSyncState.findFirst({
+        where: eq(schema.githubSyncState.key, routingStateKey(id)),
+      }),
+      db.orm.query.systemSettings.findFirst({
+        where: eq(schema.systemSettings.key, "scheduler"),
+      }),
+      access && Date.now() >= (sync.github.blockedUntil ?? 0)
+        ? inspectRepositoryStack(sync.github, repo.name, branch).catch(() => ({
+            evidence: [],
+            complete: false,
+          }))
+        : { evidence: [], complete: false },
+    ]);
+    const workflows = workflowRows.rows.slice(0, 20);
+    const routes =
+      z
+        .object({
+          workflows: z.array(
+            z.object({
+              id: z.union([z.string(), z.number()]),
+              routes: z
+                .array(
+                  z.object({
+                    variable: z.string(),
+                    status: z.string(),
+                    actual: z.string(),
+                  }),
+                )
+                .default([]),
+            }),
+          ),
+        })
+        .safeParse(savedRouting?.value).data?.workflows ?? [];
+    const policy = policySchema.safeParse(repo.policy).data;
     const instance = sync.github.c.instance?.name ?? "personal-ci";
+    const technologies = new Set(
+      stack.evidence.map((entry) => entry.technology),
+    );
+    const monorepo = [
+      "Turborepo",
+      "JavaScript workspaces",
+      "pnpm workspaces",
+    ].some((tech) => technologies.has(tech));
+    const profile = policy?.profile ?? (monorepo ? "monorepo" : "node");
+    const candidates = workers.rows.flatMap((worker) => {
+      const { capabilities, issues } = workerHealth(
+        worker,
+        env.AGENT_OFFLINE_THRESHOLD_SECONDS,
+      );
+      return capabilities &&
+        !issues.length &&
+        !capabilities.pressure &&
+        !["paused", "draining"].includes(worker.agent_state?.scheduling)
+        ? [
+            {
+              id: worker.id,
+              name: worker.name,
+              state: worker.state,
+              priority: worker.priority,
+              healthy: true,
+              architecture: capabilities.architecture,
+              load: 0,
+              capabilities,
+            },
+          ]
+        : [];
+    });
+    const settings = readSettings(schedulingSettings?.value);
+    const selectable = new Set(
+      policy && !settings.paused
+        ? selectCandidates(settings, policy, candidates).servers.map(
+            (server) => server.id,
+          )
+        : [],
+    );
+    const healthy = candidates.filter(({ id }) => selectable.has(id));
     const reports = [];
     for (const w of workflows) {
       if (!/^\.github\/workflows\/[a-zA-Z0-9_.-]+\.ya?ml$/.test(w.path)) {
         reports.push({
           workflow: w.name,
           path: w.path,
+          state: w.state,
           error: "Unsupported workflow path",
         });
         continue;
       }
       try {
+        if (!access || Date.now() < (sync.github.blockedUntil ?? 0))
+          throw new Error("unavailable");
         const result = await sync.github.api.rest.repos.getContent({
           owner: sync.github.c.github.owner,
           repo: repo.name,
           path: w.path,
+          ref: branch,
         });
-        if (Array.isArray(result.data) || !("content" in result.data))
+        if (
+          Array.isArray(result.data) ||
+          !("content" in result.data) ||
+          result.data.encoding !== "base64" ||
+          result.data.size > 1024 ** 2
+        )
           throw new Error("unavailable");
+        const inspection = inspectRunnerRouting(
+          Buffer.from(result.data.content, "base64").toString("utf8"),
+          instance,
+        );
+        const routing = routes.find((item) => String(item.id) === String(w.id));
+        const selfHosted =
+          desiredRouting(
+            repo.policy,
+            repo.eligible,
+            Number(w.id),
+            repo.metadata,
+          ) === "self-hosted";
+        const jobs = inspection.jobs.map((job) => {
+          const guarded =
+            !inspection.warnings.some((warning) =>
+              warning.includes("never route"),
+            ) && !inspection.dynamicReference
+              ? inspection.guardedJobs.find(
+                  (route) => route.name === job.name && route.branch === branch,
+                )
+              : undefined;
+          const routedLabels = guarded?.labels ?? job.labels;
+          const labelled = profiles.rows.find((p) =>
+            compatible(routedLabels, p.name, p.architecture, instance),
+          );
+          const profileName =
+            job.features.services ||
+            job.features.container ||
+            job.features.imageBuild
+              ? null
+              : job.features.browser
+                ? "playwright"
+                : labelled
+                  ? labelled.name
+                  : profile;
+          const matching = profiles.rows.filter(
+            (p) =>
+              p.name === profileName &&
+              (job.architecture === "portable" ||
+                job.architecture === p.architecture) &&
+              (!policy || policy.architectures.includes(p.architecture)) &&
+              (!policy?.profile || policy.profile === p.name),
+          );
+          const verified = matching.map((p) => ({
+            name: p.name,
+            architecture: p.architecture,
+            cpu: p.cpu,
+            memoryMb: p.memory_mb,
+            workers: healthy.filter(
+              ({ capabilities }) =>
+                capabilities.architecture === p.architecture &&
+                capabilities.images.some(
+                  (i) => i.verified && i.image === p.image,
+                ),
+            ).length,
+          }));
+          const platform =
+            job.runner === "platform" &&
+            job.status === "labels-compatible" &&
+            !inspection.warnings.length;
+          const synchronized =
+            guarded &&
+            routing?.routes.some(
+              (route) =>
+                route.variable === guarded.variable &&
+                route.status === "configured" &&
+                route.actual === "self-hosted",
+            );
+          const supportedRoute = Boolean(
+            selfHosted &&
+            (platform || synchronized) &&
+            matching.some((p) =>
+              compatible(routedLabels, p.name, p.architecture, instance),
+            ),
+          );
+          return { ...job, profileName, profiles: verified, supportedRoute };
+        });
         reports.push({
           workflow: w.name,
           path: w.path,
           state: w.state,
           editUrl: `${repo.metadata?.html_url ?? ""}/edit/${repo.metadata?.default_branch ?? "main"}/${w.path}`,
-          ...inspectWorkflowFile(
-            Buffer.from(result.data.content, "base64").toString("utf8"),
-            instance,
-          ),
+          ...inspection,
+          jobs,
         });
       } catch {
         reports.push({
           workflow: w.name,
           path: w.path,
+          state: w.state,
           error:
             "Workflow content unavailable; Contents read permission may be missing",
         });
       }
     }
-    const jobs = reports.flatMap((r) =>
-      "jobs" in r ? (r.jobs as { status: string }[]) : [],
+    const active = reports.filter((report) => report.state === "active");
+    const jobs = active.flatMap((r) => ("jobs" in r ? (r.jobs ?? []) : []));
+    const coverage =
+      active.length > 0 &&
+      active.every((r) => "jobs" in r && r.jobs?.length) &&
+      workflowRows.rows.length <= 20;
+    const routingReady = Boolean(
+      coverage && jobs.length && jobs.every((j) => j.supportedRoute),
+    );
+    const infrastructureReady = Boolean(
+      jobs.length && jobs.every((j) => j.profiles.some((p) => p.workers > 0)),
+    );
+    const trusted = policy?.trusted === true;
+    const admittedVisibility = observedVisibility(repo) === "private";
+    const allowed = Boolean(
+      branch &&
+      policy?.branches.includes(branch) &&
+      policy.events.includes("push"),
     );
     res.json({
       repository: repo.name,
@@ -521,11 +718,47 @@ export function repositories(
       trusted: !!repo.policy?.trusted,
       actionsEnabled: workflows.length > 0,
       workflows: reports,
+      stack,
+      readiness: [
+        {
+          label: "Installation and verified repository identity",
+          ready: access && !!branch && stack.complete,
+        },
+        {
+          label: "Repository eligible for isolated self-hosted execution",
+          ready: repo.eligible && admittedVisibility,
+        },
+        { label: "Repository trusted", ready: trusted },
+        {
+          label: "CI enabled and default-branch push allowed",
+          ready: !!policy?.enabled && !policy.paused && allowed,
+        },
+        {
+          label: "Active workflows have reviewed self-hosted routes",
+          ready: routingReady,
+        },
+        {
+          label:
+            "Recommended profiles have a healthy worker with a verified image",
+          ready: infrastructureReady,
+        },
+      ],
       status: !workflows.length
         ? "no-workflows"
-        : jobs.length && jobs.every((j) => j.status === "labels-compatible")
-          ? "onboarded"
-          : "requires-onboarding",
+        : !repo.eligible || !access || !admittedVisibility
+          ? "blocked-by-policy"
+          : !trusted
+            ? "trust-approval-required"
+            : !routingReady
+              ? "workflow-review-required"
+              : !infrastructureReady
+                ? "infrastructure-required"
+                : !stack.complete ||
+                    !policy?.enabled ||
+                    policy.paused ||
+                    !allowed
+                  ? "configuration-required"
+                  : "onboarded",
       snippet: onboardingSnippet(profile, instance),
       notice:
         "The platform never edits external repositories automatically. Apply the snippet in a reviewed commit.",

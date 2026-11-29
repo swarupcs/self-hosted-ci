@@ -554,6 +554,44 @@ function Onboarding({ id }: { id: string }) {
       <p>
         <Badge value={d.status} /> {d.notice}
       </p>
+      {d.readiness && (
+        <>
+          <h3>Self-hosted readiness</h3>
+          <ul className="list">
+            {d.readiness.map((item: { label: string; ready: boolean }) => (
+              <li key={item.label}>
+                <Badge value={item.ready ? "ready" : "review required"} />{" "}
+                {item.label}
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+      {d.stack && (
+        <>
+          <h3>Detected technology</h3>
+          {!d.stack.complete && (
+            <p className="muted">Repository file inspection was incomplete.</p>
+          )}
+          {!d.stack.evidence.length && (
+            <p>No technology evidence was found in the inspected files.</p>
+          )}
+          <ul className="list">
+            {d.stack.evidence.map(
+              (item: {
+                technology: string;
+                source: string;
+                confidence: string;
+              }) => (
+                <li key={item.technology}>
+                  {item.technology} · {item.source} · {item.confidence}{" "}
+                  confidence
+                </li>
+              ),
+            )}
+          </ul>
+        </>
+      )}
       <h3>Portable runner labels</h3>
       <pre>{d.snippet}</pre>
       <button
@@ -591,10 +629,45 @@ function Onboarding({ id }: { id: string }) {
                 {w.jobs.map((j: any) => (
                   <li key={j.name}>
                     <strong>{j.name}</strong> <Badge value={j.status} />{" "}
+                    {j.line && <span className="muted">Line {j.line} · </span>}
                     <code>{JSON.stringify(j.labels)}</code>{" "}
                     <span className="muted">
                       {j.runner} · {j.architecture}
                     </span>
+                    {j.features?.services && (
+                      <p>
+                        Review an isolated service setup or keep this job on
+                        GitHub-hosted runners.
+                      </p>
+                    )}
+                    {j.features?.imageBuild && (
+                      <p>
+                        Review the isolated BuildKit workflow and its dedicated
+                        builder requirements.
+                      </p>
+                    )}
+                    {j.profileName && (
+                      <p>Profile to review · {j.profileName}</p>
+                    )}
+                    {!!j.profiles?.length && (
+                      <ul>
+                        {j.profiles.map(
+                          (p: {
+                            name: string;
+                            architecture: string;
+                            cpu: number;
+                            memoryMb: number;
+                            workers: number;
+                          }) => (
+                            <li key={p.architecture}>
+                              {p.architecture} · {p.cpu} CPU · {p.memoryMb} MiB
+                              · {p.workers} verified worker
+                              {p.workers === 1 ? "" : "s"}
+                            </li>
+                          ),
+                        )}
+                      </ul>
+                    )}
                     {j.reasons.length > 0 && (
                       <ul>
                         {j.reasons.map((x: string) => (

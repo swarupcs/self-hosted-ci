@@ -7,8 +7,8 @@ This checklist tracks phased delivery. The first commit records the starting poi
 - [x] Phase 2. Report and retain bounded core host telemetry, with freshness and history in the server dashboard. Additional per-device/runtime inventory remains in Phase 4.
 - [x] Phase 3. Enforce worker-specific infrastructure floors and CI ceilings, with opt-in adaptive admission and capacity wait reasons. Additional placement scoring and recommendations remain open.
 - [ ] Phase 4 partial. Host alerts, reboot observation, and managed runner maintenance preview are published. Runtime disk accounting, cleanup policy, and live reboot validation remain open.
-- [ ] Phase 5 in progress. Inspect technology stacks and workflow compatibility, recommend profiles, and explain onboarding readiness.
-- [ ] Phase 6. Add reviewed migration proposals, policy templates, drift, and repository activity.
+- [x] Phase 5. Inspect bounded repository metadata and workflows, report stack evidence, recommend profiles, and show self-hosted readiness. Dependency traversal and deep technology detection remain open.
+- [ ] Phase 6 in progress. Add reviewed migration proposals, policy templates, drift, and repository activity.
 - [ ] Phase 7. Verify migrations, mixed-version compatibility, security, dashboard behavior, and deployment instructions.
 
 ## Starting point
@@ -48,3 +48,11 @@ Open **Servers → server → Health → Maintenance preview** for managed runne
 The heartbeat records new host OOM kills on the same boot, a detected reboot, and state-filesystem pressure or recovery. Disk alerts enter below 5% available blocks or 2% free inodes and clear at 7% available blocks and 3% free inodes. Transition notifications are bounded by a five-minute worker cooldown. Subscribe to `worker.host-reboot`, `worker.host-oom`, `worker.host-disk-low`, and `worker.host-disk-recovered` through the existing notification preferences if needed. Existing signed delivery uses `NOTIFICATION_WEBHOOK_URL` and `NOTIFICATION_WEBHOOK_SECRET`.
 
 A PostgreSQL integration test sends a newer boot sample twice and verifies a single worker-specific event. Preview performs read-only database queries and accesses no Docker storage. Runtime filesystem and cache inventories, cleanup automation, and a live reboot exercise remain pending.
+
+## Repository onboarding
+
+Open a repository’s **Onboarding** tab. The report inspects its default branch through the existing GitHub App with **Contents: read**. Requests are bounded to the root inventory, a small JavaScript manifest, and up to 20 workflow files. No repository code or expressions run during inspection. Database client dependencies are evidence of libraries only. Workflow-level service declarations still require manual review.
+
+Per-job results show YAML locations, compatibility findings, approved profile candidates, architecture, allocations, and workers with verified images that match current placement rules. The checklist combines installation access, trust, visibility, CI enablement, reviewed routing and worker availability. Guarded selectors use the existing recognized routing patterns and observed synchronized variables. The live scheduler remains the authority for admission, dynamic capacity, and policy. Public self-hosted execution stays subject to current security restrictions.
+
+The focused scanner and routing suites passed 22 tests, including unsafe Playwright installation, malformed steps, and the distinction between a database client and infrastructure. Unresolved expressions, third-party composite or reusable definitions, vendored or nested manifests, and scanning beyond the request bounds still require review.

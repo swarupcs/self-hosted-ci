@@ -1,4 +1,4 @@
-import { parse } from "yaml";
+import { isNode, LineCounter, parse, parseDocument } from "yaml";
 type Job = Record<string, unknown>;
 const unsafeEvents = ["pull_request_target", "workflow_run", "issue_comment"];
 function labelsOf(runs: unknown) {
@@ -9,7 +9,7 @@ function labelsOf(runs: unknown) {
     return labelsOf((runs as { labels: unknown }).labels);
   return [];
 }
-function inspectJob(name: string, job: Job, instance: string) {
+function inspectJob(name: string, job: Job, instance: string, line?: number) {
   const labels = labelsOf(job["runs-on"]);
   const lower = labels.map((l) => l.toLowerCase());
   const reasons: string[] = [];
@@ -31,12 +31,35 @@ function inspectJob(name: string, job: Job, instance: string) {
   if (job.container) reasons.push("Job containers are unsupported");
   if (job.services) reasons.push("Service containers are unsupported");
   const steps = Array.isArray(job.steps)
-    ? (job.steps as { uses?: string; run?: string }[])
+    ? job.steps.slice(0, 250).flatMap((step) => {
+        if (!step || typeof step !== "object") return [];
+        return [
+          {
+            uses: typeof step.uses === "string" ? step.uses : "",
+            run: typeof step.run === "string" ? step.run : "",
+          },
+        ];
+      })
     : [];
   if (steps.some((s) => s.uses?.startsWith("docker://")))
     reasons.push("Docker actions are unsupported");
   if (steps.some((s) => /\bsudo\b/.test(s.run ?? "")))
     reasons.push("Runner workflows cannot require sudo");
+  const browserSystemInstall = steps.some((s) =>
+    /\bplaywright\s+install(?:-deps|[^\n]*--with-deps)/i.test(s.run),
+  );
+  if (browserSystemInstall)
+    reasons.push(
+      "Use a reviewed browser runner image with system dependencies preinstalled",
+    );
+  if (
+    steps.some((s) =>
+      /docker\/(?:build-push-action|setup-buildx-action)@/.test(s.uses),
+    )
+  )
+    reasons.push(
+      "Image publishing requires a reviewed isolated builder or a GitHub-hosted job",
+    );
   if (
     steps.some((s) =>
       /--privileged|docker\s+run|docker\s+build/.test(s.run ?? ""),
@@ -47,8 +70,36 @@ function inspectJob(name: string, job: Job, instance: string) {
     );
   return {
     name,
+    line,
     labels,
     runner,
+    features: {
+      matrix: !!(
+        job.strategy &&
+        typeof job.strategy === "object" &&
+        "matrix" in job.strategy
+      ),
+      reusable: typeof job.uses === "string",
+      environment: !!job.environment,
+      permissions: job.permissions !== undefined,
+      services: !!job.services,
+      container: !!job.container,
+      browser: steps.some(
+        (s) =>
+          /playwright|cypress/i.test(s.run) ||
+          /playwright|cypress/i.test(s.uses),
+      ),
+      browserSystemInstall,
+      imageBuild: steps.some(
+        (s) =>
+          /docker\/(?:build-push-action|setup-buildx-action)@/.test(s.uses) ||
+          /\b(?:docker\s+(?:build|push)|buildctl\b)/.test(s.run),
+      ),
+      cache: steps.some((s) => /^actions\/cache(?:@|\/)/.test(s.uses)),
+      artifacts: steps.some((s) =>
+        /^actions\/(?:upload|download)-artifact@/.test(s.uses),
+      ),
+    },
     migrationFallback:
       typeof job["runs-on"] === "string" &&
       hostedLabel.test(job["runs-on"]) &&
@@ -72,7 +123,10 @@ export function inspectWorkflow(source: string, instance = "personal-ci") {
 /** Static onboarding analysis of one workflow file. It never executes or modifies the workflow. */
 export function inspectWorkflowFile(source: string, instance = "personal-ci") {
   if (source.length > 1024 * 1024) throw new Error("Workflow is too large");
-  const workflow = parse(source, { maxAliasCount: 50 }) as {
+  const lineCounter = new LineCounter();
+  const doc = parseDocument(source, { lineCounter });
+  if (doc.errors.length) throw doc.errors[0];
+  const workflow = doc.toJS({ maxAliasCount: 50 }) as {
     on?: unknown;
     true?: unknown;
     jobs?: Record<string, Job>;
@@ -96,10 +150,22 @@ export function inspectWorkflowFile(source: string, instance = "personal-ci") {
     warnings.push(
       "The scheduler provisions only push and workflow_dispatch; pull request routing requires separate review",
     );
-  const jobs = Object.entries(workflow?.jobs ?? {}).map(([name, job]) =>
-    inspectJob(name, job ?? {}, instance),
-  );
-  return { triggers, warnings, jobs };
+  const entries = Object.entries(workflow?.jobs ?? {});
+  if (entries.length > 250) throw new Error("Too many jobs in workflow");
+  const jobs = entries.map(([name, job]) => {
+    const value = doc.getIn(["jobs", name], true);
+    const line =
+      isNode(value) && value.range
+        ? lineCounter.linePos(value.range[0]).line
+        : undefined;
+    return inspectJob(name, job ?? {}, instance, line);
+  });
+  return {
+    triggers,
+    warnings,
+    jobs,
+    workflowPermissions: doc.has("permissions"),
+  };
 }
 /** Portable runs-on snippet for onboarding; contains no architecture label unless required. */
 export function onboardingSnippet(profile: string, instance = "personal-ci") {
@@ -160,6 +226,7 @@ export function inspectRunnerRouting(source: string, instance: string) {
     {
       branch: string;
       labels: string[];
+      jobs: string[];
       occurrences: number;
       dispatchSelfHosted: boolean;
     }
@@ -182,6 +249,7 @@ export function inspectRunnerRouting(source: string, instance: string) {
           flags.set(variable!, {
             branch: branch!,
             labels,
+            jobs: [name],
             occurrences: 1,
             dispatchSelfHosted: false,
           });
@@ -209,6 +277,7 @@ export function inspectRunnerRouting(source: string, instance: string) {
         flags.set(variable!, {
           branch: branch!,
           labels: inspected.labels,
+          jobs: [name, hosted[0]![0]],
           occurrences: 2,
           dispatchSelfHosted: expression(job.if).includes(
             "'workflow_dispatch'",
@@ -251,6 +320,11 @@ export function inspectRunnerRouting(source: string, instance: string) {
       };
     }),
     dynamicReference,
+    guardedJobs: switches.flatMap(({ variable, branch, labels }) =>
+      flags
+        .get(variable)!
+        .jobs.map((name) => ({ name, variable, branch, labels })),
+    ),
     switches: inspection.triggers.some((t) => unsafeEvents.includes(t))
       ? []
       : switches,
