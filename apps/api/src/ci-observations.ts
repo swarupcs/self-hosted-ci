@@ -1,3 +1,7 @@
+import {
+  privateAdmission,
+  runAfterRepositoryReview,
+} from "./repository-policy.js";
 import { createHash } from "node:crypto";
 import express from "express";
 import { SaxesParser } from "saxes";
@@ -128,7 +132,7 @@ export function observationIngress(db: DB, env: Environment): express.Router {
       throw new HttpError(403, "Repository is not enabled for CI observations");
     const run = (
       await db.pool.query(
-        `SELECT wr.attempt,wr.branch,wr.event,wr.status,r.name,r.eligible,r.policy FROM workflow_runs wr
+        `SELECT wr.attempt,wr.branch,wr.event,wr.status,r.name,(${privateAdmission} AND ${runAfterRepositoryReview}) AS eligible,r.policy FROM workflow_runs wr
        JOIN repositories r ON r.id=wr.repo_id WHERE wr.id=$1 AND wr.repo_id=$2 AND wr.head_repo_id=r.id`,
         [claims.run_id, claims.repository_id],
       )

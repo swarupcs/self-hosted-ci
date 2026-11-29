@@ -227,7 +227,34 @@ export class GitHub {
       })();
     }
   }
-  async jit(repo: string, name: string, labels: string[]) {
+  async jit(
+    repo: string,
+    name: string,
+    labels: string[],
+    repositoryId: number,
+  ) {
+    const { owner } = this.c.github;
+    const { data } = await this.api.request("GET /repos/{owner}/{repo}", {
+      owner,
+      repo,
+    });
+    // Repository-level JIT configuration can take any compatible job. Never register
+    // one against a public repository, a reused name, or an unverified GitHub scope.
+    if (
+      Number(data.id) !== repositoryId ||
+      data.private !== true ||
+      (data.visibility !== undefined && data.visibility !== "private") ||
+      data.fork ||
+      data.archived ||
+      data.disabled ||
+      data.owner.login.toLowerCase() !== owner.toLowerCase()
+    )
+      throw Object.assign(
+        new Error(
+          "Repository identity or visibility is not authorized for runner registration",
+        ),
+        { status: 409 },
+      );
     return (
       await this.api.request(
         "POST /repos/{owner}/{repo}/actions/runners/generate-jitconfig",

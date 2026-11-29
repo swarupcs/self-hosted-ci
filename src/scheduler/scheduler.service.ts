@@ -312,13 +312,18 @@ export class Manager {
       this.store.setState(`served:${job.repoId}`, String(Date.now()));
       try {
         this.store.patch(r.name, { status: "registering" });
-        const jit = await this.github.jit(this.repo(r.repoId).name, r.name, [
-          "self-hosted",
-          "linux",
-          h.architecture === "amd64" ? "X64" : "ARM64",
-          this.c.instance.name,
-          profile,
-        ]);
+        const jit = await this.github.jit(
+          this.repo(r.repoId).name,
+          r.name,
+          [
+            "self-hosted",
+            "linux",
+            h.architecture === "amd64" ? "X64" : "ARM64",
+            this.c.instance.name,
+            profile,
+          ],
+          r.repoId,
+        );
         this.store.patch(r.name, {
           githubId: jit.runner.id,
           status: "provisioning",

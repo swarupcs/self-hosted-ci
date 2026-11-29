@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
-import { randomUUID } from "node:crypto";
+import { createHmac, randomUUID } from "node:crypto";
 import { database, migrate } from "../../packages/database/src/index.js";
 import { createApp } from "../../apps/api/src/app.js";
 import { passwordHash, cipher } from "../../apps/api/src/crypto.js";
@@ -39,7 +39,10 @@ describe.skipIf(!url)(
     };
     const remote: { name: string; id: number; busy: boolean }[] = [];
     const github = {
-      c: { instance: { name: "personal-ci" }, github: { owner: "owner" } },
+      c: {
+        instance: { name: "personal-ci" },
+        github: { owner: "owner", installation_id: 1 },
+      },
       jit: async (_repo: string, name: string) => {
         calls.jit.push(name);
         return {
@@ -51,6 +54,26 @@ describe.skipIf(!url)(
       remove: async (_repo: string, id: number) => void calls.removed.push(id),
       api: {
         request: async (route: string) => void calls.requests.push(route),
+        rest: {
+          repos: {
+            get: async () => ({
+              data: {
+                id: 919205,
+                private: false,
+                visibility: "public",
+                owner: { login: "owner" },
+              },
+            }),
+            getBranch: async ({ branch }: { branch: string }) => ({
+              data: { protected: branch === "main" },
+            }),
+          },
+          actions: {
+            getWorkflow: async ({ workflow_id }: { workflow_id: number }) => ({
+              data: { id: workflow_id, state: "active" },
+            }),
+          },
+        },
       },
     } as unknown as GitHub;
     const sync = { github } as unknown as GitHubSync;
@@ -1051,6 +1074,20 @@ describe.skipIf(!url)(
       );
       expect((await reconcile()).desired).toBe("github-hosted");
       expect(flag).toBe("false");
+      expect(
+        (
+          await mutate("patch", `/api/v1/repositories/${id}/routing`, {
+            routing: "self-hosted",
+            workflowId: workflow.id,
+          })
+        ).status,
+      ).toBe(202);
+      flag = "true";
+      expect((await reconcile()).workflows[0]).toMatchObject({
+        desired: "self-hosted",
+        status: "blocked",
+      });
+      expect(flag).toBe("true");
     });
     it("discovers an installation repository, inventories workflows, and rechecks trust after visibility changes", async () => {
       const id = 919195,
@@ -1148,6 +1185,186 @@ describe.skipIf(!url)(
           runnerRouting: "github-hosted",
         },
       });
+    });
+
+    it("previews and applies repository settings and fails closed on a signed visibility change", async () => {
+      const id = 919200;
+      const pathname = "/api/v1/settings/repository-policy";
+      const repo = `/api/v1/repositories/${id}`;
+      await db.pool.query(
+        `INSERT INTO repositories(id,name,eligible,metadata,policy)
+          VALUES($1,'policy-fixture',true,'{"installed":true,"visibility":"private","identityReasons":[]}',
+            '{"trusted":true,"enabled":true,"branches":["main"],"events":["push"]}')`,
+        [id],
+      );
+      await db.pool.query(
+        "INSERT INTO build_cache_namespaces(repo_id,enabled,writable,quota_bytes,retention_days) VALUES($1,true,true,1048576,7)",
+        [id],
+      );
+      expect((await request(app).get(pathname)).status).toBe(401);
+      expect((await get(pathname)).body.settings.visibilityPolicy).toBe(
+        "private-only",
+      );
+      expect((await get(repo + "/effective-policy")).body.effectiveRunner).toBe(
+        "self-hosted",
+      );
+      const proposed = {
+        visibilityPolicy: "selected-repositories",
+        privateDefaultRunner: "github-hosted",
+      };
+      const preview = await mutate("post", pathname + "/preview", proposed);
+      expect(preview.status).toBe(200);
+      expect(preview.body.changes).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            name: "policy-fixture",
+            after: expect.objectContaining({ eligible: false }),
+          }),
+        ]),
+      );
+      expect((await get(pathname)).body.settings.visibilityPolicy).toBe(
+        "private-only",
+      );
+      expect((await mutate("patch", pathname, proposed)).status).toBe(200);
+      expect(
+        (await mutate("patch", pathname, { allowRepositoryOverrides: false }))
+          .body.settings,
+      ).toMatchObject({
+        visibilityPolicy: "selected-repositories",
+        privateDefaultRunner: "github-hosted",
+        allowRepositoryOverrides: false,
+      });
+      expect(
+        (await mutate("patch", repo + "/eligibility", { override: "allow" }))
+          .body.eligible,
+      ).toBe(false);
+      expect(
+        (await mutate("patch", pathname, { allowRepositoryOverrides: true }))
+          .status,
+      ).toBe(200);
+      expect((await get(repo + "/effective-policy")).body).toMatchObject({
+        eligible: true,
+        desiredRunner: "github-hosted",
+      });
+      expect(
+        (await mutate("patch", repo + "/routing", { routing: "self-hosted" }))
+          .status,
+      ).toBe(202);
+      expect((await get(repo + "/effective-policy")).body.effectiveRunner).toBe(
+        "self-hosted",
+      );
+      const bulkPreview = await mutate(
+        "post",
+        "/api/v1/repositories/bulk/preview",
+        { ids: [id, id + 1], changes: { eligibilityOverride: "deny" } },
+      );
+      expect(bulkPreview.body.items).toMatchObject([
+        { id, after: { effectiveRunner: "blocked" } },
+        { id: id + 1, error: "Unknown repository" },
+      ]);
+      const analytics = await get(
+        `/api/v1/analytics/repository-policy?repositoryId=${id}&visibility=private`,
+      );
+      expect(analytics.status).toBe(200);
+      expect(analytics.body.repositories).toMatchObject([
+        { visibility: "private", repositories: 1, eligible: 1, trusted: 1 },
+      ]);
+      const secret = "disposable-visibility-test";
+      const prior = process.env.GITHUB_WEBHOOK_SECRET;
+      process.env.GITHUB_WEBHOOK_SECRET = secret;
+      const body = JSON.stringify({
+        action: "publicized",
+        installation: { id: 1 },
+        repository: { id },
+      });
+      const delivery = randomUUID();
+      try {
+        const send = (signature: string) =>
+          request(app)
+            .post("/api/v1/github/webhook")
+            .set("Content-Type", "application/json")
+            .set("X-GitHub-Event", "repository")
+            .set("X-GitHub-Delivery", delivery)
+            .set("X-Hub-Signature-256", signature)
+            .send(body);
+        expect((await send("invalid")).status).toBe(401);
+        const signature =
+          "sha256=" + createHmac("sha256", secret).update(body).digest("hex");
+        expect((await send(signature)).status).toBe(202);
+        expect((await send(signature)).status).toBe(202);
+      } finally {
+        if (prior === undefined) delete process.env.GITHUB_WEBHOOK_SECRET;
+        else process.env.GITHUB_WEBHOOK_SECRET = prior;
+      }
+      expect((await get(repo + "/effective-policy")).body).toMatchObject({
+        desiredRunner: "self-hosted",
+        effectiveRunner: "blocked",
+        eligible: false,
+        trusted: false,
+        reasons: expect.arrayContaining([
+          expect.stringContaining("awaiting verification"),
+        ]),
+      });
+      expect(
+        (
+          await db.pool.query(
+            "SELECT enabled,writable FROM build_cache_namespaces WHERE repo_id=$1",
+            [id],
+          )
+        ).rows[0],
+      ).toEqual({ enabled: false, writable: false });
+      expect(
+        (
+          await db.pool.query(
+            "SELECT count(*)::int AS total FROM audit_logs WHERE target=$1 AND action='repository.identity.invalidated'",
+            [String(id)],
+          )
+        ).rows[0].total,
+      ).toBe(1);
+    });
+
+    it("records explicit public trust without permitting public runs", async () => {
+      const id = 919205;
+      const repo = `/api/v1/repositories/${id}`;
+      await db.pool.query(
+        `INSERT INTO repositories(id,name,eligible,metadata,policy)
+         VALUES($1,'approved-public',false,'{"installed":true,"visibility":"public","identityReasons":[]}',
+           '{"trusted":false,"enabled":false,"branches":["main"],"events":["push"],"eligibilityOverride":"allow","runnerRouting":"self-hosted"}')`,
+        [id],
+      );
+      const settings = await mutate(
+        "patch",
+        "/api/v1/settings/repository-policy",
+        { allowPublicSelfHostedExecution: true },
+      );
+      expect(settings.status).toBe(200);
+      expect(
+        (
+          await mutate("post", repo + "/public-trust/approve", {
+            workflows: [84],
+            branches: ["unprotected"],
+          })
+        ).status,
+      ).toBe(409);
+      const approval = await mutate("post", repo + "/public-trust/approve", {
+        workflows: [84],
+        branches: ["main"],
+      });
+      expect(approval.status).toBe(200);
+      expect(approval.body).toMatchObject({
+        visibility: "public",
+        eligible: true,
+        trusted: true,
+        admissionEligible: false,
+        desiredRunner: "self-hosted",
+        effectiveRunner: "blocked",
+      });
+      expect(
+        (await get(repo + "/effective-policy?workflowId=85")).body,
+      ).toMatchObject({ trusted: false, effectiveRunner: "blocked" });
+      expect(
+        (await mutate("post", repo + "/public-trust/revoke")).body,
+      ).toMatchObject({ trusted: false, publicTrust: null });
     });
   },
 );

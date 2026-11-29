@@ -75,10 +75,87 @@ export function Analytics() {
       ) : (
         <>
           <AnalyticsBody d={q.data} />
+          <PolicyAnalytics range={query} />
           <StepPerformance hours={hours} from={custom?.from} to={custom?.to} />
         </>
       )}
     </>
+  );
+}
+function PolicyAnalytics({ range }: { range: string }) {
+  const [filters, setFilters] = useState({
+    visibility: "",
+    eligibility: "",
+    runner: "",
+    repositoryId: "",
+    workflowId: "",
+    workerId: "",
+  });
+  const query = new URLSearchParams(range);
+  for (const [key, value] of Object.entries(filters))
+    if (value) query.set(key, value);
+  const q = useQuery({
+    queryKey: ["analytics-repository-policy", query.toString()],
+    queryFn: () => request(`analytics/repository-policy?${query}`),
+  });
+  return (
+    <section className="panel">
+      <h2>Repository policy and execution</h2>
+      <Editor
+        title="Filter repository analytics"
+        label="Filter repository analytics"
+        initial={filters}
+        options={{
+          visibility: ["", "private", "public", "internal", "unknown"].map(
+            (value) => ({ value, label: value || "All visibilities" }),
+          ),
+          eligibility: ["", "eligible", "excluded"].map((value) => ({
+            value,
+            label: value || "All eligibility states",
+          })),
+          runner: ["", "self-hosted", "github-hosted", "unknown"].map(
+            (value) => ({ value, label: value || "All runner types" }),
+          ),
+        }}
+        submit={async (value) => setFilters(value)}
+      />
+      {q.isLoading && <Loading />}
+      {q.error && <Failure error={q.error} retry={() => q.refetch()} />}
+      {q.data && (
+        <>
+          <p className="muted">
+            Repository counts reflect current settings. Execution history
+            includes observed jobs. Unknown runner types are counted separately.
+          </p>
+          <ul className="list">
+            {q.data.repositories.map((r: any) => (
+              <li key={r.visibility}>
+                <strong>{r.visibility}</strong> · {r.repositories} repositories
+                · {r.eligible} eligible · {r.trusted} approved ·{" "}
+                {r.routing_failures} routing failures
+              </li>
+            ))}
+            {q.data.jobs.map((j: any) => (
+              <li key={j.visibility + j.runner}>
+                <strong>
+                  {j.visibility} · {j.runner}
+                </strong>{" "}
+                · {j.jobs} completed · {Math.round((j.success * 100) / j.jobs)}%
+                successful · {duration(j.avg_queue_seconds)} average queue ·{" "}
+                {Math.round(j.reserved_cpu_seconds / 60)} reserved CPU minutes ·{" "}
+                {Math.round(j.reserved_memory_mb_seconds / 60 / 1024)} reserved
+                GB minutes
+              </li>
+            ))}
+            {q.data.blocked.map((j: any) => (
+              <li key={j.visibility + j.reason}>
+                <strong>{j.visibility}</strong> · {j.jobs} blocked · {j.reason}
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+    </section>
   );
 }
 function AnalyticsBody({ d }: { d: any }) {

@@ -216,6 +216,32 @@ export const runnerRoutingOverride = z.enum([
   "self-hosted",
   "github-hosted",
 ]);
+export const repositoryEligibilityOverride = z.enum([
+  "inherit",
+  "allow",
+  "deny",
+]);
+export const repositoryVisibilityPolicy = z.enum([
+  "private-only",
+  "public-only",
+  "private-and-public",
+  "selected-repositories",
+]);
+const runnerPreference = z.enum(["self-hosted", "github-hosted"]);
+export const repositorySettingsSchema = z.strictObject({
+  visibilityPolicy: repositoryVisibilityPolicy.default("private-only"),
+  privateDefaultRunner: runnerPreference.default("self-hosted"),
+  publicDefaultRunner: runnerPreference.default("github-hosted"),
+  allowRepositoryOverrides: z.boolean().default(true),
+  allowPublicSelfHostedExecution: z.boolean().default(false),
+  automaticRepositoryDiscovery: z.boolean().default(true),
+  automaticRoutingReconciliation: z.boolean().default(true),
+});
+export type RepositorySettings = z.infer<typeof repositorySettingsSchema>;
+export const publicTrustInput = z.strictObject({
+  workflows: z.array(z.number().int().positive()).min(1).max(50),
+  branches: z.array(z.string().min(1).max(255)).min(1).max(50),
+});
 const priority = z.enum(["low", "normal", "high", "critical"]);
 const priorityRules = z
   .record(z.string().min(1).max(255), priority)
@@ -227,6 +253,13 @@ export const policySchema = z
     branchPriorities: priorityRules.optional(),
     workflowPriorities: priorityRules.optional(),
     jobPriorities: priorityRules.optional(),
+    eligibilityOverride: repositoryEligibilityOverride.optional(),
+    publicTrust: publicTrustInput
+      .extend({
+        approvedBy: z.string().min(1),
+        approvedAt: z.iso.datetime(),
+      })
+      .optional(),
     runnerRouting: runnerRoutingOverride.optional(),
     workflowRouting: z
       .record(z.string().regex(/^\d+$/), runnerRoutingOverride)

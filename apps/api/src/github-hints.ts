@@ -1,5 +1,6 @@
 import type { PoolClient } from "pg";
 import { z } from "zod";
+import { privateAdmission } from "./repository-policy.js";
 import { notifyQueue } from "./queue-signals.js";
 
 const id = z.number().int().positive();
@@ -48,7 +49,7 @@ export async function recordJobHint(
   const result = await c.query(
     `INSERT INTO github_job_hints(job_id,repo_id,run_id,delivery_id,stage,queued_webhook_at)
      SELECT $1,r.id,$3,$4,$5,CASE WHEN $5=1 THEN now() END
-     FROM repositories r WHERE r.id=$2 AND r.eligible
+     FROM repositories r WHERE r.id=$2 AND ${privateAdmission}
      ON CONFLICT(job_id) DO UPDATE SET
        stage=greatest(github_job_hints.stage,excluded.stage),
        queued_webhook_at=least(github_job_hints.queued_webhook_at,excluded.queued_webhook_at),

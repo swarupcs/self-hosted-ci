@@ -126,7 +126,16 @@ const groups: { label: string; items: [string, string, LucideIcon][] }[] = [
 ];
 /** Status filters offered per list; values match the API's filter expression. */
 const filters: Record<string, string[]> = {
-  repositories: ["needs-review", "trusted", "enabled", "ineligible"],
+  repositories: [
+    "needs-review",
+    "trusted",
+    "enabled",
+    "ineligible",
+    "visibility:private",
+    "visibility:public",
+    "visibility:internal",
+    "visibility:unknown",
+  ],
   workflows: ["active", "disabled_manually", "disabled_inactivity"],
   runs: ["queued", "in_progress", "completed"],
   jobs: ["queued", "in_progress", "completed"],
@@ -480,9 +489,10 @@ function detail(section: string, r: any) {
     case "repositories":
       return (
         <span className="muted">
-          {r.metadata?.visibility ??
-            (r.metadata?.private ? "private" : "public")}{" "}
-          ·{" "}
+          {r.effectivePolicy?.visibility ?? r.metadata?.visibility ?? "unknown"}{" "}
+          · {r.effectivePolicy?.trusted ? "approved" : "review required"} ·{" "}
+          {r.effectivePolicy?.effectiveRunner ?? "unknown"} ·{" "}
+          {r.effectivePolicy?.override ?? "inherit"} ·{" "}
           {r.policy?.assignment ??
             (r.policy?.serverId ? "dedicated" : "global")}{" "}
           · {r.queued} queued · {r.running} running{" "}

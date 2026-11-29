@@ -502,4 +502,63 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
       page.getByRole("button", { name: "Set up two-step sign-in" }),
     ).toBeVisible();
   });
+  test("previews repository exposure, applies policy and displays a blocked public preference", async ({
+    page,
+  }) => {
+    const id = 919450;
+    await db.pool.query(
+      `INSERT INTO repositories(id,name,eligible,metadata,policy)
+       VALUES($1,'public-example',false,'{"visibility":"public","private":false,"installed":true,"identityReasons":[]}',
+         '{"trusted":false,"enabled":false,"branches":["main"],"events":["push"]}')`,
+      [id],
+    );
+    await page.goto("/settings");
+    await page.getByLabel("Email", { exact: true }).fill("browser@example.com");
+    await page
+      .getByLabel("Password", { exact: true })
+      .fill("browser-test-password-only");
+    await page.getByRole("button", { name: "Sign in", exact: true }).click();
+    await page.getByRole("button", { name: "Edit repository policy" }).click();
+    await page
+      .getByRole("combobox", { name: /^Visibility policy/i })
+      .selectOption("private-and-public");
+    await page
+      .getByRole("combobox", { name: /^Public default runner/i })
+      .selectOption("self-hosted");
+    await page
+      .getByRole("button", { name: "Save changes", exact: true })
+      .click();
+    await expect(
+      page.getByRole("heading", { name: "Policy preview" }),
+    ).toBeVisible();
+    await expect(
+      page.getByText("public-example", { exact: true }),
+    ).toBeVisible();
+    await page.getByRole("button", { name: "Apply repository policy" }).click();
+    await page.getByRole("button", { name: "Confirm", exact: true }).click();
+    await expect(
+      page.getByRole("heading", { name: "Policy preview" }),
+    ).toHaveCount(0);
+    await page.goto(`/repositories/${id}`);
+    await expect(
+      page.getByRole("heading", { name: "Effective repository policy" }),
+    ).toBeVisible();
+    await expect(
+      page.getByText("Public self-hosted execution is disabled in Settings", {
+        exact: true,
+      }),
+    ).toBeVisible();
+    await page.getByRole("button", { name: "Change eligibility" }).click();
+    await page
+      .getByRole("combobox", { name: /^Override/ })
+      .selectOption("deny");
+    await page
+      .getByRole("button", { name: "Save changes", exact: true })
+      .click();
+    await expect(
+      page.getByText("Repository eligibility was explicitly denied", {
+        exact: true,
+      }),
+    ).toBeVisible();
+  });
 });

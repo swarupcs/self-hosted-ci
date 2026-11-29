@@ -254,6 +254,107 @@ export function insights(db: DB, env: Environment): express.Router {
       },
     });
   });
+  router.get("/analytics/repository-policy", async (req, res) => {
+    const { from, to } = range.parse(req.query);
+    const input = z
+      .object({
+        visibility: z
+          .enum(["private", "public", "internal", "unknown"])
+          .optional(),
+        repositoryId: z.coerce.number().int().positive().optional(),
+        workflowId: z.coerce.number().int().positive().optional(),
+        workerId: z.uuid().optional(),
+        runner: z.enum(["self-hosted", "github-hosted", "unknown"]).optional(),
+        eligibility: z.enum(["eligible", "excluded"]).optional(),
+      })
+      .parse(req.query);
+    const visibility = `coalesce(r.metadata->>'visibility', CASE
+      WHEN r.metadata->>'private'='false' THEN 'public'
+      WHEN r.metadata->>'private'='true' OR r.eligible THEN 'private' ELSE 'unknown' END)`;
+    const eligible =
+      "coalesce((r.metadata->>'policyEligible')::boolean,r.eligible)";
+    const filter = `($3::bigint IS NULL OR r.id=$3) AND ($4::text IS NULL OR
+      (CASE WHEN ${eligible} THEN 'eligible' ELSE 'excluded' END)=$4)`;
+    const args = [
+      input.visibility ?? null,
+      input.repositoryId ?? null,
+      input.eligibility ?? null,
+    ];
+    const [repositories, jobs, blocked] = await Promise.all([
+      db.pool.query(
+        `SELECT ${visibility} AS visibility,count(*)::int AS repositories,
+            count(*) FILTER(WHERE ${eligible})::int AS eligible,
+            count(*) FILTER(WHERE CASE WHEN ${visibility}='public'
+              THEN r.policy ? 'publicTrust' ELSE r.policy->>'trusted'='true' END)::int AS trusted,
+            count(*) FILTER(WHERE g.value ? 'error' OR EXISTS (
+              SELECT 1 FROM jsonb_array_elements(coalesce(g.value->'workflows','[]'::jsonb)) w
+              WHERE w->>'status' IN ('sync-failed','inspection-failed')
+            ))::int AS routing_failures
+          FROM repositories r LEFT JOIN github_sync_state g ON g.key='runner-routing:'||r.id
+          WHERE ($1::text IS NULL OR ${visibility}=$1)
+            AND ($2::bigint IS NULL OR r.id=$2)
+            AND ($3::text IS NULL OR (CASE WHEN ${eligible} THEN 'eligible' ELSE 'excluded' END)=$3)
+          GROUP BY 1 ORDER BY 1`,
+        args,
+      ),
+      db.pool.query(
+        `WITH recorded AS (
+          SELECT j.*,coalesce(j.metadata->>'execution_visibility',${visibility}) AS visibility,
+            CASE WHEN x.server_id IS NOT NULL THEN 'self-hosted'
+              WHEN j.metadata->>'github_hosted'='true' THEN 'github-hosted' ELSE 'unknown' END AS runner,
+            x.cpu,x.memory_mb,
+            extract(epoch FROM (j.metadata->>'completed_at')::timestamptz-(j.metadata->>'started_at')::timestamptz) AS seconds,
+            extract(epoch FROM (j.metadata->>'started_at')::timestamptz-coalesce(
+              j.metadata->>'queued_at',wr.metadata->>'created_at')::timestamptz) AS queue_seconds
+          FROM jobs j JOIN repositories r ON r.id=j.repo_id JOIN workflow_runs wr ON wr.id=j.run_id
+          LEFT JOIN LATERAL (SELECT server_id,cpu,memory_mb FROM runner_instances
+            WHERE actual_job_id=j.id ORDER BY created_at DESC LIMIT 1) x ON true
+          WHERE j.updated_at BETWEEN $1 AND $2 AND j.status='completed' AND ${filter}
+            AND ($6::bigint IS NULL OR wr.workflow_id=$6) AND ($7::uuid IS NULL OR x.server_id=$7)
+        ) SELECT visibility,runner,count(*)::int AS jobs,
+            count(*) FILTER(WHERE conclusion='success')::int AS success,
+            avg(queue_seconds) FILTER(WHERE queue_seconds>=0) AS avg_queue_seconds,
+            coalesce(sum(cpu*seconds) FILTER(WHERE seconds>0),0) AS reserved_cpu_seconds,
+            coalesce(sum(memory_mb*seconds) FILTER(WHERE seconds>0),0) AS reserved_memory_mb_seconds
+          FROM recorded WHERE ($5::text IS NULL OR visibility=$5) AND ($8::text IS NULL OR runner=$8)
+          GROUP BY 1,2 ORDER BY 1,2`,
+        [
+          from,
+          to,
+          input.repositoryId ?? null,
+          input.eligibility ?? null,
+          input.visibility ?? null,
+          input.workflowId ?? null,
+          input.workerId ?? null,
+          input.runner ?? null,
+        ],
+      ),
+      db.pool.query(
+        `SELECT ${visibility} AS visibility,d.reason,count(*)::int AS jobs
+          FROM job_scheduling_decisions d JOIN jobs j ON j.id=d.job_id
+          JOIN repositories r ON r.id=j.repo_id JOIN workflow_runs wr ON wr.id=j.run_id
+          WHERE d.updated_at BETWEEN $1 AND $2 AND d.unschedulable AND j.status='queued' AND ${filter}
+            AND ($5::text IS NULL OR ${visibility}=$5) AND ($6::bigint IS NULL OR wr.workflow_id=$6)
+            AND ($7::uuid IS NULL OR d.server_id=$7) AND ($8::text IS NULL OR $8='self-hosted')
+          GROUP BY 1,2 ORDER BY jobs DESC LIMIT 50`,
+        [
+          from,
+          to,
+          input.repositoryId ?? null,
+          input.eligibility ?? null,
+          input.visibility ?? null,
+          input.workflowId ?? null,
+          input.workerId ?? null,
+          input.runner ?? null,
+        ],
+      ),
+    ]);
+    res.json({
+      repositories: repositories.rows,
+      jobs: jobs.rows,
+      blocked: blocked.rows,
+    });
+  });
   router.get("/security", async (_req, res) => {
     const [
       servers,

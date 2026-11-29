@@ -2,7 +2,8 @@ import type { DB } from "@self-hosted-ci/database";
 import type { PoolClient } from "pg";
 
 const channel = "ci_queue_v1";
-export type QueueSignal = "github" | "scheduler" | `worker:${string}`;
+export type ControllerSignal = "github" | "scheduler" | "inventory";
+export type QueueSignal = ControllerSignal | `worker:${string}`;
 
 export async function notifyQueue(c: PoolClient, signal: QueueSignal) {
   await c.query("SELECT pg_notify($1,$2)", [channel, signal]);
@@ -14,11 +15,7 @@ export class QueueSignals {
   private stopListening?: () => void;
   connected = false;
 
-  listen(
-    db: DB,
-    onWork: (signal: "github" | "scheduler") => void,
-    warn: () => void,
-  ) {
+  listen(db: DB, onWork: (signal: ControllerSignal) => void, warn: () => void) {
     let stopped = false;
     const listen = async () => {
       if (stopped) return;
@@ -36,7 +33,12 @@ export class QueueSignals {
         client.on("notification", (message) => {
           const signal = message.payload;
           if (message.channel !== channel) return;
-          if (signal === "github" || signal === "scheduler") onWork(signal);
+          if (
+            signal === "github" ||
+            signal === "scheduler" ||
+            signal === "inventory"
+          )
+            onWork(signal);
           else if (signal?.startsWith("worker:"))
             this.waiting.get(signal.slice(7))?.();
         });

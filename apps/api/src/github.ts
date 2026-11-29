@@ -6,6 +6,16 @@ import {
 } from "./runner-routing.js";
 import { sanitizeLog } from "./failure-evidence.js";
 import { jobStage } from "./github-hints.js";
+import { audit } from "./queue.js";
+import {
+  effectiveRepositoryPolicy,
+  invalidateRepositoryExecution,
+  lockRepositoryPolicy,
+  materializePolicy,
+  observedVisibility,
+  readRepositorySettings,
+  repositorySecurityInvalidated,
+} from "./repository-policy.js";
 import { notifyQueue } from "./queue-signals.js";
 import { GitHub } from "@self-hosted-ci/engine/github/github.client";
 /** Reasons a discovered repository may not execute on self-hosted infrastructure. */
@@ -21,11 +31,13 @@ export function eligibilityReasons(
   },
   owner: string,
   management = process.env.MANAGEMENT_REPOSITORY ?? "self-hosted-ci",
+  privateOnly = true,
 ) {
   const reasons: string[] = [];
   if (r.visibility === "internal")
     reasons.push("Internal repositories are rejected");
-  else if (!r.private) reasons.push("Public repositories are rejected");
+  else if (privateOnly && !r.private)
+    reasons.push("Public repositories are rejected");
   if (r.fork) reasons.push("Forks are rejected");
   if (r.archived) reasons.push("Archived repositories are rejected");
   if (r.disabled) reasons.push("Disabled repositories are rejected");
@@ -79,6 +91,7 @@ type WorkflowJob = Pick<
 > & {
   id: number | bigint;
   runner_id?: number | bigint | null;
+  runner_group_name?: string | null;
 };
 const statusStage = (
   column: typeof schema.jobs.status | typeof schema.workflowRuns.status,
@@ -132,11 +145,16 @@ export class GitHubSync {
     runAttempt: number,
     job: WorkflowJob,
     webhookAt?: Date | null,
+    visibility: "public" | "private" = "private",
   ) {
     const table = schema.jobs;
     const metadata = {
-      name: job.name,
+      name: sanitizeLog(job.name).slice(0, 255),
       html_url: job.html_url,
+      execution_visibility: visibility,
+      github_hosted:
+        job.runner_group_name === "GitHub Actions" &&
+        !job.labels.includes("self-hosted"),
       ...(job.steps
         ? {
             steps: job.steps.slice(0, 100).map((step) => ({
@@ -175,7 +193,9 @@ export class GitHubSync {
           target: table.id,
           set: {
             ...values,
-            metadata: sql`${table.metadata} || jsonb_strip_nulls(${JSON.stringify(metadata)}::jsonb)`,
+            metadata: sql`${table.metadata} || jsonb_strip_nulls(${JSON.stringify(metadata)}::jsonb)
+              || CASE WHEN ${table.attempt}=${values.attempt} AND ${table.metadata} ? 'execution_visibility'
+                 THEN jsonb_build_object('execution_visibility',${table.metadata}->'execution_visibility') ELSE '{}'::jsonb END`,
             updatedAt: sql`now()`,
           },
           setWhere: sql`${table.repoId}=${repoId} AND ${table.runId}=${runId} AND
@@ -323,6 +343,9 @@ export class GitHubSync {
         !discovery ||
         Date.now() - discovery.updatedAt.getTime() > 300000
       ) {
+        const revision = await orm.query.githubSyncState.findFirst({
+          where: eq(state.key, "repository-events"),
+        });
         const installation = (
           await this.github.api.request(
             "GET /app/installations/{installation_id}",
@@ -340,61 +363,176 @@ export class GitHubSync {
               : null,
           repositorySelection: installation.repository_selection,
         });
+        if (
+          installation.suspended_at ||
+          (installation.account &&
+            "login" in installation.account &&
+            installation.account.login.toLowerCase() !==
+              this.github.c.github.owner.toLowerCase())
+        ) {
+          await transaction(this.db, async (c) => {
+            await lockRepositoryPolicy(c);
+            const changed = await c.query(
+              `UPDATE repositories SET eligible=false,
+                  metadata=metadata || '{"installed":false,"visibilityPending":true,"policyEligible":false}'::jsonb,
+                  policy=(policy - 'publicTrust') || '{"trusted":false,"enabled":false}'::jsonb,
+                  updated_at=now()
+                WHERE metadata->>'installed' IS DISTINCT FROM 'false' RETURNING id`,
+            );
+            for (const { id } of changed.rows)
+              await invalidateRepositoryExecution(
+                c,
+                Number(id),
+                repositorySecurityInvalidated,
+              );
+          });
+          throw new Error(
+            "GitHub App installation was suspended or transferred",
+          );
+        }
         await this.github.checkInstallation();
         const repos = await this.github.api.paginate(
           "GET /installation/repositories",
           { per_page: 100 },
         );
-        await transaction(this.db, async (_c, tx) => {
-          const t = schema.repositories;
-          // Repositories absent from the installation stay recorded but lose eligibility.
-          await tx.update(t).set({
-            eligible: false,
-            metadata: sql`${t.metadata} || '{"installed":false}'::jsonb`,
+        await transaction(this.db, async (c, tx) => {
+          await lockRepositoryPolicy(c);
+          const latestRevision = await tx.query.githubSyncState.findFirst({
+            where: eq(state.key, "repository-events"),
           });
+          if (latestRevision?.value !== revision?.value) return;
+          const settings = await readRepositorySettings(tx);
+          const t = schema.repositories;
+          const known = new Map(
+            (await tx.select().from(t)).map((row) => [row.id, row]),
+          );
           for (const r of repos) {
-            const reasons = eligibilityReasons(r, this.github.c.github.owner);
+            const previous = known.get(r.id);
+            if (!previous && !settings.automaticRepositoryDiscovery && !force)
+              continue;
+            known.delete(r.id);
+            const visibility =
+              r.visibility ?? (r.private ? "private" : "public");
+            const identityReasons = eligibilityReasons(
+              r,
+              this.github.c.github.owner,
+              undefined,
+              false,
+            );
             const metadata = {
               full_name: r.full_name,
+              ownerId: r.owner.id,
               private: r.private,
               archived: r.archived,
               fork: r.fork,
               default_branch: r.default_branch,
               html_url: r.html_url,
               disabled: r.disabled,
-              visibility: r.visibility ?? (r.private ? "private" : "public"),
+              visibility,
               installed: true,
-              eligibility: reasons,
+              identityReasons,
+              ...(previous?.metadata.trustInvalidatedAt
+                ? { trustInvalidatedAt: previous.metadata.trustInvalidatedAt }
+                : {}),
             };
-            const eligible = reasons.length === 0;
-            // A formerly non-private repository needs a fresh trust review. Routing overrides survive.
+            const previousVisibility = previous && observedVisibility(previous);
+            const identityChanged =
+              previous &&
+              ((previousVisibility !== "unknown" &&
+                previousVisibility !== visibility) ||
+                (previous.metadata.ownerId !== undefined &&
+                  previous.metadata.ownerId !== r.owner.id) ||
+                (previous.metadata.installed !== false &&
+                  identityReasons.length > 0 &&
+                  previous.eligible));
+            let policy = previous?.policy;
+            if (identityChanged) {
+              policy = { ...previous.policy, trusted: false, enabled: false };
+              delete policy.publicTrust;
+            }
+            const result = materializePolicy(
+              { id: r.id, eligible: false, metadata, policy: policy ?? {} },
+              settings,
+            );
             await tx
               .insert(t)
-              .values({ id: r.id, name: r.name, eligible, metadata })
+              .values({ id: r.id, name: r.name, ...result, policy })
               .onConflictDoUpdate({
                 target: t.id,
                 set: {
                   name: r.name,
-                  eligible,
-                  metadata,
-                  policy: eligible
-                    ? sql`CASE WHEN ${t.metadata}->>'visibility' IN ('public','internal')
-                        OR ${t.metadata}->>'private' = 'false'
-                        THEN ${t.policy} || '{"trusted":false,"enabled":false}'::jsonb ELSE ${t.policy} END`
-                    : undefined,
+                  ...result,
+                  policy,
                   updatedAt: sql`now()`,
+                  nextPollAt: identityChanged ? sql`now()` : undefined,
                 },
+                setWhere: sql`${t.name} IS DISTINCT FROM ${r.name}
+                  OR ${t.metadata} IS DISTINCT FROM ${JSON.stringify(result.metadata)}::jsonb
+                  OR ${t.eligible} IS DISTINCT FROM ${result.eligible}`,
               });
+            if (identityChanged) {
+              await invalidateRepositoryExecution(
+                c,
+                r.id,
+                repositorySecurityInvalidated,
+              );
+              await audit(
+                c,
+                "github",
+                "repository.identity.changed",
+                String(r.id),
+                {
+                  previousVisibility,
+                  visibility,
+                  previousOwnerId: previous.metadata.ownerId,
+                  ownerId: r.owner.id,
+                  reasons: identityReasons,
+                },
+              );
+            }
           }
+          for (const row of known.values()) {
+            if (row.metadata.installed === false) continue;
+            const policy: typeof row.policy = {
+              ...row.policy,
+              trusted: false,
+              enabled: false,
+            };
+            delete policy.publicTrust;
+            const result = materializePolicy(
+              {
+                ...row,
+                policy,
+                metadata: { ...row.metadata, installed: false },
+              },
+              settings,
+            );
+            await tx
+              .update(t)
+              .set({ ...result, policy, updatedAt: sql`now()` })
+              .where(eq(t.id, row.id));
+            await invalidateRepositoryExecution(
+              c,
+              row.id,
+              repositorySecurityInvalidated,
+            );
+            await audit(
+              c,
+              "github",
+              "repository.installation-access.removed",
+              String(row.id),
+            );
+          }
+          await tx
+            .insert(state)
+            .values({ key: "discovery", value: true })
+            .onConflictDoUpdate({
+              target: state.key,
+              set: { updatedAt: sql`now()` },
+            });
         });
-        await orm
-          .insert(state)
-          .values({ key: "discovery", value: true })
-          .onConflictDoUpdate({
-            target: state.key,
-            set: { updatedAt: sql`now()` },
-          });
       }
+      const settings = await readRepositorySettings(orm);
       const repositories = schema.repositories;
       const rows = await this.db.orm
         .select({
@@ -408,7 +546,9 @@ export class GitHubSync {
         .where(
           and(
             sql`(${repositories.eligible} OR (${repositories.metadata}->>'installed' = 'true'
-              AND ${repositories.metadata}->'eligibility' = '["Public repositories are rejected"]'::jsonb))`,
+              AND coalesce(${repositories.metadata}->'identityReasons', ${repositories.metadata}->'eligibility')
+                IN ('[]'::jsonb, '["Public repositories are rejected"]'::jsonb)
+              AND NOT coalesce((${repositories.metadata}->>'visibilityPending')::boolean,false)))`,
             force ? undefined : lte(repositories.nextPollAt, sql`now()`),
           ),
         )
@@ -454,7 +594,10 @@ export class GitHubSync {
                 target: schema.workflows.id,
                 set: { name: w.name, path: w.path, state: w.state },
               });
-          await reconcileRepositoryRouting(this.db, this.github, r, workflows);
+          await reconcileRepositoryRouting(this.db, this.github, r, workflows, {
+            force,
+            settings,
+          });
         } catch {
           await saveRoutingReport(this.db, r.id, {
             checkedAt: new Date().toISOString(),
@@ -465,6 +608,39 @@ export class GitHubSync {
         }
         if (!r.eligible) {
           await pollIn(r.id, 300, true);
+          const effective = effectiveRepositoryPolicy(r, settings);
+          if (
+            effective.visibility === "public" &&
+            effective.visibilityEligible
+          ) {
+            const { data } = await this.github.api.request(
+              "GET /repos/{owner}/{repo}/actions/runs",
+              { ...base, status: "completed", per_page: 10 },
+            );
+            for (const run of data.workflow_runs) {
+              if (
+                run.repository.id !== r.id ||
+                run.repository.private ||
+                run.status !== "completed"
+              )
+                continue;
+              await this.persistRun(r.id, run);
+              const jobs = await this.github.api.paginate(
+                this.github.api.rest.actions.listJobsForWorkflowRun,
+                { ...base, run_id: Number(run.id) },
+              );
+              for (const job of jobs)
+                if (job.status === "completed")
+                  await this.persistJob(
+                    r.id,
+                    Number(run.id),
+                    run.run_attempt ?? 1,
+                    job,
+                    undefined,
+                    "public",
+                  );
+            }
+          }
           continue;
         }
         // Include recent completed runs so outcomes do not remain stuck in progress.
@@ -505,6 +681,12 @@ export class GitHubSync {
             runs.set(String(run.id), run);
           }
         for (const run of runs.values()) {
+          if (
+            run.repository &&
+            (run.repository.id !== r.id ||
+              eligibilityReasons(run.repository, base.owner).length)
+          )
+            continue;
           const runId = Number(run.id);
           await this.persistRun(r.id, run);
           const attempts = schema.workflowRunAttempts;

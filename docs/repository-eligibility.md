@@ -1,0 +1,54 @@
+# Repository eligibility and runner routing
+
+Open **Settings → Repository eligibility and routing** to review a proposed change before applying it. A fresh installation and an upgraded installation both start in **private-only** mode. Private repositories prefer self-hosted runners and public repositories prefer GitHub-hosted runners. Discovery, routing reconciliation, and repository overrides start enabled. Public self-hosted execution starts disabled.
+
+| Visibility policy     | Repositories selected by default                 |
+| --------------------- | ------------------------------------------------ |
+| Private only          | Private                                          |
+| Public only           | Public                                           |
+| Private and public    | Private and public                               |
+| Selected repositories | Repositories with an explicit **Allow** override |
+
+Open **Repositories → Details → Effective repository policy** to review the GitHub visibility, eligibility, trust, preferred runner, effective runner, and decision reasons. GitHub App installation access, account ownership, and repository state apply first. An explicit **Deny** always takes precedence. An **Allow** override takes effect when repository overrides are enabled. Workflow routing preferences take precedence over repository runner preferences, then the visibility-specific default applies. Under **Runner routing**, review the actual workflow, approved profile matches, and variable synchronization state before enabling CI. The **Eligibility and routing** bulk editor previews each selected repository and reports failures individually.
+
+The control plane writes GitHub Actions variables only for supported guarded workflow patterns. A hard-coded `runs-on: ubuntu-latest` or an unsupported expression requires a reviewed workflow edit. The routing tab provides a migration snippet and a copyable prompt for compatible migrations. The dashboard distinguishes a blocked self-hosted preference from observed GitHub routing. A blocked self-hosted preference leaves the routing variable unchanged. An explicit GitHub-hosted preference can update the variable so subsequent runs follow the alternate runner expression already in the workflow. Review that expression and GitHub billing before changing preferences.
+
+## Public trust and execution boundary
+
+Repository-level GitHub JIT registration identifies a repository and runner labels. GitHub can assign another compatible job to that runner before the platform receives an assignment event. A public workflow restricted to a protected branch can share runner labels with workflows submitted by an untrusted contributor. Pull requests, forks, and alternate events can therefore reach a repository-scoped runner unless GitHub enforces the restriction before assignment.
+
+The dashboard can record public trust for explicit active workflow IDs and protected branches verified via the GitHub App. Public repositories can be selected by visibility or an override, and their GitHub-hosted workflow history and routing can be reviewed. **Public self-hosted execution stays blocked even with explicit approval and global opt-in.** The scheduler, JIT registration, and worker command gateway enforce the private repository boundary. The scheduler retains its existing event, branch, same-repository, profile, resource, runtime, network, and fencing checks.
+
+Signed GitHub visibility, ownership, and access-loss events quarantine affected repositories until GitHub discovery verifies their identity. Discovery also identifies changes when a delivery is missing. A security change clears incompatible trust, revokes cache authorization, and invalidates pending runner commands. It requests cleanup for affected active workloads and holds their reservations until worker cleanup and remote reconciliation. A new trust review can approve only new runs after the authorization reset. Repository routing and eligibility preferences survive a rename by immutable GitHub ID. Ordinary runner preference changes apply to subsequent jobs.
+
+First-party build cache, CI observation uploads, and automatic failure handling continue to require separate private authorization. Cache tokens issued before a security change cannot regain access after re-enablement. Public visibility and approval grant no cache, build, deployment, registry, host Docker, worker credential, or AI provider access. GitHub-managed Actions caches retain their repository and ref rules. Isolated image builds retain their dedicated builder, OIDC or registry controls, and mutual TLS configuration.
+
+Enabling public workloads in a future release requires a GitHub assignment boundary for approved workflows and refs, plus dedicated, verified isolation for public jobs. Repository approval, runner labels, and after-assignment auditing alone cannot enforce this boundary.
+
+## Deploy to Dokploy and Vercel
+
+1. In Dokploy, redeploy the API from the release commit. Keep the existing PostgreSQL URL, GitHub App settings, webhook secret, session settings, and allowed origins. The repository policy is stored under `repository-policy` in the existing PostgreSQL `system_settings` table. This release adds no database migration. If upgrading from a version behind the current migrations, run `pnpm db:migrate` from the checked-out release using the existing `MIGRATION_DATABASE_URL` before starting the API. Check `/health/ready` after deployment.
+2. In Vercel, redeploy the frontend from the same commit. Continue using the existing `NEXT_PUBLIC_API_URL`. Check **Settings → Repository eligibility and routing** and confirm the default shown by the backend.
+3. In the existing GitHub App, confirm that the installation includes the repositories you intend to discover. Subscribe to **Repository** and **Installation repositories** events for immediate visibility and access updates. Retain **Installation** and **Workflow job** event delivery. Use the existing webhook URL and secret. Continue granting **Actions** and **Contents** read access, **Administration** write access for existing private provisioning, and **Variables** write access if automatic runner routing is used. Confirm the installation has accepted any permission changes. Inventory reconciliation continues if a webhook is missed.
+4. Open **Repositories** and validate a known private workflow. If discovery is disabled, use the existing forced GitHub synchronization action to import new installation repositories. For an existing repository, **Reconcile routing** requests a targeted run even when automatic routing reconciliation is off.
+
+The distributed VPS agent, runtime broker, profiles, runner images, and worker network configuration require no changes for these controls. Keep workers enrolled. Optional public configuration is limited to discovery, trust review, visibility selection, and GitHub-hosted routing. Recheck those policies on a reviewed repository before applying them broadly.
+
+## Validation
+
+Run with Node 24 and the pinned pnpm. Use a disposable PostgreSQL database.
+
+```sh
+pnpm install --frozen-lockfile
+pnpm db:check
+pnpm typecheck
+pnpm lint
+pnpm format:check
+TEST_DATABASE_URL="postgresql://localhost/ci_test" pnpm test
+pnpm build
+pnpm --filter @self-hosted-ci/web exec playwright install chromium
+TEST_DATABASE_URL="postgresql://localhost/ci_test" pnpm test:e2e
+bash scripts/check-shell.sh
+```
+
+See [GitHub App setup](github-app-setup.md), [Dokploy deployment](dokploy-deployment.md), and [frontend deployment](frontend-deployment.md) for the existing setup.

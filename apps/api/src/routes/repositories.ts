@@ -1,9 +1,11 @@
+import { randomUUID } from "node:crypto";
 import express from "express";
 import { z } from "zod";
 import { and, eq, inArray, notInArray, sql } from "drizzle-orm";
 import { ormFor, schema, transaction, type DB } from "@self-hosted-ci/database";
 import {
   policySchema,
+  repositoryEligibilityOverride,
   runnerRoutingOverride,
   type RepositoryPolicy,
 } from "@self-hosted-ci/shared";
@@ -13,7 +15,16 @@ import { inspectWorkflowFile, onboardingSnippet } from "../inventory.js";
 import { audit } from "../queue.js";
 import { conflict, notFound } from "../errors.js";
 import type { Environment } from "../config.js";
-import { desiredRouting, routingStateKey } from "../runner-routing.js";
+import { routingRequestKey, routingStateKey } from "../runner-routing.js";
+import { notifyQueue } from "../queue-signals.js";
+import {
+  effectiveRepositoryPolicy,
+  invalidateRepositoryExecution,
+  lockRepositoryPolicy,
+  materializePolicy,
+  readRepositorySettings,
+  repositorySecurityInvalidated,
+} from "../repository-policy.js";
 import { recentAuth } from "./auth.js";
 
 async function applyPolicy(
@@ -21,7 +32,9 @@ async function applyPolicy(
   id: number,
   p: RepositoryPolicy,
   actor: string,
+  preferences?: Pick<RepositoryPolicy, "eligibilityOverride" | "runnerRouting">,
 ) {
+  await lockRepositoryPolicy(c);
   const tx = ormFor(c),
     t = schema.repositories;
   const [r] = await tx
@@ -36,7 +49,10 @@ async function applyPolicy(
     .for("update");
   if (!r) throw notFound("Unknown repository");
   const reasons = (r.metadata.eligibility ?? []) as string[];
-  if (!r.eligible && (p.trusted || p.enabled))
+  if (
+    !r.eligible &&
+    ((p.trusted && !r.policy.trusted) || (p.enabled && !r.policy.enabled))
+  )
     throw conflict(
       `${r.name} is not eligible: ${reasons.join("; ") || "review discovery state"}`,
     );
@@ -61,7 +77,10 @@ async function applyPolicy(
   const previousRouting = policySchema.parse(r.policy);
   p = {
     ...p,
-    runnerRouting: previousRouting.runnerRouting,
+    eligibilityOverride:
+      preferences?.eligibilityOverride ?? previousRouting.eligibilityOverride,
+    publicTrust: previousRouting.publicTrust,
+    runnerRouting: preferences?.runnerRouting ?? previousRouting.runnerRouting,
     workflowRouting: previousRouting.workflowRouting,
     priority: p.priority ?? previousRouting.priority,
     branchPriorities: p.branchPriorities ?? previousRouting.branchPriorities,
@@ -70,14 +89,33 @@ async function applyPolicy(
     jobPriorities: p.jobPriorities ?? previousRouting.jobPriorities,
     provisionRetries: p.provisionRetries ?? previousRouting.provisionRetries,
   };
+  const materialized = preferences
+    ? materializePolicy(
+        { id, ...r, policy: p },
+        await readRepositorySettings(tx),
+      )
+    : undefined;
   await tx
     .update(t)
-    .set({ policy: p, nextPollAt: sql`now()` })
+    .set({
+      ...materialized,
+      policy: p,
+      updatedAt: sql`now()`,
+      nextPollAt: sql`now()`,
+    })
     .where(eq(t.id, id));
   // Every policy change is kept for trust auditing.
   await tx
     .insert(schema.repositoryTrustHistory)
     .values({ repoId: id, policy: p });
+  if (
+    (previousRouting.trusted && !p.trusted) ||
+    (previousRouting.enabled && !p.enabled) ||
+    (r.eligible && materialized?.eligible === false)
+  )
+    await invalidateRepositoryExecution(c, id, repositorySecurityInvalidated);
+  await notifyQueue(c, "inventory");
+  await notifyQueue(c, "scheduler");
   const trustChanged = !!r.policy.trusted !== p.trusted;
   await audit(
     c,
@@ -91,6 +129,31 @@ async function applyPolicy(
     p,
   );
 }
+async function queueRoutingReconciliation(
+  c: PoolClient,
+  id: number,
+  actor: string,
+) {
+  const tx = ormFor(c);
+  const t = schema.repositories;
+  const updated = await tx
+    .update(t)
+    .set({ nextPollAt: sql`now()` })
+    .where(eq(t.id, id))
+    .returning({ id: t.id });
+  if (!updated.length) throw notFound("Unknown repository");
+  const value = randomUUID();
+  await tx
+    .insert(schema.githubSyncState)
+    .values({ key: routingRequestKey(id), value })
+    .onConflictDoUpdate({
+      target: schema.githubSyncState.key,
+      set: { value, updatedAt: sql`now()` },
+    });
+  await notifyQueue(c, "inventory");
+  await audit(c, actor, "repository.routing.reconcile", String(id));
+}
+
 export function repositories(
   db: DB,
   env: Environment,
@@ -98,7 +161,7 @@ export function repositories(
 ): express.Router {
   const router = express.Router();
   const recent = recentAuth(env);
-  router.patch("/repositories/:id/policy", async (req, res) => {
+  router.patch("/repositories/:id/policy", recent, async (req, res) => {
     const id = z.coerce.number().int().positive().parse(req.params.id),
       p = policySchema.parse(req.body);
     await transaction(db, (c) =>
@@ -110,6 +173,9 @@ export function repositories(
     ids: z.array(z.coerce.number().int().positive()).min(1).max(200),
     changes: z
       .strictObject({
+        eligibilityOverride: repositoryEligibilityOverride,
+        runnerRouting: runnerRoutingOverride,
+        reconcileRouting: z.literal(true),
         trusted: z.boolean(),
         enabled: z.boolean(),
         paused: z.boolean(),
@@ -132,18 +198,55 @@ export function repositories(
       .partial(),
     confirm: z.literal(true),
   });
-  // Bulk trust changes are sensitive; other bulk updates still require explicit confirmation.
+  router.post("/repositories/bulk/preview", async (req, res) => {
+    const input = bulk.parse({ ...req.body, confirm: true });
+    const settings = await readRepositorySettings(db.orm);
+    const rows = await db.orm
+      .select()
+      .from(schema.repositories)
+      .where(inArray(schema.repositories.id, input.ids));
+    const indexed = new Map(rows.map((row) => [row.id, row]));
+    const { reconcileRouting, ...changes } = input.changes;
+    res.json({
+      items: [...new Set(input.ids)].map((id) => {
+        const row = indexed.get(id);
+        if (!row) return { id, error: "Unknown repository" };
+        const policy = policySchema.safeParse({ ...row.policy, ...changes });
+        return policy.success
+          ? {
+              id,
+              name: row.name,
+              reconcileRouting,
+              before: effectiveRepositoryPolicy(row, settings),
+              after: effectiveRepositoryPolicy(
+                { ...row, policy: policy.data },
+                settings,
+              ),
+            }
+          : { id, name: row.name, error: "Invalid repository policy" };
+      }),
+    });
+  });
+  // Sensitive bulk operations use the same recent-authentication boundary as single-repository changes.
   router.post(
     "/repositories/bulk",
     (req, res, next) =>
-      req.body?.changes && "trusted" in req.body.changes
+      req.body?.changes &&
+      [
+        "trusted",
+        "eligibilityOverride",
+        "runnerRouting",
+        "reconcileRouting",
+      ].some((key) => key in req.body.changes)
         ? recent(req, res, next)
         : next(),
     async (req, res) => {
       const input = bulk.parse(req.body);
       const results = await transaction(db, async (c) => {
+        await lockRepositoryPolicy(c);
+        const { reconcileRouting, ...changes } = input.changes;
         const out: { id: number; ok: boolean; error?: string }[] = [];
-        for (const id of input.ids) {
+        for (const id of new Set(input.ids)) {
           const r = await ormFor(c).query.repositories.findFirst({
             columns: { policy: true },
             where: eq(schema.repositories.id, id),
@@ -154,7 +257,7 @@ export function repositories(
           }
           const parsed = policySchema.safeParse({
             ...policySchema.parse(r.policy),
-            ...input.changes,
+            ...changes,
           });
           if (!parsed.success) {
             out.push({
@@ -166,7 +269,25 @@ export function repositories(
           }
           await c.query("SAVEPOINT bulk_item");
           try {
-            await applyPolicy(c, id, parsed.data, res.locals.session.userId);
+            if (Object.keys(changes).length)
+              await applyPolicy(
+                c,
+                id,
+                parsed.data,
+                res.locals.session.userId,
+                changes.eligibilityOverride || changes.runnerRouting
+                  ? {
+                      eligibilityOverride: changes.eligibilityOverride,
+                      runnerRouting: changes.runnerRouting,
+                    }
+                  : undefined,
+              );
+            if (reconcileRouting)
+              await queueRoutingReconciliation(
+                c,
+                id,
+                res.locals.session.userId,
+              );
             await c.query("RELEASE SAVEPOINT bulk_item");
             out.push({ id, ok: true });
           } catch (e) {
@@ -204,7 +325,10 @@ export function repositories(
       where: eq(schema.githubSyncState.key, routingStateKey(id)),
     });
     res.json({
-      desired: desiredRouting(repo.policy, repo.eligible),
+      desired: effectiveRepositoryPolicy(
+        repo,
+        await readRepositorySettings(db.orm),
+      ).desiredRunner,
       installed: repo.metadata.installed !== false,
       override: policySchema.parse(repo.policy).runnerRouting ?? "default",
       workflowOverrides: policySchema.parse(repo.policy).workflowRouting ?? {},
@@ -220,6 +344,7 @@ export function repositories(
       })
       .parse(req.body);
     await transaction(db, async (c, tx) => {
+      await lockRepositoryPolicy(c);
       const t = schema.repositories;
       const [repo] = await tx
         .select()
@@ -227,10 +352,6 @@ export function repositories(
         .where(eq(t.id, id))
         .for("update");
       if (!repo) throw notFound("Unknown repository");
-      if (routing === "self-hosted" && !repo.eligible)
-        throw conflict(
-          "Only eligible private repositories can use self-hosted routing",
-        );
       if (workflowId) {
         const workflow = await tx.query.workflows.findFirst({
           where: and(
@@ -241,6 +362,10 @@ export function repositories(
         if (!workflow) throw notFound("Unknown workflow in this repository");
       }
       const policy = policySchema.parse(repo.policy);
+      const previous = workflowId
+        ? policy.workflowRouting?.[workflowId]
+        : policy.runnerRouting;
+      if ((previous ?? "default") === routing) return;
       if (workflowId)
         policy.workflowRouting = {
           ...policy.workflowRouting,
@@ -256,8 +381,10 @@ export function repositories(
         res.locals.session.userId,
         "repository.routing.changed",
         String(id),
-        { routing, workflowId },
+        { previous, routing, workflowId },
       );
+      await notifyQueue(c, "inventory");
+      await notifyQueue(c, "scheduler");
     });
     res.sendStatus(202);
   });
@@ -270,21 +397,9 @@ export function repositories(
         return;
       }
       const id = target.parse(req.params.id);
-      await transaction(db, async (c, tx) => {
-        const t = schema.repositories;
-        const updated = await tx
-          .update(t)
-          .set({ nextPollAt: sql`now()` })
-          .where(eq(t.id, id))
-          .returning({ id: t.id });
-        if (!updated.length) throw notFound("Unknown repository");
-        await audit(
-          c,
-          res.locals.session.userId,
-          "repository.routing.reconcile",
-          String(id),
-        );
-      });
+      await transaction(db, (c) =>
+        queueRoutingReconciliation(c, id, res.locals.session.userId),
+      );
       res.sendStatus(202);
     },
   );

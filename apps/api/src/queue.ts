@@ -3,6 +3,10 @@ import type { PoolClient } from "pg";
 import { and, eq, sql } from "drizzle-orm";
 import { ormFor, schema } from "@self-hosted-ci/database";
 import { commandPayload } from "@self-hosted-ci/shared";
+import {
+  privateAdmission,
+  runAfterRepositoryReview,
+} from "./repository-policy.js";
 import { notifyQueue } from "./queue-signals.js";
 import type { cipher } from "./crypto.js";
 export async function enqueue(
@@ -89,9 +93,24 @@ export async function claimCommands(
     await c.query<ClaimedCommand>(
       `UPDATE agent_commands SET state='delivered',attempts=attempts+1,last_delivery=now()
        WHERE id IN (
-         SELECT id FROM agent_commands
+         SELECT cmd.id FROM agent_commands cmd
          WHERE server_id=$1 AND generation=$2 AND state IN ('pending','delivered')
-           AND (type!='PROVISION_RUNNER' OR ($4 AND $3 IN ('active','standby')))
+           AND (type!='PROVISION_RUNNER' OR ($4 AND $3 IN ('active','standby')
+             AND EXISTS (
+               SELECT 1 FROM runner_instances ri JOIN repositories r ON r.id=ri.repo_id
+               JOIN jobs j ON j.id=ri.job_id JOIN workflow_runs wr ON wr.id=j.run_id
+               WHERE ri.name=cmd.runner_name AND ${privateAdmission} AND ${runAfterRepositoryReview}
+                 AND ri.failure_reason IS NULL AND ri.state='command_pending'
+                 AND r.policy->>'trusted'='true' AND r.policy->>'enabled'='true'
+                 AND coalesce(r.policy->>'paused','false')='false'
+                 AND (r.policy->'branches') ? wr.branch AND (r.policy->'events') ? wr.event
+                 AND wr.head_repo_id=r.id AND j.status='queued' AND j.attempt=wr.attempt
+                 AND coalesce(
+                   CASE WHEN r.metadata->>'routingOverridesAllowed' IS DISTINCT FROM 'false'
+                     THEN coalesce(nullif(r.policy->'workflowRouting'->>(wr.workflow_id::text),'default'),
+                                   nullif(r.policy->>'runnerRouting','default')) END,
+                   r.metadata->>'defaultRunner','self-hosted')='self-hosted'
+               FOR SHARE OF r)))
            AND expires_at>now() AND attempts<20
            AND (last_delivery IS NULL OR last_delivery<now()-interval '15 seconds')
          ORDER BY sequence LIMIT 10 FOR UPDATE SKIP LOCKED)

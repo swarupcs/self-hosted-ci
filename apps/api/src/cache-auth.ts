@@ -30,6 +30,7 @@ const claims = z.object({
 });
 const session = z.object({
   repo: repoId,
+  trustEpoch: z.iso.datetime({ offset: true }).optional(),
   ref: z.string().startsWith("refs/heads/").max(255),
   event: z.enum(["push", "workflow_dispatch"]),
   exp: z.number().int(),
@@ -108,9 +109,10 @@ export class CacheCredentials {
     }
   }
 
-  mint(repo: string, ref: string, event: string) {
+  mint(repo: string, ref: string, event: string, trustEpoch?: string) {
     const value = session.parse({
       repo,
+      trustEpoch,
       ref,
       event,
       exp: Math.floor(Date.now() / 1000) + 3600,

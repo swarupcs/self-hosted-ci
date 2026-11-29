@@ -37,6 +37,7 @@ import { envSchema } from "./config.js";
 import { readSettings, workerHealth, type Scheduler } from "./scheduler.js";
 import type { GitHubSync } from "./github.js";
 import { QueueSignals, notifyQueue } from "./queue-signals.js";
+import { invalidateGitHubRepositoryFacts } from "./github-repository-events.js";
 import { recordJobHint } from "./github-hints.js";
 import { audit, claimCommands, enqueue } from "./queue.js";
 import { operations } from "./operations.js";
@@ -46,6 +47,11 @@ import { HttpError, conflict } from "./errors.js";
 import { publicAuth, sessionRoutes, recentAuth } from "./routes/auth.js";
 import { servers } from "./routes/servers.js";
 import { scheduling } from "./routes/scheduling.js";
+import {
+  effectiveRepositoryPolicy,
+  readRepositorySettings,
+} from "./repository-policy.js";
+import { repositoryPolicyRoutes } from "./routes/repository-policy.js";
 import { repositories } from "./routes/repositories.js";
 import { insights } from "./routes/insights.js";
 import {
@@ -309,10 +315,14 @@ export function createApp(
             event,
           )
         ) {
-          await tx
-            .delete(schema.githubSyncState)
-            .where(eq(schema.githubSyncState.key, "discovery"));
-          if (env.EVENT_DRIVEN_QUEUE) await notifyQueue(c, "github");
+          if (sync)
+            await invalidateGitHubRepositoryFacts(
+              c,
+              event,
+              req.body,
+              sync.github.c.github.installation_id,
+              id,
+            );
         }
       });
       res.sendStatus(202);
@@ -892,7 +902,11 @@ export function createApp(
         .max(60)
         .parse(req.query.filter ?? "");
       const rows = await db.pool.query(
-        `SELECT ${query.columns} FROM ${query.from} WHERE (${query.search}) ILIKE $2 AND ($4='' OR (${query.filter ?? "''"})=$4) ORDER BY ${query.order} LIMIT $3+1 OFFSET $1`,
+        `SELECT ${query.columns} FROM ${query.from} WHERE (${query.search}) ILIKE $2 AND ($4='' OR (${query.filter ?? "''"})=$4 ${
+          path === "repositories"
+            ? "OR ($4 LIKE 'visibility:%' AND $4='visibility:'||coalesce(t.metadata->>'visibility', CASE WHEN t.metadata->>'private'='false' THEN 'public' WHEN t.metadata->>'private'='true' OR t.eligible THEN 'private' ELSE 'unknown' END))"
+            : ""
+        }) ORDER BY ${query.order} LIMIT $3+1 OFFSET $1`,
         [
           page * size,
           "%" + search.replace(/[\\%_]/g, "\\$&") + "%",
@@ -901,6 +915,10 @@ export function createApp(
         ],
       );
       const items = rows.rows.slice(0, size);
+      const repositorySettings =
+        path === "repositories"
+          ? await readRepositorySettings(db.orm)
+          : undefined;
       res.json({
         items:
           path === "servers"
@@ -911,7 +929,15 @@ export function createApp(
                   env.AGENT_OFFLINE_THRESHOLD_SECONDS,
                 ),
               }))
-            : items,
+            : repositorySettings
+              ? items.map((row) => ({
+                  ...row,
+                  effectivePolicy: effectiveRepositoryPolicy(
+                    { ...row, id: Number(row.id) },
+                    repositorySettings,
+                  ),
+                }))
+              : items,
         hasMore: rows.rows.length > size,
         page,
         size,
@@ -1181,6 +1207,7 @@ export function createApp(
   admin.use(performanceRoutes(db, sync));
   admin.use(scheduling(db, env));
   admin.use(servers(db, env, crypt, scheduler));
+  admin.use(repositoryPolicyRoutes(db, env, sync));
   admin.use(repositories(db, env, sync));
   admin.use(operations(db, crypt));
   app.use("/api/v1", admin);
