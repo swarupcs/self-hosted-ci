@@ -114,13 +114,11 @@ export async function inspectWorkflowDependencies(
       });
       if (report.reusableWorkflows.length > 16) complete = false;
       pending.push(
-        ...report.reusableWorkflows
-          .slice(0, 16)
-          .map((nested) => ({
-            reference: nested,
-            parent: target,
-            depth: depth + 1,
-          })),
+        ...report.reusableWorkflows.slice(0, 16).map((nested) => ({
+          reference: nested,
+          parent: target,
+          depth: depth + 1,
+        })),
       );
     } catch {
       complete = false;

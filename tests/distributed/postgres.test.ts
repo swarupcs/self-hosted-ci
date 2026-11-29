@@ -190,7 +190,7 @@ describe.skipIf(!url)(
         verified: true,
         images: [],
       };
-      const beat = (hostResources?: object) =>
+      const beat = (hostResources?: object, runtimeStorage?: object) =>
         request(app)
           .post("/api/v1/agent/heartbeat")
           .set("Authorization", "Bearer " + credential)
@@ -200,6 +200,7 @@ describe.skipIf(!url)(
             runners: [],
             events: [],
             hostResources,
+            runtimeStorage,
           });
       const sample = {
         sampledAt: Date.now(),
@@ -224,9 +225,27 @@ describe.skipIf(!url)(
           })
         ).status,
       ).toBe(400);
-      const reply = await beat(sample);
+      const runtimeStorage = {
+        totalBytes: 5000,
+        availableBytes: 1200,
+        totalInodes: 100,
+        freeInodes: 30,
+      };
+      expect(
+        (await beat(sample, { ...runtimeStorage, availableBytes: 6000 }))
+          .status,
+      ).toBe(400);
+      const reply = await beat(sample, runtimeStorage);
       expect(reply.status).toBe(200);
       expect(reply.body.hostResourceIntervalSeconds).toBe(15);
+      expect(reply.body.runtimeStorageSupported).toBe(true);
+      const storagePreview = await request(app)
+        .get(`/api/v1/servers/${serverId}/maintenance-preview`)
+        .set("Cookie", cookie);
+      expect(storagePreview.body.runtimeStorage).toEqual({
+        ...runtimeStorage,
+        observedAt: expect.any(Number),
+      });
       expect(
         (await beat({ ...sample, sampledAt: sample.sampledAt - 100 })).status,
       ).toBe(200);
@@ -434,7 +453,20 @@ describe.skipIf(!url)(
       const report = (day: number, defaultBranch: string, digit: string) => ({
         checkedAt: new Date(Date.UTC(2026, 0, day)).toISOString(),
         defaultBranch,
-        workflows: [{ id: 42, sourceSha: digit.repeat(40) }],
+        workflows: [
+          {
+            id: 42,
+            sourceSha: digit.repeat(40),
+            inspection: {
+              signatures: {
+                triggers: digit.repeat(64),
+                permissions: "stable",
+                labels: "stable",
+                dependencies: "stable",
+              },
+            },
+          },
+        ],
       });
       await saveRoutingReport(db, 1, report(1, "main", "a"));
       await saveRoutingReport(db, 1, report(2, "trunk", "b"));
@@ -444,7 +476,14 @@ describe.skipIf(!url)(
         "SELECT detail FROM operational_events WHERE type='repository.workflow-drift'",
       );
       expect(events.rows).toEqual([
-        { detail: { target: "1", defaultBranch: true, workflowIds: [42] } },
+        {
+          detail: {
+            target: "1",
+            defaultBranch: true,
+            workflowIds: [42],
+            categories: [{ workflowId: 42, changed: ["triggers"] }],
+          },
+        },
       ]);
     });
     it("does not terminate an unrelated actual job when the intended job completes", async () => {

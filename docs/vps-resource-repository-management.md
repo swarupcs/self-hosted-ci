@@ -5,10 +5,10 @@ This checklist tracks phased delivery. The first commit records the starting poi
 - [x] Create an isolated feature branch from current main and record the delivery checklist.
 - [x] Phase 1. Audit worker telemetry, reservations, cleanup, recovery, and repository controls. Identify what can be extended without changing existing defaults.
 - [x] Phase 2. Report and retain bounded core host telemetry, with freshness and history in the server dashboard. Additional per-device/runtime inventory remains in Phase 4.
-- [x] Phase 3. Enforce worker-specific infrastructure floors and CI ceilings, with opt-in adaptive admission and capacity wait reasons. Additional placement scoring and recommendations remain open.
-- [ ] Phase 4 partial. Host alerts, reboot observation, and managed runner maintenance preview are published. Runtime disk accounting, cleanup policy, and live reboot validation remain open.
-- [x] Phase 5. Inspect bounded repository metadata and workflows, report stack evidence, recommend profiles, and show self-hosted readiness. Dependency traversal and deep technology detection remain open.
-- [ ] Phase 6 partial. Private policy templates and one-selector draft workflow migration are published. Workflow source and default-branch drift are recorded, and referenced revisions are displayed. Full configuration drift coverage, a reviewed revision catalog, and broader adoption proposals remain open.
+- [x] Phase 3. Enforce worker-specific floors and CI ceilings, with adaptive admission, eligible-worker ranking and measured capacity advice.
+- [x] Phase 4. Add host health events, maintenance preview, rootless filesystem and cache accounting, and bounded cleanup.
+- [x] Phase 5. Inspect bounded repository metadata and workflow dependencies, report evidence, recommend profiles, and show self-hosted readiness.
+- [x] Phase 6. Preview private policy templates, guarded routing changes, and reviewed reusable-workflow upgrades. Record categorized workflow drift.
 - [ ] Phase 7 partial. Local build, compatibility, security, PostgreSQL and browser checks passed. Live VPS and GitHub App validation remain open.
 
 ## Starting point
@@ -47,7 +47,7 @@ Open **Servers → server → Health → Maintenance preview** for managed runne
 
 The heartbeat records new host OOM kills on the same boot, a detected reboot, and state-filesystem pressure or recovery. Disk alerts enter below 5% available blocks or 2% free inodes and clear at 7% available blocks and 3% free inodes. Transition notifications are bounded by a five-minute worker cooldown. Subscribe to `worker.host-reboot`, `worker.host-oom`, `worker.host-disk-low`, and `worker.host-disk-recovered` through the existing notification preferences if needed. Existing signed delivery uses `NOTIFICATION_WEBHOOK_URL` and `NOTIFICATION_WEBHOOK_SECRET`.
 
-A PostgreSQL integration test sends a newer boot sample twice and verifies a single worker-specific event. Preview performs read-only database queries and accesses no Docker storage. Runtime filesystem and cache inventories, cleanup automation, and a live reboot exercise remain pending.
+A PostgreSQL integration test sends a newer boot sample twice and verifies a single worker-specific event. Preview performs read-only database queries and accesses no Docker storage. See the storage checkpoint below for the filesystem inventory and cleanup rules. A live reboot exercise remains pending.
 
 ## Repository onboarding
 
@@ -72,7 +72,7 @@ A successful routing scan stores the observed workflow blob revision. A later sc
 1. Deploy the API and Vercel dashboard from the same reviewed commit. Keep the existing `NEXT_PUBLIC_API_URL`. This branch adds no migration. If the installation is behind, run `node packages/database/dist/migrate.js` from the reviewed API container with the existing migration-role URL. Use [Dokploy deployment](dokploy-deployment.md) for the role and readiness checks.
 2. Roll out the signed agent using [worker upgrades](upgrades.md). Review host metrics on a drained worker before opting into adaptive admission. Keep fixed mode for an older worker until its telemetry is available.
 3. Verify the five metric ranges, the maintenance preview, and durable reservations using a staging worker. On a disposable private repository, confirm that a source preview matches its protected default branch and an opened draft only changes the reviewed selector. Review the GitHub App grants before exercising the optional draft write path.
-4. Record remaining acceptance results in this checklist and the draft PR. Production AMD64/ARM64 timing, runtime filesystem and cache storage accounting, and cleanup/reboot exercises still require live infrastructure.
+4. Record remaining acceptance results in this checklist and the draft PR. Production AMD64 and ARM64 timing, live runtime storage measurement, and cleanup and reboot exercises still require staging infrastructure.
 
 ## Validation checkpoint
 
@@ -102,10 +102,16 @@ The storage inventory does not attribute Docker shared image layers to individua
 
 The scheduling dashboard offers configured priority, least reserved, and most resource headroom. Headroom ranks eligible workers using the smallest of observed CPU availability, physical memory above the reserve, disk space above the floor and available runner slots. All repository assignments, runtime verification, architecture checks, transactionally reserved capacity and explicit failover are still enforced. The reservation transaction rechecks eligibility with the current repository placement rules.
 
-Capacity guidance uses seven days of hourly means, with at least 24 hours observed. Review notices identify memory or CPU p95 above the configured threshold as well as current pressure or low disk space. Recommendations are advisory. Clear the optional placement strategy before rolling back to a release that predates this field.
+Capacity guidance uses seven days of hourly means, with at least 24 hours observed. Review notices identify memory or CPU p95 above the configured threshold as well as current pressure or low disk space. Recommendations are advisory. Select **Configured priority** to clear the optional strategy before rolling back to a release that predates this field.
 
 ## Reusable workflow inspection and reviewed upgrades
 
 Onboarding follows reusable workflow references through the authorized GitHub API. It inspects local references and pinned first-party references. External repositories outside the supported first-party catalog and mutable cross-repository references remain uninspected. The scan is advisory and is bounded to 12 fetch attempts, three levels, 256 KiB per file, and 1 MiB total workflow content. Workflow source is never executed. Drift audit events distinguish changes to trigger configuration, permissions, runner labels and reusable references when both observations contain configuration signatures.
 
 Set `REVIEWED_WORKFLOW_CATALOG_SHA` on the API to a full commit SHA from a platform release that your organization reviewed. The catalog is optional. The onboarding dashboard displays pinned references and same-path upgrade proposals for the supported first-party workflows. A preview verifies the candidate's reusable contract against caller inputs and explicitly mapped secrets. The existing recent-authentication, unchanged-preview, protected-branch, and dedicated draft gates apply. New integrations or changes to job shape, secret inheritance, outputs and required-check behavior still require human review.
+
+## Continuation verification
+
+The disposable PostgreSQL suite verifies runtime storage validation and negotiation, categorized drift, and compatibility with older heartbeats. The browser fixture distinguishes the rootless runtime filesystem from host memory in the maintenance preview. The scheduling default omits the new ranking key so existing scheduler settings remain readable by earlier releases.
+
+Live acceptance is still open. The development container has an AMD64 rootless daemon with cgroup v2 and the Docker cgroup driver set to `none`. The broker requires the systemd driver and a valid runtime attestation. No enrolled staging workers or protected disposable repository attached to the deployment's GitHub App are available in this environment. GitHub's hosted AMD64 and ARM64 checks exercise code and packaging on both architectures.

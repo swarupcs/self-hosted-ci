@@ -193,6 +193,7 @@ export function scheduling(db: DB, env: Environment): express.Router {
         ).rows[0].value,
       );
       const next = schedulerSettingsSchema.parse({ ...current, ...input });
+      if (next.placementStrategy === "priority") delete next.placementStrategy;
       if (next.failover.enabled) {
         if (!next.failover.fallbackServerId)
           throw conflict("Select a fallback server to enable failover");

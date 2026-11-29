@@ -165,6 +165,13 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
     await db.pool.query("UPDATE servers SET agent_state=$2 WHERE id=$1", [
       active,
       {
+        runtimeStorage: {
+          totalBytes: 80 * 1024 ** 3,
+          availableBytes: 30 * 1024 ** 3,
+          totalInodes: 100,
+          freeInodes: 65,
+          observedAt: Date.now(),
+        },
         hostResources: {
           sampledAt: Date.now(),
           logicalCpus: 4,
@@ -281,6 +288,9 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
     ).toBeVisible();
     await page.getByRole("tab", { name: "Health" }).click();
     await page.getByText("Maintenance preview", { exact: true }).click();
+    await expect(
+      page.getByText("30.00 GiB of 80.00 GiB available"),
+    ).toBeVisible();
     await expect(
       page.getByRole("heading", { name: "Managed runner records" }),
     ).toBeVisible();
