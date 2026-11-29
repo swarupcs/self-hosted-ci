@@ -1,3 +1,5 @@
+import { readFile, realpath } from "node:fs/promises";
+import { join } from "node:path";
 import { statfsSync } from "node:fs";
 import { runtimeAttestation, RuntimeError } from "./readiness.js";
 import { execFile, spawn } from "node:child_process";
@@ -12,6 +14,69 @@ import {
 import { architecture } from "../hardware/hardware.service.js";
 import { Management } from "./management.js";
 const exec = promisify(execFile);
+export function dockerBytePair(value: unknown) {
+  if (typeof value !== "string") return;
+  const units: Record<string, number> = {
+    B: 1,
+    kB: 1000,
+    MB: 1e6,
+    GB: 1e9,
+    TB: 1e12,
+    KiB: 1024,
+    MiB: 1048576,
+    GiB: 1073741824,
+    TiB: 1099511627776,
+  };
+  const fields = value.split("/").map((field) => {
+    const match =
+      /^([0-9]+(?:\.[0-9]+)?)\s*(B|kB|MB|GB|TB|KiB|MiB|GiB|TiB)$/.exec(
+        field.trim(),
+      );
+    return match ? Math.round(Number(match[1]) * units[match[2]!]!) : NaN;
+  });
+  if (fields.length === 2 && fields.every(Number.isSafeInteger)) return fields;
+}
+
+export function cpuThrottleCounters(contents: string) {
+  const periods = Number(/^nr_throttled (\d+)$/m.exec(contents)?.[1]);
+  const micros = Number(/^throttled_usec (\d+)$/m.exec(contents)?.[1]);
+  if (Number.isSafeInteger(periods) && Number.isSafeInteger(micros))
+    return { throttledPeriods: periods, throttledMicros: micros };
+}
+
+async function readThrottle(container: { id: string; pid?: number }) {
+  if (
+    !container.pid ||
+    !Number.isSafeInteger(container.pid) ||
+    container.pid <= 1 ||
+    !/^[a-f0-9]{64}$/.test(container.id)
+  )
+    return;
+  try {
+    const membership = await readFile(`/proc/${container.pid}/cgroup`, "utf8");
+    const path = membership
+      .split("\n")
+      .find((line) => line.startsWith("0::"))
+      ?.slice(3);
+    // Trust only the kernel-reported unified cgroup for this exact Docker ID.
+    if (
+      !path ||
+      !/^\/[a-zA-Z0-9._@/-]+$/.test(path) ||
+      path.split("/").some((segment) => segment === ".." || segment === ".") ||
+      ![container.id, `docker-${container.id}.scope`].includes(
+        path.split("/").at(-1) ?? "",
+      )
+    )
+      return;
+    const stat = join("/sys/fs/cgroup", path, "cpu.stat");
+    if ((await realpath(stat)) !== stat) return;
+    return cpuThrottleCounters(await readFile(stat, "utf8"));
+  } catch {
+    // Hosts can hide process membership or cgroup controllers from the broker.
+    return undefined;
+  }
+}
+
 export class Docker {
   readonly host: string;
   readonly management: Management;
@@ -84,7 +149,9 @@ export class Docker {
       diskGb: (Number(disk.bavail) * Number(disk.bsize)) / 1073741824,
     };
   }
-  async list(): Promise<ContainerInfo[]> {
+  async list(
+    includePid = false,
+  ): Promise<(ContainerInfo & { pid?: number })[]> {
     const ids = (
       await this.command([
         "ps",
@@ -106,6 +173,7 @@ export class Docker {
         exitCode: r.State.ExitCode,
         oom: r.State.OOMKilled,
         created: Date.parse(r.Created),
+        ...(includePid ? { pid: r.State.Pid } : {}),
       }));
   }
   ownsName(name: string) {
@@ -118,11 +186,13 @@ export class Docker {
   }
   async resources(names: string[]) {
     const requested = new Set(names);
-    const running = (await this.list()).filter(
+    const running = (await this.list(true)).filter(
       (container) => container.running && requested.has(container.name),
     );
     if (!running.length) return [];
-    const ownedNames = new Set(running.map(({ name }) => name));
+    const owned = new Map(
+      running.map((container) => [container.name, container]),
+    );
     const output = await this.command(
       [
         "stats",
@@ -133,28 +203,40 @@ export class Docker {
       ],
       5000,
     );
-    return output.split("\n").flatMap((line) => {
-      if (!line) return [];
-      const row = JSON.parse(line);
-      if (!ownedNames.has(row.Name)) return [];
-      const memory = /^([\d.]+)(B|KiB|MiB|GiB|TiB)/.exec(row.MemUsage);
-      const powers: Record<string, number> = {
-        B: 0,
-        KiB: 1,
-        MiB: 2,
-        GiB: 3,
-        TiB: 4,
-      };
-      const cpuPercent = Number.parseFloat(row.CPUPerc);
-      if (!memory || !Number.isFinite(cpuPercent)) return [];
-      return [
-        {
-          name: row.Name,
+    const samples = await Promise.all(
+      output.split("\n").map(async (line) => {
+        if (!line) return null;
+        const row = JSON.parse(line);
+        const container = owned.get(row.Name);
+        if (!container) return null;
+        const memory = /^([\d.]+)(B|KiB|MiB|GiB|TiB)/.exec(row.MemUsage);
+        const powers: Record<string, number> = {
+          B: 0,
+          KiB: 1,
+          MiB: 2,
+          GiB: 3,
+          TiB: 4,
+        };
+        const cpuPercent = Number.parseFloat(row.CPUPerc);
+        if (!memory || !Number.isFinite(cpuPercent)) return null;
+        const network = dockerBytePair(row.NetIO);
+        const disk = dockerBytePair(row.BlockIO);
+        const throttling = await readThrottle(container);
+        return {
+          name: container.name,
           memoryMb: Number(memory[1]) * 1024 ** (powers[memory[2]!]! - 2),
           cpuPercent,
-        },
-      ];
-    });
+          io: {
+            receivedBytes: network?.[0],
+            sentBytes: network?.[1],
+            diskReadBytes: disk?.[0],
+            diskWrittenBytes: disk?.[1],
+            ...throttling,
+          },
+        };
+      }),
+    );
+    return samples.filter((sample) => sample !== null);
   }
   async owned(name: string) {
     const row = (await this.list()).find((r) => r.name === name);

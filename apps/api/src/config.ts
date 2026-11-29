@@ -91,6 +91,18 @@ export const envSchema = z.object({
     .min(100)
     .max(1000)
     .default(100),
+  CI_AUTO_AI_REPOS: z
+    .string()
+    .regex(/^\d{1,18}(,\d{1,18})*$/)
+    .optional(),
+  CI_AUTO_RERUN_REPOS: z
+    .string()
+    .regex(/^\d{1,18}(,\d{1,18})*$/)
+    .optional(),
+  CI_OBSERVATION_REPOS: z
+    .string()
+    .regex(/^\d{1,18}(,\d{1,18})*$/)
+    .optional(),
   BUILD_CACHE_DIRECTORY: z.string().startsWith("/").optional(),
   BUILD_CACHE_TOKEN_KEY: z
     .string()

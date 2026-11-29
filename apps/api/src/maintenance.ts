@@ -128,6 +128,9 @@ export async function maintain(db: DB) {
   await db.pool.query(
     "DELETE FROM job_failures WHERE created_at<now()-interval '365 days'",
   );
+  await db.pool.query(
+    "DELETE FROM ci_observations WHERE created_at<now()-CASE WHEN kind='log' THEN interval '7 days' ELSE interval '90 days' END",
+  );
   const t = schema;
   const olderThan = (column: AnyPgColumn, days: number) =>
     lt(column, sql`now() - ${days}::int * interval '1 day'`);

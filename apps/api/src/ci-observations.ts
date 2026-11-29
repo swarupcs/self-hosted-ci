@@ -1,0 +1,296 @@
+import { createHash } from "node:crypto";
+import express from "express";
+import { SaxesParser } from "saxes";
+import { z } from "zod";
+import { transaction, type DB } from "@self-hosted-ci/database";
+import { policySchema } from "@self-hosted-ci/shared";
+import { CacheCredentials } from "./cache-auth.js";
+import type { Environment } from "./config.js";
+import { HttpError, notFound } from "./errors.js";
+import { sanitizeLog } from "./failure-evidence.js";
+
+type Case = {
+  id: string;
+  name: string;
+  outcome: "passed" | "failed" | "skipped";
+  seconds?: number;
+};
+const failXml = () =>
+  new HttpError(400, "JUnit report is invalid or exceeds its limits");
+export function junitCases(xml: string) {
+  if (Buffer.byteLength(xml) > 350_000) throw failXml();
+  const cases = new Map<string, Case>();
+  const parser = new SaxesParser({ xmlns: false });
+  const stack: string[] = [];
+  const suites: string[] = [];
+  let current: Case | undefined;
+  parser.on("doctype", () => {
+    throw failXml();
+  });
+  parser.on("error", () => {
+    throw failXml();
+  });
+  parser.on("opentag", (tag) => {
+    if (stack.length >= 24) throw failXml();
+    if (!stack.length && !["testsuites", "testsuite"].includes(tag.name))
+      throw failXml();
+    stack.push(tag.name);
+    if (tag.name === "testsuite") suites.push(tag.attributes.name ?? "");
+    if (tag.name === "testcase") {
+      if (current || !tag.attributes.name || cases.size >= 2500)
+        throw failXml();
+      const classname = tag.attributes.classname ?? suites.at(-1) ?? "";
+      // Store names only. Captured output, properties, stack traces and failure
+      // bodies can contain secrets and have no role in test identity.
+      const name = sanitizeLog(
+        [classname, tag.attributes.name].filter(Boolean).join(" · "),
+      ).slice(0, 300);
+      const id = createHash("sha256")
+        .update(JSON.stringify([classname, tag.attributes.name]))
+        .digest("hex");
+      const seconds = Number(tag.attributes.time);
+      current = {
+        id,
+        name,
+        outcome: "passed",
+        ...(Number.isFinite(seconds) && seconds >= 0 && seconds <= 604800
+          ? { seconds }
+          : {}),
+      };
+    }
+    if (current && stack.at(-2) === "testcase") {
+      if (tag.name === "failure" || tag.name === "error")
+        current.outcome = "failed";
+      if (tag.name === "skipped" && current.outcome !== "failed")
+        current.outcome = "skipped";
+    }
+  });
+  parser.on("closetag", (tag) => {
+    if (tag.name === "testcase" && current) {
+      const previous = cases.get(current.id);
+      if (previous && previous.outcome !== current.outcome) {
+        if (previous.outcome === "failed") current.outcome = "failed";
+        else if (previous.outcome === "passed" && current.outcome === "skipped")
+          current.outcome = "passed";
+      }
+      cases.set(current.id, current);
+      current = undefined;
+    }
+    if (tag.name === "testsuite") suites.pop();
+    stack.pop();
+  });
+  try {
+    parser.write(xml).close();
+  } catch {
+    throw failXml();
+  }
+  return [...cases.values()];
+}
+
+const id = z.string().regex(/^[1-9]\d{0,17}$/);
+const slug = z.string().regex(/^[a-zA-Z0-9_.-]{1,64}$/);
+const common = { source: slug, key: slug };
+const payload = z.discriminatedUnion("kind", [
+  z.strictObject({
+    ...common,
+    kind: z.literal("junit"),
+    xml: z.string().min(1).max(350000),
+  }),
+  z.strictObject({
+    ...common,
+    kind: z.literal("log"),
+    text: z.string().min(1).max(8000),
+  }),
+]);
+
+export function observationIngress(db: DB, env: Environment): express.Router {
+  const router = express.Router();
+  const repos = new Set(
+    env.CI_OBSERVATION_REPOS?.split(",").filter(Boolean) ?? [],
+  );
+  const audience = env.API_URL
+    ? new URL(env.API_URL).origin + "/api/v1/ci/observations"
+    : null;
+  const credentials = audience ? new CacheCredentials("", audience) : null;
+  router.post("/api/v1/ci/observations", async (req, res) => {
+    if (!credentials || !repos.size)
+      throw new HttpError(503, "CI observations are disabled");
+    const bearer = /^Bearer ([\w.-]{1,12000})$/i.exec(
+      req.get("authorization") ?? "",
+    );
+    if (!bearer) throw new HttpError(401, "GitHub workflow identity required");
+    const claims = await credentials.github(bearer[1]!);
+    if (
+      !claims.run_id ||
+      !claims.run_attempt ||
+      !repos.has(claims.repository_id)
+    )
+      throw new HttpError(403, "Repository is not enabled for CI observations");
+    const run = (
+      await db.pool.query(
+        `SELECT wr.attempt,wr.branch,wr.event,wr.status,r.name,r.eligible,r.policy FROM workflow_runs wr
+       JOIN repositories r ON r.id=wr.repo_id WHERE wr.id=$1 AND wr.repo_id=$2 AND wr.head_repo_id=r.id`,
+        [claims.run_id, claims.repository_id],
+      )
+    ).rows[0];
+    const policy = policySchema.safeParse(run?.policy);
+    if (
+      !run ||
+      run.attempt !== Number(claims.run_attempt) ||
+      claims.repository.split("/")[1]?.toLowerCase() !==
+        String(run.name).toLowerCase() ||
+      claims.ref !== "refs/heads/" + run.branch ||
+      claims.event_name !== run.event ||
+      !run.eligible ||
+      !policy.success ||
+      !policy.data.trusted ||
+      !policy.data.enabled ||
+      policy.data.paused ||
+      !policy.data.branches.includes(run.branch) ||
+      !policy.data.events.includes(run.event)
+    )
+      throw new HttpError(
+        403,
+        "Workflow run is not authorized for CI observations",
+      );
+    const input = payload.parse(req.body);
+    const data =
+      input.kind === "junit"
+        ? { cases: junitCases(input.xml) }
+        : {
+            text: sanitizeLog(
+              input.text.replace(
+                /^::add-mask::[^\r\n]*/gm,
+                "[mask registered]",
+              ),
+            ),
+          };
+    try {
+      await transaction(db, async (client) => {
+        await client.query(
+          "SELECT pg_advisory_xact_lock(hashtextextended($1,12))",
+          [claims.run_id],
+        );
+        const previous = await client.query(
+          "SELECT 1 FROM ci_observations WHERE run_id=$1 AND attempt=$2 AND kind=$3 AND source=$4 AND key=$5",
+          [claims.run_id, run.attempt, input.kind, input.source, input.key],
+        );
+        if (previous.rowCount) return;
+        const count = (
+          await client.query(
+            "SELECT count(*)::int AS count FROM ci_observations WHERE run_id=$1 AND attempt=$2 AND kind=$3",
+            [claims.run_id, run.attempt, input.kind],
+          )
+        ).rows[0].count;
+        if (count >= (input.kind === "junit" ? 12 : 160))
+          throw new HttpError(429, "Workflow observation limit reached");
+        await client.query(
+          "INSERT INTO ci_observations(run_id,attempt,kind,source,key,payload) VALUES($1,$2,$3,$4,$5,$6)",
+          [
+            claims.run_id,
+            run.attempt,
+            input.kind,
+            input.source,
+            input.key,
+            JSON.stringify(data),
+          ],
+        );
+      });
+    } catch (error) {
+      if (error instanceof HttpError) throw error;
+      throw new HttpError(503, "Workflow observation could not be stored");
+    }
+    res.sendStatus(204);
+  });
+  return router;
+}
+
+export function observationViews(db: DB): express.Router {
+  const router = express.Router();
+  router.get("/runs/:id/observations", async (req, res) => {
+    const runId = id.parse(req.params.id);
+    const query = z
+      .object({
+        after: z
+          .string()
+          .regex(/^\d{1,18}$/)
+          .default("0"),
+        attempt: z.coerce.number().int().min(1).max(10_000).optional(),
+      })
+      .parse(req.query);
+    const run = (
+      await db.pool.query(
+        "SELECT id,attempt,repo_id,workflow_id,metadata->>'head_sha' AS commit FROM workflow_runs WHERE id=$1",
+        [runId],
+      )
+    ).rows[0];
+    if (!run) throw notFound("Workflow run not found");
+    const attempt = query.attempt ?? run.attempt;
+    const [logs, reports] = await Promise.all([
+      db.pool.query(
+        "SELECT id,source,payload->>'text' AS text,created_at FROM ci_observations WHERE run_id=$1 AND attempt=$2 AND kind='log' AND id>$3 ORDER BY id LIMIT 25",
+        [runId, attempt, query.after],
+      ),
+      db.pool.query(
+        `SELECT o.run_id,o.attempt,o.source,o.payload FROM ci_observations o
+         JOIN workflow_runs wr ON wr.id=o.run_id WHERE wr.repo_id=$1 AND wr.workflow_id IS NOT DISTINCT FROM $2::bigint
+         AND (o.run_id=$3 OR ($4::text IS NOT NULL AND wr.metadata->>'head_sha'=$4)) AND o.kind='junit'
+         ORDER BY (o.run_id=$3 AND o.attempt=$5) DESC,o.created_at DESC LIMIT 32`,
+        [run.repo_id, run.workflow_id, runId, run.commit, attempt],
+      ),
+    ]);
+    const candidates = new Map<string, Map<string, string>>();
+    const reportsForAttempt = [];
+    for (const report of reports.rows) {
+      const cases = report.payload.cases as Case[];
+      if (report.run_id === runId && report.attempt === attempt) {
+        reportsForAttempt.push({
+          source: report.source,
+          total: cases.length,
+          failed: cases.filter(({ outcome }) => outcome === "failed").length,
+          skipped: cases.filter(({ outcome }) => outcome === "skipped").length,
+          failures: cases
+            .filter(({ outcome }) => outcome === "failed")
+            .slice(0, 50),
+        });
+      }
+      for (const test of cases) {
+        const key = report.source + "/" + test.id;
+        const attempts = candidates.get(key) ?? new Map<string, string>();
+        const keyForAttempt = report.run_id + "/" + report.attempt;
+        const prior = attempts.get(keyForAttempt);
+        attempts.set(
+          keyForAttempt,
+          prior === "failed" || test.outcome === "failed"
+            ? "failed"
+            : prior === "passed" || test.outcome === "passed"
+              ? "passed"
+              : "skipped",
+        );
+        candidates.set(key, attempts);
+      }
+    }
+    res.json({
+      attempt,
+      logs: logs.rows,
+      cursor: logs.rows.at(-1)?.id ?? query.after,
+      reports: reportsForAttempt.map((report) => ({
+        ...report,
+        failures: report.failures.map((test) => {
+          const observations = candidates.get(report.source + "/" + test.id);
+          return {
+            ...test,
+            suspectedFlaky:
+              !!run.commit &&
+              [...(observations?.entries() ?? [])].some(
+                ([key, outcome]) =>
+                  key !== runId + "/" + attempt && outcome === "passed",
+              ),
+            observations: observations?.size ?? 1,
+          };
+        }),
+      })),
+    });
+  });
+  return router;
+}

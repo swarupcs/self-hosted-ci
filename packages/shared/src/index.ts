@@ -160,6 +160,16 @@ export const runnerResourceSample = z.strictObject({
   name: runnerName,
   memoryMb: z.number().min(0).max(1048576),
   cpuPercent: z.number().min(0).max(102400),
+  io: z
+    .strictObject({
+      receivedBytes: z.number().int().nonnegative().optional(),
+      sentBytes: z.number().int().nonnegative().optional(),
+      diskReadBytes: z.number().int().nonnegative().optional(),
+      diskWrittenBytes: z.number().int().nonnegative().optional(),
+      throttledPeriods: z.number().int().nonnegative().optional(),
+      throttledMicros: z.number().int().nonnegative().optional(),
+    })
+    .optional(),
 });
 export const heartbeatSchema = z.strictObject({
   version: z.literal(1),
