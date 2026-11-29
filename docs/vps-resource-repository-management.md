@@ -86,7 +86,7 @@ A successful routing scan stores the observed workflow blob revision. A later sc
 - [ ] Measure live AMD64 and ARM64 capacity, pressure handling, reboot recovery and provisioning latency on disposable or staging workers.
 - [x] Add rootless filesystem and build-cache accounting, expired-cache cleanup, and stopped-orphan protection.
 - [x] Add placement strategies and capacity recommendations.
-- [ ] Expand scanner dependency traversal, reviewed reusable workflow upgrades and coverage for drift beyond source revisions and the default branch.
+- [x] Add bounded reusable dependency traversal, reviewed revision upgrades, and categorized trigger, permission, runner label, and dependency drift.
 - [ ] Exercise a draft migration using the intended GitHub App installation on a disposable protected private repository.
 - [ ] Review the draft changes and production acceptance results before any merge.
 
@@ -103,3 +103,9 @@ The storage inventory does not attribute Docker shared image layers to individua
 The scheduling dashboard offers configured priority, least reserved, and most resource headroom. Headroom ranks eligible workers using the smallest of observed CPU availability, physical memory above the reserve, disk space above the floor and available runner slots. All repository assignments, runtime verification, architecture checks, transactionally reserved capacity and explicit failover are still enforced. The reservation transaction rechecks eligibility with the current repository placement rules.
 
 Capacity guidance uses seven days of hourly means, with at least 24 hours observed. Review notices identify memory or CPU p95 above the configured threshold as well as current pressure or low disk space. Recommendations are advisory. Clear the optional placement strategy before rolling back to a release that predates this field.
+
+## Reusable workflow inspection and reviewed upgrades
+
+Onboarding follows reusable workflow references through the authorized GitHub API. It inspects local references and pinned first-party references. External repositories outside the supported first-party catalog and mutable cross-repository references remain uninspected. The scan is advisory and is bounded to 12 fetch attempts, three levels, 256 KiB per file, and 1 MiB total workflow content. Workflow source is never executed. Drift audit events distinguish changes to trigger configuration, permissions, runner labels and reusable references when both observations contain configuration signatures.
+
+Set `REVIEWED_WORKFLOW_CATALOG_SHA` on the API to a full commit SHA from a platform release that your organization reviewed. The catalog is optional. The onboarding dashboard displays pinned references and same-path upgrade proposals for the supported first-party workflows. A preview verifies the candidate's reusable contract against caller inputs and explicitly mapped secrets. The existing recent-authentication, unchanged-preview, protected-branch, and dedicated draft gates apply. New integrations or changes to job shape, secret inheritance, outputs and required-check behavior still require human review.

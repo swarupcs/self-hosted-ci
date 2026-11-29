@@ -67,3 +67,52 @@ it("reports technology evidence without inferring infrastructure from database c
     false,
   );
 });
+
+it("traverses local reusable workflows once and excludes unreviewed external references", async () => {
+  const { inspectWorkflowDependencies, reviewedWorkflowCatalog } =
+    await import("../../apps/api/src/workflow-dependencies.js");
+  const root = inspectWorkflow(`jobs:
+  call:
+    uses: ./.github/workflows/child.yml
+`);
+  expect(root[0]?.features.reusable).toBe(true);
+  const calls: string[] = [];
+  const result = await inspectWorkflowDependencies(
+    { owner: "example", repo: "sample", ref: "main" },
+    [
+      {
+        job: "local",
+        reference: "./.github/workflows/child.yml",
+        revision: null,
+        pinned: false,
+      },
+      {
+        job: "remote",
+        reference: "other/repo/.github/workflows/ci.yml@main",
+        revision: "main",
+        pinned: false,
+      },
+    ],
+    async (target) => {
+      calls.push(target.path);
+      return `on: workflow_call
+jobs:
+  circular:
+    uses: ./.github/workflows/child.yml
+`;
+    },
+    "personal-ci",
+  );
+  expect(calls).toEqual([".github/workflows/child.yml"]);
+  expect(result.complete).toBe(false);
+  expect(result.dependencies.map(({ status }) => status)).toEqual([
+    "inspected",
+    "untrusted-reference",
+  ]);
+  expect(reviewedWorkflowCatalog("main")).toEqual([]);
+  expect(
+    reviewedWorkflowCatalog("a".repeat(40)).every(({ reference }) =>
+      reference.endsWith("a".repeat(40)),
+    ),
+  ).toBe(true);
+});

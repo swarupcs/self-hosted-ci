@@ -3,6 +3,7 @@ import type { GitHub } from "@self-hosted-ci/engine/github/github.client";
 import { isScalar, parseDocument } from "yaml";
 import { conflict, HttpError } from "./errors.js";
 import { inspectRunnerRouting, routingMigration } from "./inventory.js";
+import { reviewedWorkflowCatalog } from "./workflow-dependencies.js";
 
 export const migrationPath = /^\.github\/workflows\/[a-zA-Z0-9_.-]+\.ya?ml$/;
 type Selection = {
@@ -11,7 +12,27 @@ type Selection = {
   branch: string;
   instance: string;
   profile: string;
+  catalogCommit?: string;
 };
+
+function replaceValue(
+  source: string,
+  start: number,
+  end: number,
+  value: string,
+) {
+  if (source.slice(start, end).includes("\n"))
+    throw conflict("Multiline values require manual review");
+  const lineStart = source.lastIndexOf("\n", start - 1) + 1;
+  const newline = source.indexOf("\n", end);
+  const lineEnd = newline < 0 ? source.length : newline;
+  return {
+    next: source.slice(0, start) + value + source.slice(end),
+    line: source.slice(0, start).split("\n").length,
+    before: source.slice(lineStart, lineEnd),
+    after: source.slice(lineStart, start) + value + source.slice(end, lineEnd),
+  };
+}
 
 export function reviseWorkflow(source: string, selection: Selection) {
   const { workflowId, job, branch, instance, profile } = selection;
@@ -45,14 +66,11 @@ export function reviseWorkflow(source: string, selection: Selection) {
       "Only a literal supported Linux GitHub-hosted runs-on value can be migrated",
     );
   const [start, end] = node.range;
-  const original = source.slice(start, end);
-  if (original.includes("\n"))
-    throw conflict("Multiline runner selections require manual review");
   const value = replacement.slice("runs-on: ".length);
-  const next = source.slice(0, start) + value + source.slice(end);
+  const edit = replaceValue(source, start, end, value);
   let verified;
   try {
-    verified = inspectRunnerRouting(next, instance);
+    verified = inspectRunnerRouting(edit.next, instance);
   } catch {
     throw conflict("The workflow's YAML style requires a manual migration");
   }
@@ -61,14 +79,79 @@ export function reviseWorkflow(source: string, selection: Selection) {
   );
   if (!guarded || report.references.includes(guarded.variable))
     throw conflict("The generated selector conflicts with this workflow");
-  const lineStart = source.lastIndexOf("\n", start - 1) + 1;
-  const newline = source.indexOf("\n", end);
-  const lineEnd = newline < 0 ? source.length : newline;
-  const before = source.slice(lineStart, lineEnd);
-  const after =
-    source.slice(lineStart, start) + value + source.slice(end, lineEnd);
-  const line = source.slice(0, start).split("\n").length;
-  return { next, line, before, after, variable: guarded.variable };
+  return { ...edit, variable: guarded.variable };
+}
+
+function object(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
+export async function reviseReusableWorkflow(
+  source: string,
+  job: string,
+  catalogCommit: string,
+  read: (path: string) => Promise<string>,
+) {
+  const doc = parseDocument(source);
+  if (doc.errors.length) throw conflict("Invalid workflow YAML");
+  const node = doc.getIn(["jobs", job, "uses"], true);
+  const original =
+    isScalar(node) && typeof node.value === "string" ? node.value : "";
+  const candidate = reviewedWorkflowCatalog(catalogCommit).find(
+    (entry) => entry.reference.split("@")[0] === original.split("@")[0],
+  );
+  if (
+    !candidate ||
+    candidate.reference === original ||
+    !isScalar(node) ||
+    !node.range ||
+    node.anchor ||
+    node.tag
+  )
+    throw conflict(
+      "The job has no different literal reference in the reviewed catalog",
+    );
+  const dependency = parseDocument(await read(candidate.path));
+  if (dependency.errors.length)
+    throw conflict("Invalid reviewed workflow YAML");
+  if (!dependency.hasIn(["on", "workflow_call"]))
+    throw conflict(
+      "The reviewed workflow is missing its workflow_call contract",
+    );
+  const workflow = object(dependency.toJS({ maxAliasCount: 50 }));
+  const contract = object(object(workflow.on).workflow_call);
+  const caller = object(
+    object(object(doc.toJS({ maxAliasCount: 50 })).jobs)[job],
+  );
+  for (const [key, provided] of [
+    ["inputs", caller.with],
+    ["secrets", caller.secrets],
+  ] as const) {
+    if (key === "secrets" && provided === "inherit") continue;
+    const declared = object(contract[key]);
+    const actual = object(provided);
+    if (
+      Object.keys(actual).some((name) => !Object.hasOwn(declared, name)) ||
+      Object.entries(declared).some(
+        ([name, entry]) =>
+          object(entry).required === true && !Object.hasOwn(actual, name),
+      )
+    )
+      throw conflict(
+        "Review caller inputs and secrets against the new workflow contract",
+      );
+  }
+  const edit = replaceValue(
+    source,
+    node.range[0],
+    node.range[1],
+    candidate.reference,
+  );
+  if (parseDocument(edit.next).errors.length)
+    throw conflict("The workflow YAML style requires a manual upgrade");
+  return { ...edit, variable: undefined };
 }
 
 type RepoTarget = Selection & { repoId: number; repo: string; path: string };
@@ -112,7 +195,30 @@ export async function migrationPreview(github: GitHub, target: RepoTarget) {
   const source = bytes.toString("utf8");
   if (!Buffer.from(source).equals(bytes))
     throw conflict("Only UTF-8 workflow files can be migrated");
-  const revised = reviseWorkflow(source, target);
+  const revised = target.catalogCommit
+    ? await reviseReusableWorkflow(
+        source,
+        target.job,
+        target.catalogCommit,
+        async (path) => {
+          const { data: candidate } = await github.api.rest.repos.getContent({
+            owner: "swarupcs",
+            repo: "self-hosted-ci",
+            path,
+            ref: target.catalogCommit,
+          });
+          if (
+            Array.isArray(candidate) ||
+            !("content" in candidate) ||
+            candidate.type !== "file" ||
+            candidate.encoding !== "base64" ||
+            candidate.size > 256 * 1024
+          )
+            throw conflict("The reviewed workflow is unavailable or too large");
+          return Buffer.from(candidate.content, "base64").toString("utf8");
+        },
+      )
+    : reviseWorkflow(source, target);
   const fingerprint = createHash("sha256")
     .update(
       JSON.stringify([
@@ -164,7 +270,14 @@ export async function publishMigrationDraft(
   preview: Preview,
 ) {
   const { base, baseSha, fingerprint } = preview;
-  const branch = "self-hosted-ci/routing-" + fingerprint.slice(0, 32);
+  const branch =
+    (target.catalogCommit
+      ? "self-hosted-ci/reusable-"
+      : "self-hosted-ci/routing-") + fingerprint.slice(0, 32);
+  const title =
+    (target.catalogCommit
+      ? "Update reviewed reusable workflow for "
+      : "Add guarded self-hosted routing for ") + target.job;
   const { api } = github;
   const existing = await authorizedWrite(
     () =>
@@ -222,7 +335,7 @@ export async function publishMigrationDraft(
           path: target.path,
           branch,
           sha: preview.blob,
-          message: "Add guarded self-hosted routing for " + target.job,
+          message: title,
           content: Buffer.from(preview.next).toString("base64"),
         }),
       "Contents: write and Workflows: write",
@@ -264,8 +377,10 @@ export async function publishMigrationDraft(
         head: branch,
         base: target.branch,
         draft: true,
-        title: "Add guarded self-hosted routing for " + target.job,
-        body: "This draft changes one runner selector. Default-branch pushes can use an approved self-hosted profile when the configured routing variable is enabled. The existing hosted runner remains the fallback.\n\n- [ ] Review the source and referenced actions\n- [ ] Verify the approved native runner profile\n- [ ] Validate hosted fallback and trusted push routing\n",
+        title,
+        body: target.catalogCommit
+          ? "This draft changes one reusable workflow reference to a reviewed commit.\n\n- [ ] Review the called workflow and permissions\n- [ ] Verify expected inputs, outputs, and secrets\n- [ ] Verify required checks on a trusted branch\n"
+          : "This draft changes one runner selector. Default-branch pushes can use an approved self-hosted profile when the configured routing variable is enabled. The existing hosted runner remains the fallback.\n\n- [ ] Review the source and referenced actions\n- [ ] Verify the approved native runner profile\n- [ ] Validate hosted fallback and trusted push routing\n",
       }),
     "Pull requests: write",
   );

@@ -628,16 +628,18 @@ function WorkflowMigration({
   workflowId,
   job,
   profile,
+  catalogUpgrade,
 }: {
   id: string;
   workflowId: number;
   job: string;
-  profile: string;
+  profile?: string;
+  catalogUpgrade?: true;
 }) {
   const [preview, setPreview] = useState<MigrationPreview | null>(null);
   const [draft, setDraft] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const input = { workflowId, job, profile };
+  const input = { workflowId, job, profile, catalogUpgrade };
   const path = `repositories/${id}/workflow-migration`;
   const load = async () => {
     setBusy(true);
@@ -658,7 +660,11 @@ function WorkflowMigration({
     : "";
   return (
     <details>
-      <summary>Reviewed runner migration</summary>
+      <summary>
+        {catalogUpgrade
+          ? "Review pinned revision upgrade"
+          : "Reviewed runner migration"}
+      </summary>
       <button disabled={busy} onClick={() => void load()}>
         Preview workflow change
       </button>
@@ -677,7 +683,7 @@ function WorkflowMigration({
           </button>
           <Confirm
             label="Open draft migration PR"
-            detail="Open a draft on a dedicated branch using the reviewed selector change."
+            detail="Open a draft on a dedicated branch using the reviewed workflow change."
             run={async () => {
               const result = await request(`${path}/draft`, "POST", {
                 ...input,
@@ -753,6 +759,92 @@ function Onboarding({ id }: { id: string }) {
             )}
           </ul>
         </>
+      )}
+      {!!d.dependencyReport?.dependencies.length && (
+        <details>
+          <summary>Reusable workflow dependencies</summary>
+          {!d.dependencyReport.complete && (
+            <p>
+              Some references could not be inspected within the trust or scan
+              limits.
+            </p>
+          )}
+          <ul className="list">
+            {d.dependencyReport.dependencies.map(
+              (dependency: {
+                owner: string;
+                repo: string;
+                path: string;
+                ref: string;
+                status: string;
+                warnings?: string[];
+              }) => {
+                const reference = `${dependency.owner}/${dependency.repo}/${dependency.path}@${dependency.ref}`;
+                return (
+                  <li key={reference}>
+                    <code>{reference}</code> <Badge value={dependency.status} />
+                    {!!dependency.warnings?.length && (
+                      <ul>
+                        {dependency.warnings.map((warning) => (
+                          <li key={warning}>{warning}</li>
+                        ))}
+                      </ul>
+                    )}
+                  </li>
+                );
+              },
+            )}
+          </ul>
+        </details>
+      )}
+      {!!d.workflowCatalog?.length && (
+        <details>
+          <summary>Reviewed workflow catalog</summary>
+          <p>
+            Review inputs, secrets, job dependencies, and required checks before
+            adopting a pinned workflow.
+          </p>
+          <ul className="list">
+            {d.workflowCatalog.map((recipe: { reference: string }) => (
+              <li key={recipe.reference}>
+                <code>uses: {recipe.reference}</code>
+              </li>
+            ))}
+          </ul>
+          {d.adoption?.map(
+            (proposal: {
+              job: string;
+              workflowId: number;
+              before: string;
+              after: string;
+            }) => (
+              <div key={`${proposal.workflowId}:${proposal.job}`}>
+                <strong>{proposal.job}</strong>
+                <pre>{`- uses: ${proposal.before}\n+ uses: ${proposal.after}`}</pre>
+                <button
+                  onClick={() =>
+                    void navigator.clipboard
+                      .writeText(`uses: ${proposal.after}`)
+                      .then(
+                        () => toast.success("Pinned workflow copied"),
+                        () => toast.error("Clipboard access unavailable"),
+                      )
+                  }
+                >
+                  Copy reviewed revision
+                </button>
+                {d.canUsePrivateTools && d.trusted && (
+                  <WorkflowMigration
+                    id={id}
+                    workflowId={proposal.workflowId}
+                    job={proposal.job}
+                    catalogUpgrade
+                  />
+                )}
+              </div>
+            ),
+          )}
+        </details>
       )}
       <h3>Portable runner labels</h3>
       <pre>{d.snippet}</pre>

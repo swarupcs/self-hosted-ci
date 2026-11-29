@@ -110,3 +110,34 @@ it("resumes a validated draft branch and rejects commits that alter other files"
   );
   expect(create).toHaveBeenCalledTimes(1);
 });
+
+it("pins a reviewed reusable revision and refuses incompatible caller inputs", async () => {
+  const { reviseReusableWorkflow } =
+    await import("../../apps/api/src/workflow-migration.js");
+  const caller = `on: push
+jobs:
+  test:
+    uses: swarupcs/self-hosted-ci/.github/workflows/node-ci.yml@main # keep
+    with:
+      mode: test
+`;
+  const revision = "e".repeat(40);
+  const required = (input: string) => async () => `on:
+  workflow_call:
+    inputs:
+      ${input}:
+        required: true
+        type: string
+jobs: {}
+`;
+  const preview = await reviseReusableWorkflow(
+    caller,
+    "test",
+    revision,
+    required("mode"),
+  );
+  expect(preview.next).toBe(caller.replace("@main", "@" + revision));
+  await expect(
+    reviseReusableWorkflow(caller, "test", revision, required("other")),
+  ).rejects.toThrow(/workflow contract/);
+});

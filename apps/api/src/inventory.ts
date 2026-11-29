@@ -1,4 +1,5 @@
 import { isNode, LineCounter, parse, parseDocument } from "yaml";
+import { createHash } from "node:crypto";
 type Job = Record<string, unknown>;
 const unsafeEvents = ["pull_request_target", "workflow_run", "issue_comment"];
 function labelsOf(runs: unknown) {
@@ -129,6 +130,7 @@ export function inspectWorkflowFile(source: string, instance = "personal-ci") {
   const workflow = doc.toJS({ maxAliasCount: 50 }) as {
     on?: unknown;
     true?: unknown;
+    permissions?: unknown;
     jobs?: Record<string, Job>;
   } | null;
   // YAML 1.1 parsers may read an unquoted `on:` key as boolean true.
@@ -160,10 +162,27 @@ export function inspectWorkflowFile(source: string, instance = "personal-ci") {
         : undefined;
     return inspectJob(name, job ?? {}, instance, line);
   });
+  const hash = (value: unknown) =>
+    createHash("sha256")
+      .update(JSON.stringify(value ?? null))
+      .digest("hex");
   return {
     triggers,
     warnings,
     jobs,
+    signatures: {
+      triggers: hash(on),
+      permissions: hash([
+        workflow?.permissions,
+        ...entries.map(([name, value]) => [name, value?.permissions]),
+      ]),
+      labels: hash(jobs.map((job) => [job.name, job.labels])),
+      dependencies: hash(
+        entries
+          .filter(([, value]) => typeof value?.uses === "string")
+          .map(([name, value]) => [name, value?.uses, value?.needs]),
+      ),
+    },
     reusableWorkflows: entries.flatMap(([job, value]) => {
       const reference = value?.uses;
       if (typeof reference !== "string" || reference.length > 255) return [];

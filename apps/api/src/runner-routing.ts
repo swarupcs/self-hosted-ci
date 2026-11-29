@@ -408,6 +408,18 @@ const revisionReport = z.object({
     .array(
       z.object({
         id: z.number(),
+        inspection: z
+          .object({
+            signatures: z
+              .object({
+                triggers: z.string(),
+                permissions: z.string(),
+                labels: z.string(),
+                dependencies: z.string(),
+              })
+              .optional(),
+          })
+          .optional(),
         sourceSha: z
           .string()
           .regex(/^[a-f0-9]{40}$/)
@@ -422,16 +434,31 @@ function workflowRevisionChanges(
   to?: z.infer<typeof revisionReport>,
 ) {
   const workflowIds: number[] = [];
+  const categories: { workflowId: number; changed: string[] }[] = [];
   if (from && to) {
-    const earlier = new Map(
-      from.workflows.map((item) => [item.id, item.sourceSha]),
-    );
-    for (const { id, sourceSha } of to.workflows)
-      if (sourceSha && earlier.get(id) && earlier.get(id) !== sourceSha)
+    const earlier = new Map(from.workflows.map((item) => [item.id, item]));
+    for (const { id, sourceSha, inspection } of to.workflows) {
+      const previous = earlier.get(id);
+      if (
+        sourceSha &&
+        previous?.sourceSha &&
+        previous.sourceSha !== sourceSha
+      ) {
         workflowIds.push(id);
+        const prior = previous.inspection?.signatures;
+        const current = inspection?.signatures;
+        if (prior && current) {
+          const changed = (
+            Object.keys(current) as (keyof typeof current)[]
+          ).filter((key) => current[key] !== prior[key]);
+          if (changed.length) categories.push({ workflowId: id, changed });
+        }
+      }
+    }
   }
   return {
     workflowIds,
+    ...(categories.length ? { categories } : {}),
     defaultBranch: Boolean(
       from?.defaultBranch &&
       to?.defaultBranch &&

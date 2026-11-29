@@ -34,6 +34,10 @@ import {
 } from "../repository-policy.js";
 import { recentAuth } from "./auth.js";
 import { inspectRepositoryStack } from "../repository-stack.js";
+import {
+  inspectWorkflowDependencies,
+  reviewedWorkflowCatalog,
+} from "../workflow-dependencies.js";
 import { readSettings, workerHealth } from "../scheduler.js";
 import {
   migrationPreview,
@@ -51,7 +55,11 @@ const templateInput = z.strictObject({ template: templateId });
 const migrationInput = z.strictObject({
   workflowId: z.number().int().positive(),
   job: z.string().regex(/^[a-zA-Z_][a-zA-Z0-9_-]{0,99}$/),
-  profile: z.string().regex(/^[a-z][a-z0-9-]{0,23}$/),
+  profile: z
+    .string()
+    .regex(/^[a-z][a-z0-9-]{0,23}$/)
+    .optional(),
+  catalogUpgrade: z.literal(true).optional(),
 });
 
 function templateProposal(
@@ -284,21 +292,35 @@ export function repositories(
       throw conflict(
         "An eligible, trusted private repository with an active workflow and approved default-branch pushes is required",
       );
-    const profile = (
-      await access.query(
-        "SELECT architecture FROM runner_profiles WHERE name=$1 AND approved",
-        [input.profile],
-      )
-    ).rows;
+    const catalogCommit = input.catalogUpgrade
+      ? env.REVIEWED_WORKFLOW_CATALOG_SHA
+      : undefined;
+    if (input.catalogUpgrade && !catalogCommit)
+      throw conflict("The reviewed workflow catalog is not configured");
+    if (!catalogCommit && !input.profile)
+      throw conflict("Select an approved runner profile");
+    const profile = catalogCommit
+      ? []
+      : (
+          await access.query(
+            "SELECT architecture FROM runner_profiles WHERE name=$1 AND approved",
+            [input.profile],
+          )
+        ).rows;
     if (
-      (policy.profile && policy.profile !== input.profile) ||
-      !profile.some((item) => policy.architectures.includes(item.architecture))
+      !catalogCommit &&
+      ((policy.profile && policy.profile !== input.profile) ||
+        !profile.some((item) =>
+          policy.architectures.includes(item.architecture),
+        ))
     )
       throw conflict(
         "An approved profile matching repository architecture and policy is required",
       );
     return {
       ...input,
+      profile: input.profile ?? "node",
+      catalogCommit,
       branch,
       instance: sync.github.c.instance?.name ?? "personal-ci",
       repoId: id,
@@ -770,6 +792,9 @@ export function repositories(
     );
     const healthy = candidates.filter(({ id }) => selectable.has(id));
     const reports = [];
+    const references: (ReturnType<
+      typeof inspectRunnerRouting
+    >["reusableWorkflows"][number] & { workflowId: number })[] = [];
     for (const w of workflows) {
       if (!/^\.github\/workflows\/[a-zA-Z0-9_.-]+\.ya?ml$/.test(w.path)) {
         reports.push({
@@ -801,6 +826,12 @@ export function repositories(
           instance,
         );
         const sourceSha = result.data.sha;
+        references.push(
+          ...inspection.reusableWorkflows.map((reference) => ({
+            ...reference,
+            workflowId: Number(w.id),
+          })),
+        );
         const routing = routes.find((item) => String(item.id) === String(w.id));
         const selfHosted =
           desiredRouting(
@@ -914,6 +945,41 @@ export function repositories(
       policy?.branches.includes(branch) &&
       policy.events.includes("push"),
     );
+    const dependencyReport =
+      access && branch
+        ? await inspectWorkflowDependencies(
+            { owner: sync.github.c.github.owner, repo: repo.name, ref: branch },
+            references,
+            async (target) => {
+              if (Date.now() < (sync.github.blockedUntil ?? 0))
+                throw new Error("GitHub budget unavailable");
+              const { data } =
+                await sync.github.api.rest.repos.getContent(target);
+              if (
+                Array.isArray(data) ||
+                !("content" in data) ||
+                data.type !== "file" ||
+                data.encoding !== "base64" ||
+                data.size > 256 * 1024
+              )
+                throw new Error("Dependency source unavailable");
+              return Buffer.from(data.content, "base64").toString("utf8");
+            },
+            instance,
+          )
+        : null;
+    const catalog = reviewedWorkflowCatalog(env.REVIEWED_WORKFLOW_CATALOG_SHA);
+    const adoption = references
+      .slice(0, 32)
+      .flatMap(({ reference, job, workflowId }) => {
+        const candidate = catalog.find(
+          ({ reference: reviewed }) =>
+            reviewed.split("@")[0] === reference.split("@")[0],
+        );
+        return candidate && reference !== candidate.reference
+          ? [{ job, workflowId, before: reference, after: candidate.reference }]
+          : [];
+      });
     res.json({
       repository: repo.name,
       eligible: repo.eligible,
@@ -923,6 +989,9 @@ export function repositories(
       workflows: reports,
       canUsePrivateTools: repo.eligible && access && admittedVisibility,
       stack,
+      dependencyReport,
+      workflowCatalog: catalog,
+      adoption,
       readiness: [
         {
           label: "Installation and verified repository identity",

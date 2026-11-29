@@ -109,6 +109,10 @@ export const envSchema = z.object({
     .string()
     .regex(/^\d{1,18}(,\d{1,18})*$/)
     .optional(),
+  REVIEWED_WORKFLOW_CATALOG_SHA: z
+    .string()
+    .regex(/^[a-f0-9]{40}$/)
+    .optional(),
   BUILD_CACHE_DIRECTORY: z.string().startsWith("/").optional(),
   BUILD_CACHE_TOKEN_KEY: z
     .string()
