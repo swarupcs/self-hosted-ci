@@ -48,6 +48,7 @@ import { HttpError, conflict } from "./errors.js";
 import { publicAuth, sessionRoutes, recentAuth } from "./routes/auth.js";
 import { servers } from "./routes/servers.js";
 import { scheduling } from "./routes/scheduling.js";
+import { workerInsights } from "./worker-insights.js";
 import {
   effectiveRepositoryPolicy,
   readRepositorySettings,
@@ -1252,6 +1253,7 @@ export function createApp(
   admin.use(observationViews(db));
   admin.use(performanceRoutes(db, sync));
   admin.use(scheduling(db, env));
+  admin.use(workerInsights(db));
   admin.use(servers(db, env, crypt, scheduler));
   admin.use(repositoryPolicyRoutes(db, env, sync));
   admin.use(repositories(db, env, sync));
