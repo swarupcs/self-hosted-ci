@@ -219,7 +219,13 @@ export function RepositoryDetail({ id }: { id: string }) {
             />,
           ],
           ["Runner routing", <RepositoryRouting key="routing" id={id} />],
-          ["Caches", <RepositoryCache key="cache" id={id} />],
+          [
+            "Caches",
+            <div className="grid" key="cache">
+              <BuildCacheSettings id={id} />
+              <RepositoryCache id={id} />
+            </div>,
+          ],
           ["Onboarding", <Onboarding key="b" id={id} />],
           [
             "Workflows",
@@ -557,6 +563,99 @@ function RepositoryCache({ id }: { id: string }) {
           Next
         </button>
       </div>
+    </section>
+  );
+}
+
+function BuildCacheSettings({ id }: { id: string }) {
+  const path = `repositories/${id}/build-cache`;
+  const q = useQuery({
+    queryKey: ["build-cache", id],
+    queryFn: () => request(path),
+  });
+  const [message, setMessage] = useState("");
+  if (q.isLoading) return <Loading />;
+  if (q.isError) return <Failure error={q.error} retry={() => q.refetch()} />;
+  const data = q.data;
+  const policy = data.policy;
+  const mb = (bytes: number | string) =>
+    Math.round((Number(bytes) / 1048576) * 10) / 10;
+  const evict = async (expiredOnly: boolean) => {
+    const result = await request(`${path}/evict`, "POST", { expiredOnly });
+    setMessage(
+      `${result.removed} entries evicted. Active transfers were preserved.`,
+    );
+    await q.refetch();
+  };
+  return (
+    <section className="panel">
+      <h3>Turborepo remote cache</h3>
+      {!data.configured ? (
+        <p>Storage is disabled on the API.</p>
+      ) : (
+        <>
+          <p>
+            {policy?.enabled
+              ? policy.writable
+                ? "Reads and writes enabled"
+                : "Read-only"
+              : "Disabled for this repository"}
+          </p>
+          <p>
+            {mb(data.usage.bytes)} MiB in {data.usage.objects} objects ·{" "}
+            {data.leases.active} active transfers · {policy?.hits ?? 0} hits ·{" "}
+            {policy?.misses ?? 0} misses
+          </p>
+          <p className="muted">
+            Deployment quota {mb(data.globalQuotaBytes)} MiB · artifact limit{" "}
+            {mb(data.maxArtifactBytes)} MiB
+          </p>
+          <div className="actions">
+            <Editor
+              title="Remote cache policy"
+              label="Edit cache policy"
+              initial={{
+                enabled: policy?.enabled ?? false,
+                writable: policy?.writable ?? false,
+                quotaMb: policy
+                  ? mb(policy.quota_bytes)
+                  : Math.min(512, mb(data.globalQuotaBytes)),
+                retentionDays: policy?.retention_days ?? 14,
+              }}
+              submit={async (values) => {
+                await request(path, "PATCH", values);
+                await q.refetch();
+              }}
+            />
+            {policy && (
+              <Confirm
+                label="Evict expired cache"
+                detail="Remove up to 32 expired entries from this repository. Active transfers remain leased."
+                run={() => evict(true)}
+              />
+            )}
+            {policy && (
+              <Confirm
+                danger
+                label="Evict cache entries"
+                detail="Remove up to 32 least-recently-used entries from this repository. Active transfers remain leased."
+                run={() => evict(false)}
+              />
+            )}
+          </div>
+          {message && <p role="status">{message}</p>}
+          {!!data.entries.length && (
+            <ul className="list">
+              {data.entries.map((entry: any) => (
+                <li key={entry.key}>
+                  <code>{entry.key}</code> · {mb(entry.size)} MiB · Used{" "}
+                  {timeAgo(entry.accessed_at)}
+                </li>
+              ))}
+            </ul>
+          )}
+        </>
+      )}
     </section>
   );
 }

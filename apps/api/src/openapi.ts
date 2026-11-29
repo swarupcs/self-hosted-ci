@@ -201,6 +201,24 @@ const routes: [method: string, path: string, auth: Auth, summary: string][] = [
     "session",
     "Stop automatic provisioning retries while a job remains queued",
   ],
+  [
+    "get",
+    "/api/v1/repositories/{id}/build-cache",
+    "session",
+    "Inspect remote build cache policy, usage and transfers",
+  ],
+  [
+    "patch",
+    "/api/v1/repositories/{id}/build-cache",
+    "session+recent",
+    "Set remote build cache permissions, retention and quota",
+  ],
+  [
+    "post",
+    "/api/v1/repositories/{id}/build-cache/evict",
+    "session+recent",
+    "Evict idle repository build-cache entries",
+  ],
   ["get", "/api/v1/jobs", "session", "Paginated jobs with waiting reasons"],
   ["post", "/api/v1/jobs/{id}/rerun", "session", "Rerun one job"],
   [

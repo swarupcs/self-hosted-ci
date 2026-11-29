@@ -1,3 +1,5 @@
+import { configuredBuildCache, type BuildCache } from "./build-cache.js";
+import { cacheAdministration, cacheTransfers } from "./build-cache-routes.js";
 import { constants } from "node:fs";
 import { open } from "node:fs/promises";
 import { join } from "node:path";
@@ -217,6 +219,7 @@ export function createApp(
   scheduler?: Scheduler,
   sync?: GitHubSync,
   signals?: QueueSignals,
+  cache?: BuildCache,
 ): express.Express {
   const env = envSchema.parse(input);
   const app = express(),
@@ -314,6 +317,8 @@ export function createApp(
       res.sendStatus(202);
     },
   );
+  const buildCache = cache ?? configuredBuildCache(db, env);
+  if (buildCache) app.use(cacheTransfers(buildCache));
   app.use(express.json({ limit: "512kb" }));
   app.use(cookieParser());
   app.get("/health", (_req, res) => res.json({ ok: true }));
@@ -1161,6 +1166,7 @@ export function createApp(
   });
   admin.use(actions(db, sync));
   admin.use(insights(db, env));
+  admin.use(cacheAdministration(db, buildCache, recentAuth(env)));
   admin.use(failureRoutes(db, sync));
   admin.use(performanceRoutes(db, sync));
   admin.use(scheduling(db, env));

@@ -1,0 +1,45 @@
+name: Self-hosted Turborepo cache credential
+description: Exchange the protected GitHub workflow identity for a short-lived repository cache token
+inputs:
+  api:
+    description: HTTPS origin of the Self-Hosted CI API
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Authenticate the build cache
+      shell: bash
+      env:
+        CI_BUILD_CACHE_API: ${{ inputs.api }}
+      run: |
+        node --input-type=module <<'JS'
+        import { appendFileSync } from 'node:fs';
+        const api = new URL(process.env.CI_BUILD_CACHE_API);
+        if (api.protocol !== 'https:' || api.username || api.password || api.pathname !== '/' || api.search || api.hash)
+          throw new Error('Specify the HTTPS API origin');
+        const destination = api.origin + '/api/v1/build-cache/token';
+        const oidc = new URL(process.env.ACTIONS_ID_TOKEN_REQUEST_URL);
+        if (oidc.protocol !== 'https:' || !oidc.hostname.endsWith('.actions.githubusercontent.com') ||
+            oidc.username || oidc.password || oidc.port)
+          throw new Error('Invalid GitHub identity endpoint');
+        oidc.searchParams.set('audience', destination);
+        const request = (url, bearer, method) => fetch(url, {
+          method,
+          headers: { Authorization: 'Bearer ' + bearer },
+          redirect: 'error',
+          signal: AbortSignal.timeout(12_000),
+        });
+        const identity = await request(oidc, process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN, 'GET');
+        if (!identity.ok) throw new Error('GitHub workflow identity is unavailable');
+        const jwt = (await identity.json()).value;
+        if (typeof jwt !== 'string' || !/^[\w.-]{1,12000}$/.test(jwt)) throw new Error('Invalid GitHub workflow identity');
+        console.log('::add-mask::' + jwt);
+        const issued = await request(destination, jwt, 'POST');
+        if (!issued.ok) throw new Error('Build cache rejected this workflow (' + issued.status + ')');
+        const token = (await issued.json()).token;
+        if (typeof token !== 'string' || !/^[\w.-]{1,3000}$/.test(token)) throw new Error('Invalid cache credential');
+        console.log('::add-mask::' + token);
+        const repo = process.env.GITHUB_REPOSITORY_ID;
+        if (!/^[0-9]+$/.test(repo)) throw new Error('GitHub repository ID is missing');
+        appendFileSync(process.env.GITHUB_ENV, 'TURBO_API=' + api.origin + '\nTURBO_TOKEN=' + token + '\nTURBO_TEAM=ci-' + repo + '\n');
+        JS

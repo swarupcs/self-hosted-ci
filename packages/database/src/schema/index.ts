@@ -15,3 +15,4 @@ export * from "./agent.js";
 export * from "./operations.js";
 export * from "./relations.js";
 export * from "./failures.js";
+export * from "./build-cache.js";
