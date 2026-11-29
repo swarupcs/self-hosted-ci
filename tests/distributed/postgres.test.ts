@@ -11,6 +11,7 @@ import { Scheduler } from "../../apps/api/src/scheduler.js";
 import {
   advanceWorkerRollout,
   approveWorkerRollout,
+  requestWorkerRollback,
   setWorkerRollout,
   workerRolloutStatus,
 } from "../../apps/api/src/worker-rollout.js";
@@ -412,8 +413,9 @@ describe.skipIf(!url)(
         await rm(directory, { recursive: true, force: true });
       }
     });
-    it("drains an approved canary and resumes only after its committed healthy heartbeat", async () => {
+    it("honors the rollout window and concurrency, then authorizes an operator rollback", async () => {
       const worker = randomUUID();
+      const others = [randomUUID(), randomUUID(), randomUUID()];
       const directory = await mkdtemp(join(tmpdir(), "worker-key-"));
       const keyPath = join(directory, "release.pub");
       const { privateKey, publicKey } = generateKeyPairSync("ed25519");
@@ -425,7 +427,7 @@ describe.skipIf(!url)(
         id: randomUUID(),
         architecture: "amd64",
         version: "0.1.0",
-        sequence: 1,
+        sequence: 2,
         sha256: "b".repeat(64),
         artifactUrl:
           "https://github.com/example/ci/releases/download/v1/worker.tar.gz",
@@ -461,12 +463,17 @@ describe.skipIf(!url)(
           verified: true,
           images: [],
         };
-        const report = { upgradeReady: true, scheduling: "enabled" };
-        await db.pool.query(
-          `INSERT INTO servers(id,name,mode,state,credential_expires_at,heartbeat_at,capabilities,agent_state,configuration)
+        const report = {
+          upgradeReady: true,
+          rollbackReady: true,
+          scheduling: "enabled",
+        };
+        for (const id of [worker, ...others])
+          await db.pool.query(
+            `INSERT INTO servers(id,name,mode,state,credential_expires_at,heartbeat_at,capabilities,agent_state,configuration)
            VALUES($1,'upgrade canary','dedicated','standby',now()+interval '1 day',now(),$2,$3,'{}')`,
-          [worker, capabilities, report],
-        );
+            [id, capabilities, report],
+          );
         await db.pool.query(
           "UPDATE system_settings SET value=jsonb_set(value,'{paused}','false') WHERE key='scheduler'",
         );
@@ -474,16 +481,29 @@ describe.skipIf(!url)(
         await db.pool.query(
           "UPDATE server_switch_operations SET state='cancelled' WHERE state IN ('requested','validating','draining','waiting_for_cleanup','blocked','activating')",
         );
-        const tick = () => advanceWorkerRollout(db, cipher(key), 60);
+        const tick = (hour = "00:30") =>
+          advanceWorkerRollout(
+            db,
+            cipher(key),
+            60,
+            new Date(`2026-01-01T${hour}:00Z`),
+          );
         await approveWorkerRollout(
           db,
           keyPath,
-          { workers: [worker], manifests: [signed] },
+          {
+            workers: [worker, ...others],
+            manifests: [signed],
+            concurrency: 2,
+            window: { start: "23:00", end: "01:00" },
+          },
           "test",
         );
         await tick();
         expect((await workerRolloutStatus(db))?.current).toBeUndefined();
         await setWorkerRollout(db, { status: "running" }, "test");
+        await tick("01:00");
+        expect((await workerRolloutStatus(db))?.current).toBeUndefined();
         await tick();
         expect((await workerRolloutStatus(db))?.current?.id).toBe(worker);
         await tick();
@@ -502,7 +522,7 @@ describe.skipIf(!url)(
           id: document.id,
           version: document.version,
           commit: document.build!.commit,
-          sequence: 1,
+          sequence: 2,
         };
         await heartbeat({ ...installed, pending: true });
         await tick();
@@ -510,8 +530,15 @@ describe.skipIf(!url)(
         await heartbeat(installed);
         await tick();
         expect((await workerRolloutStatus(db))?.finished).toEqual([worker]);
+        const progress = await workerRolloutStatus(db);
+        expect([
+          progress?.current?.id,
+          ...progress!.parallel.map((entry) => entry.id),
+        ]).toEqual(others.slice(0, 2));
+        await setWorkerRollout(db, { status: "cancelled" }, "test");
         await tick();
-        expect((await workerRolloutStatus(db))?.status).toBe("completed");
+        expect((await workerRolloutStatus(db))?.current).toBeUndefined();
+        expect((await workerRolloutStatus(db))?.parallel).toEqual([]);
         expect(
           (
             await db.pool.query("SELECT state FROM servers WHERE id=$1", [
@@ -521,6 +548,65 @@ describe.skipIf(!url)(
         ).toBe("standby");
         await setWorkerRollout(db, { status: "revoked" }, "test");
         expect((await workerRolloutStatus(db))?.status).toBe("revoked");
+        const older = releaseDocument.parse({
+          ...document,
+          id: randomUUID(),
+          sequence: 1,
+        });
+        const manifest = {
+          document: older,
+          signature: sign(
+            null,
+            Buffer.from(JSON.stringify(older)),
+            privateKey,
+          ).toString("base64"),
+        };
+        const rollbackCredential = randomUUID() + randomUUID();
+        await db.pool.query(
+          "UPDATE servers SET agent_state=$2,credential_hash=$3 WHERE id=$1",
+          [
+            worker,
+            { ...report, installedRelease: installed },
+            hash(rollbackCredential),
+          ],
+        );
+        await requestWorkerRollback(db, keyPath, { worker, manifest }, "test");
+        await tick();
+        await heartbeat(installed);
+        await tick();
+        const rollback = await workerRolloutStatus(db);
+        expect(rollback?.approvalSequence).toBe(2);
+        const commandId = rollback?.current?.command;
+        expect(commandId).toBeTruthy();
+        await db.pool.query(
+          "UPDATE agent_commands SET state='delivered' WHERE id=$1",
+          [commandId],
+        );
+        const authorize = (action: string) =>
+          request(app)
+            .get(`/api/v1/agent/upgrades/${commandId}/${older.id}/${action}`)
+            .set("Authorization", "Bearer " + rollbackCredential);
+        expect((await authorize("authorize")).status).toBe(403);
+        expect((await authorize("authorize-rollback")).status).toBe(204);
+        await heartbeat({ ...installed, id: randomUUID() });
+        expect((await authorize("authorize-rollback")).status).toBe(403);
+        await heartbeat(installed);
+        await db.pool.query(
+          "INSERT INTO scheduler_state(key,value) VALUES($1,'true')",
+          ["worker-release-revoked:" + older.id],
+        );
+        expect((await authorize("authorize-rollback")).status).toBe(403);
+        await db.pool.query("DELETE FROM scheduler_state WHERE key=$1", [
+          "worker-release-revoked:" + older.id,
+        ]);
+        const restored = { ...installed, id: older.id };
+        await heartbeat({ ...restored, pending: true });
+        await tick();
+        expect((await workerRolloutStatus(db))?.finished).toEqual([]);
+        await heartbeat(restored);
+        await tick();
+        expect((await workerRolloutStatus(db))?.status).toBe("completed");
+        expect((await workerRolloutStatus(db))?.approvalSequence).toBe(2);
       } finally {
         await rm(directory, { recursive: true, force: true });
       }

@@ -267,7 +267,11 @@ async function apply() {
     if (!(await exists(request))) return;
     stage = await mkdtemp(join(state, "candidate-"));
     const raw = z
-      .strictObject({ release: z.unknown(), commandId: z.uuid() })
+      .strictObject({
+        release: z.unknown(),
+        commandId: z.uuid(),
+        rollbackFrom: z.uuid().optional(),
+      })
       .parse(JSON.parse(await boundedFile(request, 16_384)));
     if (
       (await exists(attempt)) &&
@@ -289,7 +293,18 @@ async function apply() {
     const installed = (await exists(marker))
       ? JSON.parse(await readFile(marker, "utf8"))
       : null;
-    if (installed && document.sequence <= installed.sequence)
+    if (
+      raw.rollbackFrom &&
+      (installed?.id !== raw.rollbackFrom ||
+        installed.pending === true ||
+        installed.sequence <= document.sequence)
+    )
+      throw new Error("Rollback source release has changed");
+    if (
+      !raw.rollbackFrom &&
+      installed &&
+      document.sequence <= installed.sequence
+    )
       throw new Error(
         "Release sequence has already been installed or superseded",
       );
@@ -315,7 +330,8 @@ async function apply() {
     );
     if (JSON.stringify(build) !== JSON.stringify(document.build))
       throw new Error("Artifact metadata rejected");
-    await authorise(raw.commandId, document.id);
+    const authorization = raw.rollbackFrom ? "authorize-rollback" : "authorize";
+    await authorise(raw.commandId, document.id, authorization);
     idle();
     const timerActive = active(timer);
     // Until health checks commit the exchange, retain the earlier good tree too.
@@ -334,7 +350,7 @@ async function apply() {
     await save(attempt, raw.commandId);
     await save(journal, transaction);
     stopServices();
-    await authorise(raw.commandId, document.id);
+    await authorise(raw.commandId, document.id, authorization);
     idle();
     await exchange();
     await configure(install);
@@ -342,7 +358,7 @@ async function apply() {
       id: document.id,
       version: document.version,
       commit: build.commit,
-      sequence: document.sequence,
+      sequence: Math.max(document.sequence, installed?.sequence ?? 0),
     };
     await save(marker, { ...next, pending: true }, 0o644);
     startServices(timerActive);

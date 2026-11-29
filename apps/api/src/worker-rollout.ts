@@ -4,6 +4,7 @@ import type { PoolClient } from "pg";
 import { transaction, type DB } from "@self-hosted-ci/database";
 import {
   releaseEnvelope,
+  workerRolloutPolicy,
   verifyReleaseSignature,
 } from "@self-hosted-ci/engine/security/releases";
 import { pendingSwitchStates } from "@self-hosted-ci/shared";
@@ -31,6 +32,7 @@ const approval = z.strictObject({
     .min(1)
     .max(100)
     .refine((ids) => new Set(ids).size === ids.length),
+  ...workerRolloutPolicy.shape,
   drainMinutes: z.number().int().min(5).max(120).default(30),
 });
 const attemptSchema = z.object({
@@ -45,7 +47,11 @@ const rolloutSchema = approval.extend({
   finished: z.array(z.uuid()),
   failure: z.string().optional(),
   current: attemptSchema.optional(),
+  parallel: z.array(attemptSchema).default([]),
+  rollbackFrom: z.uuid().optional(),
+  approvalSequence: z.number().int().positive().optional(),
   failedWorker: attemptSchema.optional(),
+  failedParallel: z.array(attemptSchema).default([]),
 });
 type Rollout = z.infer<typeof rolloutSchema>;
 
@@ -103,20 +109,20 @@ export async function approveWorkerRollout(
     );
   return transaction(db, async (c) => {
     const old = await load(c);
-    if (
-      autoStart &&
-      (old?.current ||
-        (old && first.sequence <= old.manifests[0].document.sequence))
-    )
+    const lastSequence =
+      old?.approvalSequence ?? old?.manifests[0].document.sequence ?? 0;
+    if (autoStart && (old?.current || first.sequence <= lastSequence))
       return old;
-    if (old?.current || old?.status === "running")
+    if (old?.current || old?.parallel.length || old?.status === "running")
       throw conflict("A worker rollout is in progress");
-    if (old && first.sequence <= old.manifests[0].document.sequence)
+    if (first.sequence <= lastSequence)
       throw conflict("Release sequence must be newer than the last approval");
     const rollout: Rollout = {
       ...requested,
       status: autoStart ? "running" : "paused",
       finished: [],
+      parallel: [],
+      failedParallel: [],
     };
     await save(c, rollout);
     await audit(c, actor, "worker.release.approved", first.id, {
@@ -151,26 +157,32 @@ export async function setWorkerRollout(db: DB, body: unknown, actor: string) {
     }
     if (status === "retry") {
       const previous = rollout.failedWorker;
-      if (rollout.status !== "paused" || !previous || rollout.current)
+      if (rollout.status !== "paused" || !previous)
         throw conflict("No drained worker upgrade is eligible for retry");
-      if (previous.command) {
-        const live = (
-          await c.query(
-            "SELECT 1 FROM agent_commands WHERE id=$1 AND expires_at>now() AND state!='failed'",
-            [previous.command],
-          )
-        ).rowCount;
-        if (live)
-          throw conflict(
-            "Wait for the previous upgrade authorization to expire",
-          );
-      }
-      rollout.current = {
-        ...previous,
+      const attempts = [previous, ...rollout.failedParallel];
+      const commands = attempts.flatMap(({ command }) =>
+        command ? [command] : [],
+      );
+      const live = (
+        await c.query(
+          "SELECT 1 FROM agent_commands WHERE id=ANY($1::uuid[]) AND expires_at>now() AND state!='failed'",
+          [commands],
+        )
+      ).rowCount;
+      if (live)
+        throw conflict(
+          "Wait for the previous upgrade authorizations to expire",
+        );
+      const [retry, ...additional] = attempts.map((attempt) => ({
+        ...attempt,
         command: undefined,
         deadline: Date.now() + rollout.drainMinutes * 60_000,
-      };
+      }));
+      if (rollout.current) rollout.parallel.unshift(rollout.current);
+      rollout.current = retry;
+      rollout.parallel.unshift(...additional);
       delete rollout.failedWorker;
+      rollout.failedParallel = [];
       delete rollout.failure;
       rollout.status = "running";
     } else rollout.status = status;
@@ -184,23 +196,119 @@ export async function setWorkerRollout(db: DB, body: unknown, actor: string) {
     return rollout;
   });
 }
+function insideWindow(window: Rollout["window"], now: Date) {
+  if (!window) return true;
+  const time = now.toISOString().slice(11, 16);
+  const { start, end } = window;
+  return start < end
+    ? time >= start && time < end
+    : time >= start || time < end;
+}
+
+export async function requestWorkerRollback(
+  db: DB,
+  keyFile: string,
+  body: unknown,
+  actor: string,
+) {
+  const input = z
+    .strictObject({
+      worker: z.uuid(),
+      manifest: releaseEnvelope,
+      window: workerRolloutPolicy.shape.window,
+    })
+    .parse(body);
+  const release = verifyReleaseSignature(
+    input.manifest,
+    await readFile(keyFile, "utf8"),
+  );
+  if (
+    !release.document.build ||
+    !release.document.artifactBytes ||
+    release.document.build.architecture !== release.document.architecture
+  )
+    throw conflict("Rollback requires a signed native release");
+  return transaction(db, async (c) => {
+    const old = await load(c);
+    if (old?.current || old?.parallel.length || old?.status === "running")
+      throw conflict("Finish or cancel the current rollout first");
+    const worker = (
+      await c.query("SELECT * FROM servers WHERE id=$1 FOR UPDATE", [
+        input.worker,
+      ])
+    ).rows[0];
+    const installed = worker?.agent_state?.installedRelease;
+    if (
+      !worker ||
+      !["active", "standby"].includes(worker.state) ||
+      worker.agent_state?.scheduling !== "enabled" ||
+      worker.agent_state?.upgradeReady !== true ||
+      worker.agent_state?.rollbackReady !== true ||
+      !installed ||
+      installed.pending === true ||
+      installed.id === release.document.id ||
+      installed.sequence <= release.document.sequence ||
+      worker.capabilities?.architecture !== release.document.architecture
+    )
+      throw conflict(
+        "Choose a rollback-ready worker and a compatible older release",
+      );
+    const lastInstalled = (
+      await c.query("SELECT value FROM scheduler_state WHERE key=$1", [
+        "worker-installed-release:" + input.worker,
+      ])
+    ).rows[0]?.value;
+    if (
+      lastInstalled?.id === installed.id &&
+      lastInstalled.sequence <= release.document.sequence
+    )
+      throw conflict(
+        "Rollback target must be older than the installed release",
+      );
+    const revoked = await c.query(
+      "SELECT 1 FROM scheduler_state WHERE key=$1",
+      ["worker-release-revoked:" + release.document.id],
+    );
+    if (revoked.rowCount) throw conflict("Rollback release has been revoked");
+    const rollout: Rollout = {
+      manifests: [release],
+      workers: [input.worker],
+      window: input.window,
+      concurrency: 1,
+      drainMinutes: 30,
+      status: "running",
+      finished: [],
+      parallel: [],
+      failedParallel: [],
+      rollbackFrom: installed.id,
+      approvalSequence: Math.max(
+        installed.sequence,
+        old?.approvalSequence ?? old?.manifests[0].document.sequence ?? 0,
+      ),
+    };
+    await save(c, rollout);
+    await audit(c, actor, "worker.rollback.requested", input.worker, {
+      from: installed.id,
+      release: release.document.id,
+    });
+    return rollout;
+  });
+}
+
 export async function advanceWorkerRollout(
   db: DB,
   crypt: ReturnType<typeof cipher>,
   offline: number,
+  now = new Date(),
 ) {
   await transaction(db, async (c) => {
     const rollout = await load(c);
-    if (!rollout || (!rollout.current && rollout.status !== "running")) return;
-    const current = rollout.current;
-    const id =
-      current?.id ??
-      rollout.workers.find((worker) => !rollout.finished.includes(worker));
-    if (!id) {
-      rollout.status = "completed";
-      await save(c, rollout);
-      return;
-    }
+    if (!rollout) return;
+    const active = [
+      ...(rollout.current ? [rollout.current] : []),
+      ...rollout.parallel,
+    ];
+    if (!active.length && rollout.status !== "running") return;
     const settings = readSettings(
       (
         await c.query(
@@ -214,126 +322,183 @@ export async function advanceWorkerRollout(
         [pendingSwitchStates],
       )
     ).rowCount;
-    const worker = (
-      await c.query("SELECT * FROM servers WHERE id=$1 FOR UPDATE", [id])
-    ).rows[0];
-    const release = rollout.manifests.find(
-      (m) => m.document.architecture === worker?.capabilities?.architecture,
-    );
-    const fail = async (reason: string) => {
-      rollout.failure = reason;
-      rollout.failedWorker = current;
-      if (rollout.status !== "cancelled" && rollout.status !== "revoked")
-        rollout.status = "paused";
-      delete rollout.current;
-      await save(c, rollout);
-      await audit(c, "scheduler", "worker.rollout.failed", id, { reason });
-    };
-    if (current) {
-      if (rollout.status === "revoked") return fail("Release revoked");
-      if (
-        !worker ||
-        worker.state !== "draining" ||
-        worker.generation !== current.generation ||
-        !release
-      )
-        return fail("Worker state or fencing generation changed");
-      if (Date.now() > current.deadline)
-        return fail("Drain or upgrade deadline expired");
-      const installed = worker.agent_state?.installedRelease;
-      if (
-        current.command &&
-        installed?.id === release.document.id &&
-        installed.pending !== true &&
-        !workerHealth(worker, offline).issues.length
-      ) {
-        if (switching) return;
+    const advance = async (
+      id: string,
+      current?: z.infer<typeof attemptSchema>,
+    ) => {
+      const removeAttempt = () => {
+        if (current) active.splice(active.indexOf(current), 1);
+      };
+      const worker = (
+        await c.query("SELECT * FROM servers WHERE id=$1 FOR UPDATE", [id])
+      ).rows[0];
+      const release = rollout.manifests.find(
+        (m) => m.document.architecture === worker?.capabilities?.architecture,
+      );
+      const fail = async (reason: string) => {
+        if (!rollout.failure) {
+          rollout.failure = reason;
+        }
+        if (current) {
+          if (rollout.failedWorker) rollout.failedParallel.push(current);
+          else rollout.failedWorker = current;
+        }
+        if (rollout.status !== "cancelled" && rollout.status !== "revoked")
+          rollout.status = "paused";
+        removeAttempt();
+        await audit(c, "scheduler", "worker.rollout.failed", id, { reason });
+      };
+      if (current) {
+        if (rollout.status === "revoked") return fail("Release revoked");
         if (
-          (current.original === "active") !==
-          (settings.activeServerId === id)
+          !worker ||
+          worker.state !== "draining" ||
+          worker.generation !== current.generation ||
+          !release
         )
-          return fail("Active server assignment changed");
-        await c.query("UPDATE servers SET state=$2 WHERE id=$1", [
+          return fail("Worker state or fencing generation changed");
+        if (Date.now() > current.deadline)
+          return fail("Drain or upgrade deadline expired");
+        const installed = worker.agent_state?.installedRelease;
+        if (
+          current.command &&
+          installed?.id === release.document.id &&
+          installed.pending !== true &&
+          !workerHealth(worker, offline).issues.length
+        ) {
+          if (switching) return;
+          if (
+            (current.original === "active") !==
+            (settings.activeServerId === id)
+          )
+            return fail("Active server assignment changed");
+          await c.query("UPDATE servers SET state=$2 WHERE id=$1", [
+            id,
+            current.original,
+          ]);
+          await enqueue(c, crypt, id, worker.generation, { type: "RESUME" });
+          await c.query(
+            `INSERT INTO scheduler_state(key,value) VALUES($1,$2)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=now()`,
+            [
+              "worker-installed-release:" + id,
+              JSON.stringify({
+                id: release.document.id,
+                sequence: release.document.sequence,
+              }),
+            ],
+          );
+          rollout.finished.push(id);
+          removeAttempt();
+          await audit(c, "scheduler", "worker.rollout.completed_worker", id, {
+            release: release.document.id,
+          });
+          return;
+        }
+        if (current.command) {
+          const state = (
+            await c.query("SELECT state FROM agent_commands WHERE id=$1", [
+              current.command,
+            ])
+          ).rows[0]?.state;
+          if (state === "failed" || state === "expired")
+            await fail("Worker rejected the upgrade command");
+          return;
+        }
+        if (rollout.status === "cancelled") {
+          removeAttempt();
+          return;
+        }
+        if (switching || rollout.status === "paused") return;
+        const busy = (
+          await c.query(
+            "SELECT 1 FROM job_reservations WHERE server_id=$1 LIMIT 1",
+            [id],
+          )
+        ).rowCount;
+        if (busy || worker.agent_state?.scheduling !== "draining") return;
+        current.command = await enqueue(c, crypt, id, worker.generation, {
+          type: "PREPARE_UPGRADE",
+          release,
+          ...(rollout.rollbackFrom && { rollbackFrom: rollout.rollbackFrom }),
+        });
+        current.deadline = Date.now() + 5 * 60_000;
+      } else {
+        if (switching || settings.paused) return;
+        if (
+          !worker ||
+          !["standby", "active"].includes(worker.state) ||
+          !release ||
+          worker.agent_state?.upgradeReady !== true
+        )
+          return fail(
+            "Target is unavailable, administratively restricted, or missing a compatible release",
+          );
+        if (
+          !worker.heartbeat_at ||
+          Date.now() - new Date(worker.heartbeat_at).getTime() >= offline * 1000
+        )
+          return fail("Target worker heartbeat is stale");
+        if (worker.agent_state?.scheduling !== "enabled")
+          return fail("Target already has a local scheduling restriction");
+        const installed = worker.agent_state?.installedRelease;
+        if (
+          installed?.id === release.document.id &&
+          installed.pending !== true
+        ) {
+          rollout.finished.push(id);
+          return;
+        }
+        if (
+          rollout.rollbackFrom &&
+          (worker.agent_state?.rollbackReady !== true ||
+            installed?.id !== rollout.rollbackFrom ||
+            installed.pending === true ||
+            installed.sequence <= release.document.sequence)
+        )
+          return fail("Rollback requires the expected committed newer release");
+        if (
+          !rollout.rollbackFrom &&
+          installed?.sequence >= release.document.sequence
+        )
+          return fail(
+            "Target has already installed this sequence or a newer one",
+          );
+        active.push({
           id,
-          current.original,
-        ]);
-        await enqueue(c, crypt, id, worker.generation, { type: "RESUME" });
-        rollout.finished.push(id);
-        delete rollout.current;
-        await save(c, rollout);
-        await audit(c, "scheduler", "worker.rollout.completed_worker", id, {
+          generation: worker.generation,
+          original: worker.state,
+          deadline: Date.now() + rollout.drainMinutes * 60_000,
+        });
+        await c.query("UPDATE servers SET state='draining' WHERE id=$1", [id]);
+        await enqueue(c, crypt, id, worker.generation, { type: "DRAIN" });
+        await audit(c, "scheduler", "worker.rollout.draining", id, {
           release: release.document.id,
         });
-        return;
       }
-      if (current.command) {
-        const state = (
-          await c.query("SELECT state FROM agent_commands WHERE id=$1", [
-            current.command,
-          ])
-        ).rows[0]?.state;
-        if (state === "failed" || state === "expired")
-          await fail("Worker rejected the upgrade command");
-        return;
-      }
-      if (rollout.status === "cancelled") {
-        delete rollout.current;
-        await save(c, rollout);
-        return;
-      }
-      if (switching || rollout.status === "paused") return;
-      const busy = (
-        await c.query(
-          "SELECT 1 FROM job_reservations WHERE server_id=$1 LIMIT 1",
-          [id],
+    };
+    for (const attempt of [...active]) await advance(attempt.id, attempt);
+    if (rollout.status === "running" && insideWindow(rollout.window, now)) {
+      // Keep the first worker as a canary even when the requested concurrency is higher.
+      const limit = rollout.finished.includes(rollout.workers[0]!)
+        ? rollout.concurrency
+        : 1;
+      for (const id of rollout.workers) {
+        if (active.length >= limit || rollout.status !== "running") break;
+        if (
+          !rollout.finished.includes(id) &&
+          !active.some((item) => item.id === id)
         )
-      ).rowCount;
-      if (busy || worker.agent_state?.scheduling !== "draining") return;
-      current.command = await enqueue(c, crypt, id, worker.generation, {
-        type: "PREPARE_UPGRADE",
-        release,
-      });
-      current.deadline = Date.now() + 5 * 60_000;
-    } else {
-      if (switching || settings.paused) return;
-      if (
-        !worker ||
-        !["standby", "active"].includes(worker.state) ||
-        !release ||
-        worker.agent_state?.upgradeReady !== true
-      )
-        return fail(
-          "Target is unavailable, administratively restricted, or missing a compatible release",
-        );
-      if (
-        !worker.heartbeat_at ||
-        Date.now() - new Date(worker.heartbeat_at).getTime() >= offline * 1000
-      )
-        return fail("Target worker heartbeat is stale");
-      if (worker.agent_state?.scheduling !== "enabled")
-        return fail("Target already has a local scheduling restriction");
-      const installed = worker.agent_state?.installedRelease;
-      if (installed?.id === release.document.id && installed.pending !== true) {
-        rollout.finished.push(id);
-        await save(c, rollout);
-        return;
+          await advance(id);
       }
-      if (installed?.sequence >= release.document.sequence)
-        return fail(
-          "Target has already installed this sequence or a newer one",
-        );
-      rollout.current = {
-        id,
-        generation: worker.generation,
-        original: worker.state,
-        deadline: Date.now() + rollout.drainMinutes * 60_000,
-      };
-      await c.query("UPDATE servers SET state='draining' WHERE id=$1", [id]);
-      await enqueue(c, crypt, id, worker.generation, { type: "DRAIN" });
-      await audit(c, "scheduler", "worker.rollout.draining", id, {
-        release: release.document.id,
-      });
     }
+    rollout.current = active[0];
+    rollout.parallel = active.slice(1);
+    if (
+      rollout.status === "running" &&
+      rollout.finished.length === rollout.workers.length
+    )
+      rollout.status = "completed";
     await save(c, rollout);
   });
 }

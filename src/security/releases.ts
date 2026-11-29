@@ -2,6 +2,19 @@ import { z } from "zod";
 import { verify } from "node:crypto";
 export const maxWorkerArtifactBytes = 100 * 1024 * 1024;
 
+const clockTime = z.string().regex(/^(?:[01][0-9]|2[0-3]):[0-5][0-9]$/);
+const windowSchema = z
+  .strictObject({ start: clockTime, end: clockTime })
+  .refine(
+    ({ start, end }) => start !== end,
+    "Window start and end must differ",
+  );
+
+export const workerRolloutPolicy = z.strictObject({
+  concurrency: z.number().int().min(1).max(10).default(1),
+  window: windowSchema.optional(),
+});
+
 export const workerBuild = z.strictObject({
   commit: z.string().regex(/^[a-f0-9]{40}$/),
   architecture: z.enum(["amd64", "arm64"]),

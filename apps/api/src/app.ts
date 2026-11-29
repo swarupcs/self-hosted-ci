@@ -45,6 +45,7 @@ import { repositories } from "./routes/repositories.js";
 import { insights } from "./routes/insights.js";
 import {
   approveWorkerRollout,
+  requestWorkerRollback,
   setWorkerRollout,
   workerRolloutStatus,
 } from "./worker-rollout.js";
@@ -465,6 +466,7 @@ export function createApp(
       rotate: !!s.rotation_requested,
       runtimeRecoverySupported: true,
       workerUpgradeSupported: true,
+      workerRollbackSupported: true,
     });
   });
   agent.get("/upgrades/:releaseId/restore", async (req, res) => {
@@ -480,7 +482,12 @@ export function createApp(
       .strictObject({
         commandId: z.uuid(),
         releaseId: z.uuid(),
-        action: z.enum(["authorize", "artifact", "running"]),
+        action: z.enum([
+          "authorize",
+          "authorize-rollback",
+          "artifact",
+          "running",
+        ]),
       })
       .parse(req.params);
     const s = res.locals.server;
@@ -501,8 +508,9 @@ export function createApp(
     }
     const {
       release: { document },
+      rollbackFrom,
     } = z
-      .object({ release: releaseEnvelope })
+      .object({ release: releaseEnvelope, rollbackFrom: z.uuid().optional() })
       .parse(crypt.open(result.rows[0].payload));
     if (
       document.id !== releaseId ||
@@ -526,7 +534,23 @@ export function createApp(
       res.sendStatus(204);
       return;
     }
+    if (action === "authorize-rollback") {
+      const installed = result.rows[0].agent_state?.installedRelease;
+      res.sendStatus(
+        rollbackFrom &&
+          installed?.id === rollbackFrom &&
+          installed.pending !== true &&
+          installed.sequence > document.sequence
+          ? 204
+          : 403,
+      );
+      return;
+    }
     if (action === "authorize") {
+      if (rollbackFrom) {
+        res.sendStatus(403);
+        return;
+      }
       res.sendStatus(204);
       return;
     }
@@ -664,6 +688,22 @@ export function createApp(
       .status(201)
       .json(
         await approveWorkerRollout(
+          db,
+          env.WORKER_RELEASE_PUBLIC_KEY_FILE,
+          req.body,
+          res.locals.session.userId,
+        ),
+      );
+  });
+  admin.post("/worker-rollout/rollback", recentAuth(env), async (req, res) => {
+    if (!env.WORKER_RELEASE_PUBLIC_KEY_FILE) {
+      res.sendStatus(503);
+      return;
+    }
+    res
+      .status(201)
+      .json(
+        await requestWorkerRollback(
           db,
           env.WORKER_RELEASE_PUBLIC_KEY_FILE,
           req.body,

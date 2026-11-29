@@ -15,6 +15,7 @@ import { dirname, isAbsolute, join } from "node:path";
 import { z } from "zod";
 import {
   releaseEnvelope,
+  workerRolloutPolicy,
   verifyReleaseSignature,
 } from "../dist/security/releases.js";
 
@@ -44,6 +45,7 @@ const input = z
       .min(1)
       .max(100)
       .refine((ids) => new Set(ids).size === ids.length),
+    ...workerRolloutPolicy.shape,
     drainMinutes: z.number().int().min(5).max(120).default(30),
   })
   .parse(JSON.parse(await readFile(approvalInput, "utf8")));

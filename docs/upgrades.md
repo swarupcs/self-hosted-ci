@@ -124,7 +124,7 @@ publisher key before signing a new sequence.
 
 ## Rollout and recovery
 
-The controller advances one approved worker at a time. It uses the current
+The controller verifies the canary before opening additional rollout slots. It uses the current
 scheduler's drain and fencing behavior. It waits for the worker's local drain
 report and reservation cleanup before issuing an upgrade command. A worker
 with an invalid runtime can still heartbeat and fetch a command. The private
@@ -159,3 +159,29 @@ release during automatic rollback. An installation already past its final
 authorization check reaches either committed startup or recovery. Existing CI
 Docker services have their own user and socket. Unrelated rootful Docker
 workloads remain outside the upgrade service's scope.
+
+## Maintenance windows, concurrency, and operator rollback
+
+When approving a release in Scheduling, enter a concurrency limit from 1 to
+10 and, optionally, a daily maintenance window in UTC. Use `HH:mm` for both
+ends. For example, `23:00` to `01:00` spans midnight. Blank times allow starts
+at any hour, and concurrency defaults to one. The first worker is always a
+canary. Once it reports a healthy committed installation, the controller can
+drain up to the configured number of workers at once. The window controls
+when new drains begin. Workers already draining or installing can finish
+after it closes.
+
+For automated publishing, set the optional GitHub variable
+`WORKER_RELEASE_ROLLOUT_POLICY`. An example value is
+`{"concurrency":2,"window":{"start":"23:00","end":"01:00"}}`.
+
+Select **Roll back worker** in Scheduling and supply the worker ID and the
+signed manifest for an older compatible release whose archive is still
+available. This requires recent administrator authentication. The worker
+must be on a committed release and eligible for scheduling so that the
+controller can drain it. The installer validates the signed archive and
+checks authorization for the exact source release. Revoked targets are
+denied. The higher sequence remains recorded as the minimum for subsequent
+ordinary upgrades. Deploy the updated agent and installer to a worker before
+using this rollback control on it. An older rollback target may require a
+normal upgrade before the control can be used on that worker again.

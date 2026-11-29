@@ -42,6 +42,7 @@ export const commandPayload = z.discriminatedUnion("type", [
   z.strictObject({
     type: z.literal("PREPARE_UPGRADE"),
     release: releaseEnvelope,
+    rollbackFrom: z.uuid().optional(),
   }),
   z.strictObject({
     type: z.enum([
@@ -166,6 +167,7 @@ export const heartbeatSchema = z.strictObject({
     .strictObject({
       scheduling: z.enum(["enabled", "paused", "draining"]),
       upgradeReady: z.literal(true).optional(),
+      rollbackReady: z.literal(true).optional(),
       installedRelease: z
         .strictObject({
           id: z.uuid(),

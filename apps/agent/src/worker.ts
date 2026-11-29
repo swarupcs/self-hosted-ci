@@ -48,6 +48,7 @@ export class Worker {
     readonly upgrade: (
       release: unknown,
       commandId: string,
+      rollbackFrom?: string,
     ) => Promise<{ id: string; version: string }> = async () => {
       throw new Error("Upgrade transport unavailable");
     },
@@ -355,7 +356,11 @@ export class Worker {
           "Pause or drain and clean up runners before staging an upgrade",
         );
       try {
-        const staged = await this.upgrade(p.release, command.id);
+        const staged = await this.upgrade(
+          p.release,
+          command.id,
+          p.rollbackFrom,
+        );
         this.setMeta(
           "upgrade",
           JSON.stringify({

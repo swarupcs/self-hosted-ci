@@ -124,9 +124,10 @@ cli
         state,
         new Broker(config.runtime.socket),
         "/var/lib/self-hosted-ci-agent",
-        (raw, commandId) =>
+        (raw, commandId, rollbackFrom) =>
           prepareUpgrade(raw, {
             commandId,
+            rollbackFrom,
             base,
             credential: identity.credential,
           }),
@@ -155,6 +156,7 @@ cli
     let lastReconciliationCode: string | undefined;
     let recoveryProtocol = false;
     let upgradeProtocol = false;
+    let rollbackProtocol = false;
     try {
       while (!stopping) {
         const start = Date.now();
@@ -215,6 +217,7 @@ cli
               agent: {
                 ...worker.agentReport(),
                 installedRelease,
+                rollbackReady: rollbackProtocol ? true : undefined,
                 upgradeReady:
                   upgradeProtocol &&
                   existsSync("/etc/self-hosted-ci/agent-release.pub")
@@ -226,6 +229,7 @@ cli
           );
           recoveryProtocol = ack.runtimeRecoverySupported === true;
           upgradeProtocol = ack.workerUpgradeSupported === true;
+          rollbackProtocol = ack.workerRollbackSupported === true;
           state.ack(z.array(z.uuid()).parse(ack.acknowledged));
           // Rotate every 30 days, or immediately when an administrator requests it.
           if (
@@ -262,8 +266,11 @@ cli
             await worker.execute(command);
           failures = 0;
         } catch (error) {
-          if (error instanceof ControlPlaneError && error.status === 400)
+          if (error instanceof ControlPlaneError && error.status === 400) {
             recoveryProtocol = false;
+            upgradeProtocol = false;
+            rollbackProtocol = false;
+          }
           failures++;
           if (failures === 1)
             log.warn(

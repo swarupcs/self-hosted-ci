@@ -536,7 +536,21 @@ export function WorkerRollout() {
               "Workers upgraded",
               `${data.finished.length} / ${data.workers.length}`,
             ],
-            ["Current worker", data.current?.id],
+            ["Operation", data.rollbackFrom ? "Rollback" : "Upgrade"],
+            ["Concurrent workers", data.concurrency],
+            [
+              "Daily maintenance window",
+              data.window
+                ? `${data.window.start}–${data.window.end} UTC`
+                : "Any time",
+            ],
+            [
+              "Current workers",
+              [data.current, ...(data.parallel ?? [])]
+                .filter(Boolean)
+                .map((worker) => worker.id)
+                .join(", "),
+            ],
             ["Failure", data.failure],
           ]}
         />
@@ -547,12 +561,57 @@ export function WorkerRollout() {
             title="Approve signed worker release"
             label="Approve release"
             description="Paste a JSON array of signed envelopes and enter worker IDs in rollout order. The first worker is the canary."
-            initial={{ signedManifests: "", workers: [], drainMinutes: 30 }}
-            submit={({ signedManifests, workers, drainMinutes }) =>
+            initial={{
+              signedManifests: "",
+              workers: [],
+              drainMinutes: 30,
+              concurrency: 1,
+              windowStartUtc: "",
+              windowEndUtc: "",
+            }}
+            submit={({
+              signedManifests,
+              workers,
+              drainMinutes,
+              concurrency,
+              windowStartUtc,
+              windowEndUtc,
+            }) =>
               request("worker-rollout/approve", "POST", {
                 manifests: JSON.parse(signedManifests),
                 workers,
                 drainMinutes,
+                concurrency,
+                ...(windowStartUtc || windowEndUtc
+                  ? { window: { start: windowStartUtc, end: windowEndUtc } }
+                  : {}),
+              })
+            }
+          />
+        )}
+        {!data?.current && data?.status !== "running" && (
+          <Editor
+            title="Roll back a worker"
+            label="Roll back worker"
+            description="Enter the worker ID and the signed manifest for an older compatible release. The worker drains before installation."
+            initial={{
+              worker: "",
+              signedManifest: "",
+              windowStartUtc: "",
+              windowEndUtc: "",
+            }}
+            submit={({
+              worker,
+              signedManifest,
+              windowStartUtc,
+              windowEndUtc,
+            }) =>
+              request("worker-rollout/rollback", "POST", {
+                worker,
+                manifest: JSON.parse(signedManifest),
+                ...(windowStartUtc || windowEndUtc
+                  ? { window: { start: windowStartUtc, end: windowEndUtc } }
+                  : {}),
               })
             }
           />
@@ -560,7 +619,7 @@ export function WorkerRollout() {
         {data?.status === "paused" && !data.failure && (
           <Confirm
             label="Start or resume rollout"
-            detail="Drain and upgrade one worker at a time in the approved order."
+            detail="Drain and verify the canary first, then apply the configured concurrency and maintenance window."
             run={() =>
               request("worker-rollout", "PATCH", { status: "running" })
             }

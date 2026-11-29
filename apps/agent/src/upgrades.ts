@@ -16,7 +16,12 @@ import { architecture } from "@self-hosted-ci/engine/hardware/hardware.service";
 import { join } from "node:path";
 export async function prepareUpgrade(
   raw: unknown,
-  authorization: { commandId: string; base: string; credential: string },
+  authorization: {
+    commandId: string;
+    base: string;
+    credential: string;
+    rollbackFrom?: string;
+  },
   directory = "/var/lib/self-hosted-ci-agent/upgrades",
   trustFile = "/etc/self-hosted-ci/agent-release.pub",
 ) {
@@ -125,7 +130,11 @@ export async function prepareUpgrade(
     await rename(temporary, path);
     await writeFile(
       temporaryRequest,
-      JSON.stringify({ release, commandId: authorization.commandId }),
+      JSON.stringify({
+        release,
+        commandId: authorization.commandId,
+        rollbackFrom: authorization.rollbackFrom,
+      }),
       {
         mode: 0o600,
         flag: "wx",
