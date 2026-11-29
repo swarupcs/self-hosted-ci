@@ -56,6 +56,10 @@ const exists = (path) =>
     },
   );
 
+async function inodeAt(path) {
+  return (await lstat(path, { bigint: true })).ino.toString();
+}
+
 async function boundedFile(path, maximum, rootOwned = false) {
   const file = await open(
     path,
@@ -228,10 +232,10 @@ async function rollback() {
     return;
   }
   stopServices();
-  if ((await lstat(install)).ino !== pending.installInode) await exchange();
+  if ((await inodeAt(install)) !== pending.installInode) await exchange();
   if (
     (await exists(previous)) &&
-    (await lstat(previous)).ino === pending.candidateInode
+    (await inodeAt(previous)) === pending.candidateInode
   )
     await rm(previous, { recursive: true, force: true });
   if (await exists(retained)) await rename(retained, previous);
@@ -324,8 +328,8 @@ async function apply() {
     const transaction = {
       installed,
       timerActive,
-      installInode: (await lstat(install)).ino,
-      candidateInode: (await lstat(previous)).ino,
+      installInode: await inodeAt(install),
+      candidateInode: await inodeAt(previous),
     };
     await save(attempt, raw.commandId);
     await save(journal, transaction);
