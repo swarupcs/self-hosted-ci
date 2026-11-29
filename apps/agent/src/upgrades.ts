@@ -1,13 +1,17 @@
 import {
   lstat,
+  open,
   readFile,
   mkdir,
   writeFile,
   rename,
   unlink,
 } from "node:fs/promises";
-import { createHash } from "node:crypto";
-import { verifyRelease } from "@self-hosted-ci/engine/security/releases";
+import { createHash, randomUUID } from "node:crypto";
+import {
+  maxWorkerArtifactBytes,
+  verifyRelease,
+} from "@self-hosted-ci/engine/security/releases";
 import { architecture } from "@self-hosted-ci/engine/hardware/hardware.service";
 import { join } from "node:path";
 export async function prepareUpgrade(
@@ -34,6 +38,9 @@ export async function prepareUpgrade(
     const u = new URL(url);
     if (
       u.protocol !== "https:" ||
+      u.username ||
+      u.password ||
+      u.port ||
       ![
         "github.com",
         "release-assets.githubusercontent.com",
@@ -47,44 +54,56 @@ export async function prepareUpgrade(
     });
     if (response.status >= 300 && response.status < 400) {
       const location = response.headers.get("location");
+      await response.body?.cancel();
       if (!location) throw new Error("Missing redirect");
       url = new URL(location, url).href;
       continue;
     }
     break;
   }
-  if (!response?.ok || !response.body)
+  if (!response?.ok || !response.body) {
+    await response?.body?.cancel();
     throw new Error("Release download failed");
-  const path = join(directory, release.document.id + ".tar.gz"),
-    temporary = path + ".partial";
-  const handle = await import("node:fs/promises").then((fs) =>
-    fs.open(temporary, "wx", 0o600),
-  );
+  }
+  const path = join(directory, release.document.id + ".tar.gz");
+  const temporary = path + "." + randomUUID() + ".partial";
+  const temporaryRequest = join(directory, randomUUID() + ".request");
+  const handle = await open(temporary, "wx", 0o600);
+  const reader = response.body.getReader();
   const hash = createHash("sha256");
   let bytes = 0;
   try {
-    for await (const chunk of response.body as any) {
+    for (;;) {
+      const { done, value: chunk } = await reader.read();
+      if (done) break;
       bytes += chunk.length;
-      if (bytes > 100 * 1024 * 1024)
+      if (bytes > (release.document.artifactBytes ?? maxWorkerArtifactBytes))
         throw new Error("Release artifact exceeds size limit");
       hash.update(chunk);
-      await handle.write(chunk);
+      await handle.writeFile(chunk);
     }
     await handle.close();
+    if (
+      release.document.artifactBytes !== undefined &&
+      bytes !== release.document.artifactBytes
+    )
+      throw new Error("Release artifact size rejected");
     if (hash.digest("hex") !== release.document.sha256)
       throw new Error("Release checksum rejected");
     await rename(temporary, path);
-    await writeFile(join(directory, "request.new"), JSON.stringify(release), {
+    await writeFile(temporaryRequest, JSON.stringify(release), {
       mode: 0o600,
+      flag: "wx",
     });
-    await rename(
-      join(directory, "request.new"),
-      join(directory, "request.json"),
-    );
+    await rename(temporaryRequest, join(directory, "request.json"));
   } catch (e) {
     await handle.close().catch(() => {});
     await unlink(temporary).catch(() => {});
+    await unlink(temporaryRequest).catch(() => {});
     throw e;
+  } finally {
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
   }
   return { id: release.document.id, version: release.document.version, bytes };
 }

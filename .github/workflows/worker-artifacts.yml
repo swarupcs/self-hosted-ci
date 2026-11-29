@@ -1,0 +1,50 @@
+name: Native worker artifacts
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    if: >-
+      vars.WORKER_RELEASE_REPOSITORY_ID != '' &&
+      format('{0}', github.repository_id) == vars.WORKER_RELEASE_REPOSITORY_ID &&
+      github.ref == format('refs/heads/{0}', vars.WORKER_RELEASE_BRANCH || 'main')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - architecture: amd64
+            runner: X64
+          - architecture: arm64
+            runner: ARM64
+    runs-on: [self-hosted, Linux, "${{ matrix.runner }}", worker-release]
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: "24"
+      - name: Validate and package reviewed commit
+        env:
+          EXPECTED_SHA: ${{ github.sha }}
+          ARTIFACT_ARCHITECTURE: ${{ matrix.architecture }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          test "$(node -p '({x64:"amd64",arm64:"arm64"})[process.arch]')" = "$ARTIFACT_ARCHITECTURE"
+          output=$(mktemp -d "$RUNNER_TEMP/self-hosted-ci-worker.XXXXXXXX")
+          printf 'ARTIFACT_OUTPUT=%s\n' "$output" >> "$GITHUB_ENV"
+          bash scripts/package-worker-release.sh "$output"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: worker-${{ github.sha }}-linux-${{ matrix.architecture }}
+          path: ${{ env.ARTIFACT_OUTPUT }}/*.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+      - name: Clear build output
+        if: always() && env.ARTIFACT_OUTPUT != ''
+        run: rm -rf -- "$ARTIFACT_OUTPUT"

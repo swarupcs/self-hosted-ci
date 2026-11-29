@@ -1,6 +1,9 @@
 import fs from "node:fs";
 import { createHash } from "node:crypto";
-import { verifyRelease } from "../dist/security/releases.js";
+import {
+  maxWorkerArtifactBytes,
+  verifyRelease,
+} from "../dist/security/releases.js";
 import { architecture } from "../dist/hardware/hardware.service.js";
 const [archive, manifest, key] = process.argv.slice(2);
 if (!archive || !manifest || !key)
@@ -12,6 +15,15 @@ const release = verifyRelease(
   fs.readFileSync(key, "utf8"),
   architecture(),
 );
+const artifact = fs.lstatSync(archive);
+if (
+  !artifact.isFile() ||
+  artifact.size < 1 ||
+  artifact.size > maxWorkerArtifactBytes ||
+  (release.document.artifactBytes !== undefined &&
+    artifact.size !== release.document.artifactBytes)
+)
+  throw new Error("Release artifact size or file type rejected");
 if (
   createHash("sha256").update(fs.readFileSync(archive)).digest("hex") !==
   release.document.sha256
