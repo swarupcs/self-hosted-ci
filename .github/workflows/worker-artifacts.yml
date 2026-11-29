@@ -115,12 +115,19 @@ jobs:
           CANDIDATES: ${{ runner.temp }}/ci-candidates-${{ github.run_id }}-${{ github.run_attempt }}
           WORKER_ARTIFACT_DIRECTORY: ${{ vars.WORKER_ARTIFACT_DIRECTORY }}
           WORKER_RELEASE_APPROVAL_FILE: ${{ vars.WORKER_RELEASE_APPROVAL_FILE }}
-          RELEASE_SIGNING_PRIVATE_KEY_PATH: ${{ vars.WORKER_RELEASE_SIGNING_KEY_FILE }}
+          WORKER_RELEASE_SIGNING_KEY_PEM: ${{ secrets.WORKER_RELEASE_SIGNING_KEY_PEM }}
           WORKER_RELEASE_PUBLIC_KEY_FILE: ${{ vars.WORKER_RELEASE_PUBLIC_KEY_FILE }}
           ROLLOUT_WORKERS: ${{ vars.WORKER_RELEASE_WORKERS }}
           SEQUENCE_BASE: ${{ vars.WORKER_RELEASE_SEQUENCE_BASE || '0' }}
         run: |
           [[ "$SEQUENCE_BASE" =~ ^(0|[1-9][0-9]{0,8})$ ]]
+          test -n "$WORKER_RELEASE_SIGNING_KEY_PEM"
+          umask 077
+          signing_key=$(mktemp "$RUNNER_TEMP/ci-release-key.XXXXXXXX")
+          trap 'rm -f -- "$signing_key"' EXIT
+          printf '%s\n' "$WORKER_RELEASE_SIGNING_KEY_PEM" > "$signing_key"
+          unset WORKER_RELEASE_SIGNING_KEY_PEM
+          export RELEASE_SIGNING_PRIVATE_KEY_PATH="$signing_key"
           version=$(node -p 'require("./package.json").version')
           sequence=$((SEQUENCE_BASE + GITHUB_RUN_NUMBER))
           amd="$CANDIDATES/self-hosted-ci-worker-$GITHUB_SHA-linux-amd64.tar.gz"

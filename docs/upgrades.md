@@ -19,26 +19,28 @@ Signed manifest sequences increase independently of the package version.
 
 Set these GitHub repository or protected environment variables.
 
-| Variable                          | Value                                                                    |
-| --------------------------------- | ------------------------------------------------------------------------ |
-| `WORKER_RELEASE_REPOSITORY_ID`    | Immutable numeric GitHub repository ID                                   |
-| `WORKER_RELEASE_BRANCH`           | Protected release branch, default `main`                                 |
-| `WORKER_RELEASE_AUTOPUBLISH`      | `true` to enable the protected publisher job                             |
-| `WORKER_RELEASE_WORKERS`          | JSON array of enrolled worker UUIDs in rollout order, canary first       |
-| `WORKER_RELEASE_SEQUENCE_BASE`    | Optional nonnegative offset when replacing an older publication sequence |
-| `WORKER_ARTIFACT_DIRECTORY`       | Absolute path to the artifact directory on the publisher volume          |
-| `WORKER_RELEASE_APPROVAL_FILE`    | Absolute path to the approval file on that volume                        |
-| `WORKER_RELEASE_SIGNING_KEY_FILE` | Absolute path to the private key on the publisher only                   |
-| `WORKER_RELEASE_PUBLIC_KEY_FILE`  | Absolute path to the corresponding public key                            |
+| Variable                         | Value                                                                    |
+| -------------------------------- | ------------------------------------------------------------------------ |
+| `WORKER_RELEASE_REPOSITORY_ID`   | Immutable numeric GitHub repository ID                                   |
+| `WORKER_RELEASE_BRANCH`          | Protected release branch, default `main`                                 |
+| `WORKER_RELEASE_AUTOPUBLISH`     | `true` to enable the protected publisher job                             |
+| `WORKER_RELEASE_WORKERS`         | JSON array of enrolled worker UUIDs in rollout order, canary first       |
+| `WORKER_RELEASE_SEQUENCE_BASE`   | Optional nonnegative offset when replacing an older publication sequence |
+| `WORKER_ARTIFACT_DIRECTORY`      | Absolute path to the artifact directory on the publisher volume          |
+| `WORKER_RELEASE_APPROVAL_FILE`   | Absolute path to the approval file on that volume                        |
+| `WORKER_RELEASE_PUBLIC_KEY_FILE` | Absolute path to the corresponding public key                            |
 
-Create the protected GitHub environment `worker-release-publish`. Restrict the
+Create the protected GitHub environment `worker-release-publish` and add the
+Ed25519 private PEM as its `WORKER_RELEASE_SIGNING_KEY_PEM` environment secret.
+Configure environment deployment restrictions for the reviewed production
+branch and any eligible release tags. Restrict the
 publisher runner to reviewed production releases and the trusted workflow.
-Use an isolated runner labeled `worker-release-publisher`. The build runner
+Use an isolated, single-job runner labeled `worker-release-publisher`. The build runner
 labels are `worker-release` plus the standard Linux and architecture labels.
 Use dedicated isolated native runners and restrict access to the trusted
 workflow. For a public repository, this setup requires runner isolation and
 runner access restrictions that prevent pull request or fork code from landing
-on the publisher. Keep the signing key on the publisher only. The build jobs
+on the publisher. The publishing step writes the secret to a private temporary file for signing. The build jobs
 receive read-only GitHub repository access and need no signing, database,
 or GitHub App secrets. The existing GitHub App continues serving job scheduling
 and repository sync. The release workflow uses GitHub Actions authentication.
