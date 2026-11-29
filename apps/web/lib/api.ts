@@ -32,7 +32,11 @@ export async function request<T = any>(
     headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
-  if (r.status === 401 && !path.startsWith("auth/")) {
+  if (
+    r.status === 401 &&
+    !path.startsWith("auth/") &&
+    path !== "operator/session"
+  ) {
     window.dispatchEvent(new Event("ci-session-expired"));
     throw new ApiError(401, "Please sign in");
   }

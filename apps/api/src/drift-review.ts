@@ -160,7 +160,12 @@ export function driftReview(db: DB, env: Environment, sync?: GitHubSync) {
         ...head.base,
         file_sha: fileSha,
       });
-      if (data.encoding !== "base64" || data.size > 256 * 1024)
+      if (
+        data.encoding !== "base64" ||
+        data.size === null ||
+        data.size > 256 * 1024 ||
+        data.content.length > 360_000
+      )
         throw conflict(
           "Recorded workflow source unavailable or exceeds the preview limit",
         );

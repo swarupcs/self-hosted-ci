@@ -80,6 +80,7 @@ import {
 import { RunnerActions, RunnerDetail } from "./views/runners";
 import { Scheduling } from "./views/scheduling";
 import { DriftInbox } from "./views/drift-review";
+import { OperatorConsole, Operators } from "./views/operators";
 import { FailureIntelligence } from "./views/failures";
 import { Analytics, Metrics, Security } from "./views/insights";
 import { Backups, Settings } from "./views/settings";
@@ -122,6 +123,7 @@ const groups: { label: string; items: [string, string, LucideIcon][] }[] = [
       ["backups", "Backups", Database],
       ["audit", "Audit logs", ClipboardList],
       ["workflow-drift", "Workflow drift", ClipboardList],
+      ["operators", "Operators", Shield],
       ["settings", "Settings", SettingsIcon],
     ],
   },
@@ -965,6 +967,8 @@ function Content({ section, id }: { section: string; id?: string }) {
       return <Settings />;
     case "backups":
       return <Backups />;
+    case "operators":
+      return <Operators />;
     case "workflow-drift":
       return <DriftInbox />;
     case "metrics":
@@ -1119,6 +1123,7 @@ function Shell({ section, id }: { section: string; id?: string }) {
   }, [client]);
   const load = () =>
     request("auth/session")
+      .catch(() => request("operator/session"))
       .then((v) => {
         setCsrf(v.csrf);
         setSession(v);
@@ -1154,7 +1159,7 @@ function Shell({ section, id }: { section: string; id?: string }) {
     return () => clearTimeout(warn);
   }, [session]);
   useEffect(() => {
-    if (!session) return;
+    if (!session || session.role === "operator") return;
     const events = new EventSource(api + "/api/v1/events", {
       withCredentials: true,
     });
@@ -1188,6 +1193,17 @@ function Shell({ section, id }: { section: string; id?: string }) {
         onLogin={() => {
           void load();
           void client.invalidateQueries();
+        }}
+      />
+    );
+  if (session.role === "operator")
+    return (
+      <OperatorConsole
+        logout={async () => {
+          await request("operator/logout", "POST", {});
+          client.clear();
+          setCsrf("");
+          setSession(false);
         }}
       />
     );

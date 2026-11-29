@@ -7,7 +7,7 @@ import { migrate } from "../../packages/database/src/migrations.js";
 import type { Server } from "node:http";
 import { database } from "../../packages/database/src/index.js";
 import { createApp } from "../../apps/api/src/app.js";
-import { passwordHash, cipher } from "../../apps/api/src/crypto.js";
+import { passwordHash, cipher, hash } from "../../apps/api/src/crypto.js";
 import { Scheduler } from "../../apps/api/src/scheduler.js";
 import type { GitHub } from "../../src/github/github.client.js";
 import { code, timeStep } from "../../apps/api/src/totp.js";
@@ -606,6 +606,57 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
       page.getByText("Repository eligibility was explicitly denied", {
         exact: true,
       }),
+    ).toBeVisible();
+  });
+  test("opens the scoped operator console without administrator navigation", async ({
+    page,
+  }) => {
+    const operator = randomUUID(),
+      token = "operator-browser-fixture-token";
+    await db.pool.query(
+      "INSERT INTO operator_accounts(id,github_id,repositories) VALUES($1,812345,ARRAY['91'])",
+      [operator],
+    );
+    await db.pool.query(
+      "INSERT INTO operator_sessions(token_hash,operator_id,expires_at) VALUES($1,$2,now()+interval '1 hour')",
+      [hash(token), operator],
+    );
+    await db.pool.query(
+      "INSERT INTO repositories(id,name,eligible,policy,metadata) VALUES(91,'scoped-browser',true,'{}','{}')",
+    );
+    await db.pool
+      .query(`INSERT INTO workflow_runs(id,repo_id,attempt,status,branch,event,head_repo_id,metadata)
+      VALUES(910,91,1,'completed','main','push',91,'{}')`);
+    await db.pool
+      .query(`INSERT INTO jobs(id,repo_id,run_id,attempt,status,conclusion,labels,metadata)
+      VALUES(911,91,910,1,'completed','failure','[]','{"name":"operator check"}')`);
+    await page
+      .context()
+      .addCookies([
+        {
+          name: "ci_operator_session",
+          value: token,
+          url: "http://localhost:4015",
+          httpOnly: true,
+        },
+      ]);
+    await page.goto("/settings");
+    await expect(
+      page.getByRole("heading", { name: "Repository CI" }),
+    ).toBeVisible();
+    await expect(
+      page.getByText("scoped-browser · operator check"),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("link", { name: "Settings", exact: true }),
+    ).toHaveCount(0);
+    await page.getByText("scoped-browser · operator check").click();
+    await expect(page.getByRole("button", { name: "Retry job" })).toHaveCount(
+      0,
+    );
+    await page.getByRole("button", { name: "Sign out" }).click();
+    await expect(
+      page.getByRole("button", { name: "Sign in", exact: true }),
     ).toBeVisible();
   });
 });
