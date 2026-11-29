@@ -1,8 +1,10 @@
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import os from "node:os";
 import {
   commandSchema,
   capabilitiesSchema,
+  runtimeVerificationFailureSchema,
   fits,
   type Command,
 } from "@self-hosted-ci/shared";
@@ -13,6 +15,19 @@ import { AgentState } from "./state.js";
 import { prepareUpgrade } from "./upgrades.js";
 export type SchedulingState = "enabled" | "paused" | "draining";
 export const agentVersion = "0.3.0";
+
+function runtimeVerificationFailure() {
+  try {
+    const path = "/etc/self-hosted-ci/runtime-verification-failure.json";
+    return runtimeVerificationFailureSchema.parse(
+      JSON.parse(readFileSync(path, "utf8")),
+    );
+  } catch {
+    // This record is diagnostic only. The broker still verifies the runtime.
+    return undefined;
+  }
+}
+
 export class Worker {
   constructor(
     readonly serverId: string,
@@ -74,6 +89,7 @@ export class Worker {
         runtimeVersion: process.version,
       },
       verified: doctor.verified && !unknown,
+      runtimeVerificationFailure: runtimeVerificationFailure(),
       images,
     });
   }

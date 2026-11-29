@@ -25,6 +25,20 @@ const Chart = dynamic(() => import("../chart"), {
   ssr: false,
   loading: () => <p className="muted">Loading chart…</p>,
 });
+const networkInputLabels = {
+  firewall: "Firewall rules",
+  routes: "Routes",
+  addresses: "Addresses",
+  dns: "DNS",
+};
+
+function networkInputNames(inputs: string[]) {
+  return Object.entries(networkInputLabels)
+    .filter(([input]) => inputs.includes(input))
+    .map(([, label]) => label)
+    .join(", ");
+}
+
 const lifecycle: [string, string, string, boolean?][] = [
   [
     "pause",
@@ -536,6 +550,7 @@ export function ServerDetail({ id }: { id: string }) {
     return <Failure error={q.error} retry={() => q.refetch()} />;
   const s = q.data,
     cap = s.capabilities ?? {};
+  const verificationFailure = cap.runtimeVerificationFailure;
   return (
     <>
       <p>
@@ -712,6 +727,53 @@ export function ServerDetail({ id }: { id: string }) {
                   ],
                 ]}
               />
+              {verificationFailure && (
+                <>
+                  <KeyValues
+                    entries={[
+                      [
+                        "Last network verification invalidation",
+                        <time
+                          dateTime={verificationFailure.invalidatedAt}
+                          key="invalidated"
+                        >
+                          {new Date(
+                            verificationFailure.invalidatedAt,
+                          ).toLocaleString("en-GB", {
+                            dateStyle: "medium",
+                            timeStyle: "medium",
+                            timeZone: "UTC",
+                          })}{" "}
+                          UTC
+                        </time>,
+                      ],
+                      [
+                        "Changed inputs",
+                        networkInputNames(verificationFailure.changedInputs) ||
+                          (verificationFailure.unreadableInputs.length
+                            ? "None identified among readable inputs"
+                            : "Unavailable for this invalidation"),
+                      ],
+                      [
+                        "Inputs that could not be checked",
+                        networkInputNames(
+                          verificationFailure.unreadableInputs,
+                        ) || "None reported",
+                      ],
+                    ]}
+                  />
+                  {!cap.verified && (
+                    <p className="muted">
+                      Review the affected inputs on the worker. After draining
+                      CI work, reverify with{" "}
+                      <code>
+                        sudo systemctl restart self-hosted-ci-network.service
+                      </code>
+                      . Provisioning stays blocked until verification passes.
+                    </p>
+                  )}
+                </>
+              )}
               <ul className="list">
                 {(cap.images ?? []).map((i: any) => (
                   <li key={i.image}>
