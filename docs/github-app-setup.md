@@ -15,3 +15,8 @@ References: [runner API](https://docs.github.com/en/rest/actions/self-hosted-run
 # Distributed deployment note
 
 For the distributed API, put `GITHUB_APP_ID`, the installation owner/ID YAML and the App PEM only in protected backend deployment configuration. Workers do not need the PEM or installation tokens. Existing repository discovery, owner validation, JIT and rate-limit logic is reused. Workflow dispatch/cancel/rerun additionally require Actions write permission; monitoring can use Actions read. Adjust App permissions manually and review installation access; the application never changes them automatically. Workflow compatibility inspection requires Contents read. See [Dokploy deployment](dokploy-deployment.md), [onboarding](repository-onboarding.md) and [authentication](authentication.md).
+
+For automatic runner routing in the distributed deployment, add repository
+**Contents: read** and **Variables: read and write**, then approve the new
+permissions on the installation. See [repository onboarding](repository-onboarding.md)
+for the supported workflow contracts and reviewed migration procedure.

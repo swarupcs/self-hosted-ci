@@ -7,7 +7,9 @@ import { Scheduler } from "../../apps/api/src/scheduler.js";
 import { confirmOperations } from "../../apps/api/src/actions.js";
 import { maintain } from "../../apps/api/src/maintenance.js";
 import { amd64Profiles } from "../../apps/api/src/profile-seed.js";
-import type { GitHubSync } from "../../apps/api/src/github.js";
+import { reconcileRepositoryRouting } from "../../apps/api/src/runner-routing.js";
+import { guardedWorkflow } from "../fixtures/runner-routing.js";
+import { GitHubSync } from "../../apps/api/src/github.js";
 import type { GitHub } from "../../src/github/github.client.js";
 
 // Opt-in: uses an isolated schema in a disposable database, never production credentials.
@@ -912,6 +914,240 @@ describe.skipIf(!url)(
           )
         ).rows[0].value.activeServerId,
       ).toBeNull();
+    });
+    it("reconciles a supported private flag idempotently and respects overrides, trust and visibility", async () => {
+      const id = 919191,
+        workflow = {
+          id: 919192,
+          path: ".github/workflows/ci.yml",
+          name: "CI",
+          state: "active",
+        };
+      const metadata = {
+        default_branch: "main",
+        private: true,
+        installed: true,
+        eligibility: [],
+      };
+      await db.pool.query(
+        "INSERT INTO repositories(id,name,eligible,metadata) VALUES($1,'routing-fixture',true,$2)",
+        [id, metadata],
+      );
+      await db.pool.query(
+        "INSERT INTO workflows(id,repo_id,name,path,state) VALUES($1,$2,$3,$4,$5)",
+        [workflow.id, id, workflow.name, workflow.path, workflow.state],
+      );
+      // The mock models GitHub's read/create/update contract and permission failures.
+      let flag: string | undefined;
+      let denied = false;
+      let shared = false;
+      const writes: string[] = [];
+      const routingGitHub = {
+        c: github.c,
+        api: {
+          rest: {
+            repos: {
+              getContent: async ({ path }: { path: string }) => ({
+                data: {
+                  encoding: "base64",
+                  content: Buffer.from(
+                    path === workflow.path
+                      ? guardedWorkflow("PROJECT_CI")
+                      : "on: push\nenv: { FLAG: '${{ vars.PROJECT_CI }}' }\njobs: {}",
+                  ).toString("base64"),
+                },
+              }),
+            },
+          },
+          request: async (route: string, parameters: { value?: string }) => {
+            if (denied)
+              throw Object.assign(new Error("denied"), { status: 403 });
+            if (route.startsWith("GET")) {
+              if (flag === undefined)
+                throw Object.assign(new Error("missing"), { status: 404 });
+              return { data: { value: flag } };
+            }
+            writes.push(route.split(" ")[0]!);
+            flag = parameters.value;
+            return { data: {} };
+          },
+        },
+      } as unknown as GitHub;
+      const reconcile = async () => {
+        const row = (
+          await db.pool.query(
+            "SELECT id,name,eligible,metadata,policy FROM repositories WHERE id=$1",
+            [id],
+          )
+        ).rows[0];
+        return reconcileRepositoryRouting(
+          db,
+          routingGitHub,
+          row,
+          shared
+            ? [
+                workflow,
+                {
+                  ...workflow,
+                  id: workflow.id + 1,
+                  path: ".github/workflows/other.yml",
+                },
+              ]
+            : [workflow],
+        );
+      };
+      expect((await reconcile()).desired).toBe("self-hosted");
+      expect(writes).toEqual([]);
+      await db.pool.query(
+        "UPDATE repositories SET policy=policy || $2::jsonb WHERE id=$1",
+        [
+          id,
+          JSON.stringify({ trusted: true, enabled: true, profile: "monorepo" }),
+        ],
+      );
+      await db.pool.query(
+        "INSERT INTO runner_profiles(id,name,architecture,image,cpu,memory_mb,disk_gb,timeout_minutes,approved) VALUES($2,'monorepo','amd64',$1,2,2048,10,30,true) ON CONFLICT DO NOTHING",
+        [image, randomUUID()],
+      );
+      shared = true;
+      expect((await reconcile()).workflows[0]?.status).toBe("review-required");
+      expect(writes).toEqual([]);
+      shared = false;
+      expect((await reconcile()).workflows[0]?.actual).toBe("self-hosted");
+      await reconcile();
+      expect(writes).toEqual(["POST"]);
+      expect(
+        (
+          await mutate("patch", `/api/v1/repositories/${id}/routing`, {
+            routing: "github-hosted",
+            workflowId: workflow.id,
+          })
+        ).status,
+      ).toBe(202);
+      expect((await reconcile()).workflows[0]?.actual).toBe("github-hosted");
+      expect(writes).toEqual(["POST", "PATCH"]);
+      expect(
+        (await get(`/api/v1/repositories/${id}/routing`)).body
+          .workflowOverrides[String(workflow.id)],
+      ).toBe("github-hosted");
+      expect(
+        (await mutate("post", `/api/v1/repositories/${id}/routing/reconcile`))
+          .status,
+      ).toBe(202);
+      denied = true;
+      expect((await reconcile()).workflows[0]?.status).toBe("sync-failed");
+      denied = false;
+      flag = "TRUE";
+      await db.pool.query(
+        "UPDATE repositories SET eligible=false,metadata=$2 WHERE id=$1",
+        [
+          id,
+          {
+            ...metadata,
+            private: false,
+            eligibility: ["Public repositories are rejected"],
+          },
+        ],
+      );
+      expect((await reconcile()).desired).toBe("github-hosted");
+      expect(flag).toBe("false");
+    });
+    it("discovers an installation repository, inventories workflows, and rechecks trust after visibility changes", async () => {
+      const id = 919195,
+        workflow = {
+          id: 919196,
+          path: ".github/workflows/ci.yml",
+          name: "CI",
+          state: "active",
+        };
+      let visibility = "private";
+      const api = {
+        c: { ...github.c, github: { owner: "owner", installation_id: 1 } },
+        checkInstallation: async () => {},
+        api: {
+          paginate: async (route: string) => {
+            if (route.includes("installation/repositories"))
+              return [
+                {
+                  id,
+                  name: "discovery-fixture",
+                  private: visibility === "private",
+                  visibility,
+                  owner: { login: "owner" },
+                  default_branch: "main",
+                  fork: false,
+                },
+              ];
+            return route.endsWith("/workflows") ? [workflow] : [];
+          },
+          request: async (route: string) => {
+            if (route.includes("/installations/"))
+              return { data: { permissions: {}, account: { login: "owner" } } };
+            if (route.endsWith("/runs")) return { data: { workflow_runs: [] } };
+            throw Object.assign(new Error("flag missing"), { status: 404 });
+          },
+          rest: {
+            repos: {
+              getContent: async () => ({
+                data: {
+                  encoding: "base64",
+                  content: Buffer.from(guardedWorkflow("ROUTE_CI")).toString(
+                    "base64",
+                  ),
+                },
+              }),
+            },
+          },
+        },
+      } as unknown as GitHub;
+      const inventory = new GitHubSync(db, api);
+      await inventory.sync(true);
+      const repo = async () =>
+        (
+          await db.pool.query(
+            "SELECT eligible,policy,metadata FROM repositories WHERE id=$1",
+            [id],
+          )
+        ).rows[0];
+      expect(await repo()).toMatchObject({
+        eligible: true,
+        policy: { trusted: false },
+        metadata: { visibility: "private" },
+      });
+      expect(
+        (
+          await db.pool.query("SELECT path FROM workflows WHERE id=$1", [
+            workflow.id,
+          ])
+        ).rows[0].path,
+      ).toBe(workflow.path);
+      await db.pool.query(
+        "UPDATE repositories SET policy=policy || $2::jsonb WHERE id=$1",
+        [
+          id,
+          JSON.stringify({
+            trusted: true,
+            enabled: true,
+            runnerRouting: "github-hosted",
+          }),
+        ],
+      );
+      visibility = "public";
+      await inventory.sync(true);
+      expect(await repo()).toMatchObject({
+        eligible: false,
+        metadata: { visibility: "public" },
+      });
+      visibility = "private";
+      await inventory.sync(true);
+      expect(await repo()).toMatchObject({
+        eligible: true,
+        policy: {
+          trusted: false,
+          enabled: false,
+          runnerRouting: "github-hosted",
+        },
+      });
     });
   },
 );

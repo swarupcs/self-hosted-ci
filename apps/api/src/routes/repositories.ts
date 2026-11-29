@@ -1,14 +1,19 @@
 import express from "express";
 import { z } from "zod";
-import { and, eq, inArray, notInArray } from "drizzle-orm";
+import { and, eq, inArray, notInArray, sql } from "drizzle-orm";
 import { ormFor, schema, transaction, type DB } from "@self-hosted-ci/database";
-import { policySchema, type RepositoryPolicy } from "@self-hosted-ci/shared";
+import {
+  policySchema,
+  runnerRoutingOverride,
+  type RepositoryPolicy,
+} from "@self-hosted-ci/shared";
 import type { PoolClient } from "pg";
 import type { GitHubSync } from "../github.js";
 import { inspectWorkflowFile, onboardingSnippet } from "../inventory.js";
 import { audit } from "../queue.js";
 import { conflict, notFound } from "../errors.js";
 import type { Environment } from "../config.js";
+import { desiredRouting, routingStateKey } from "../runner-routing.js";
 import { recentAuth } from "./auth.js";
 
 async function applyPolicy(
@@ -53,7 +58,16 @@ async function applyPolicy(
     if (servers.some((s) => !known.includes(s)))
       throw conflict("Policy references an unknown or retired server");
   }
-  await tx.update(t).set({ policy: p }).where(eq(t.id, id));
+  const previousRouting = policySchema.parse(r.policy);
+  p = {
+    ...p,
+    runnerRouting: previousRouting.runnerRouting,
+    workflowRouting: previousRouting.workflowRouting,
+  };
+  await tx
+    .update(t)
+    .set({ policy: p, nextPollAt: sql`now()` })
+    .where(eq(t.id, id));
   // Every policy change is kept for trust auditing.
   await tx
     .insert(schema.repositoryTrustHistory)
@@ -171,6 +185,101 @@ export function repositories(
         return out;
       });
       res.json({ results });
+    },
+  );
+  const target = z.coerce.number().int().positive();
+  router.get("/repositories/:id/routing", async (req, res) => {
+    const id = target.parse(req.params.id);
+    const repo = await db.orm.query.repositories.findFirst({
+      where: eq(schema.repositories.id, id),
+    });
+    if (!repo) throw notFound("Unknown repository");
+    const state = await db.orm.query.githubSyncState.findFirst({
+      where: eq(schema.githubSyncState.key, routingStateKey(id)),
+    });
+    res.json({
+      desired: desiredRouting(repo.policy, repo.eligible),
+      installed: repo.metadata.installed !== false,
+      override: policySchema.parse(repo.policy).runnerRouting ?? "default",
+      workflowOverrides: policySchema.parse(repo.policy).workflowRouting ?? {},
+      report: repo.metadata.installed === false ? null : (state?.value ?? null),
+    });
+  });
+  router.patch("/repositories/:id/routing", recent, async (req, res) => {
+    const id = target.parse(req.params.id);
+    const { routing, workflowId } = z
+      .strictObject({
+        routing: runnerRoutingOverride,
+        workflowId: target.optional(),
+      })
+      .parse(req.body);
+    await transaction(db, async (c, tx) => {
+      const t = schema.repositories;
+      const [repo] = await tx
+        .select()
+        .from(t)
+        .where(eq(t.id, id))
+        .for("update");
+      if (!repo) throw notFound("Unknown repository");
+      if (routing === "self-hosted" && !repo.eligible)
+        throw conflict(
+          "Only eligible private repositories can use self-hosted routing",
+        );
+      if (workflowId) {
+        const workflow = await tx.query.workflows.findFirst({
+          where: and(
+            eq(schema.workflows.id, workflowId),
+            eq(schema.workflows.repoId, id),
+          ),
+        });
+        if (!workflow) throw notFound("Unknown workflow in this repository");
+      }
+      const policy = policySchema.parse(repo.policy);
+      if (workflowId)
+        policy.workflowRouting = {
+          ...policy.workflowRouting,
+          [workflowId]: routing,
+        };
+      else policy.runnerRouting = routing;
+      await tx
+        .update(t)
+        .set({ policy, nextPollAt: sql`now()` })
+        .where(eq(t.id, id));
+      await audit(
+        c,
+        res.locals.session.userId,
+        "repository.routing.changed",
+        String(id),
+        { routing, workflowId },
+      );
+    });
+    res.sendStatus(202);
+  });
+  router.post(
+    "/repositories/:id/routing/reconcile",
+    recent,
+    async (req, res) => {
+      if (!sync) {
+        res.status(503).json({ error: "GitHub App not configured" });
+        return;
+      }
+      const id = target.parse(req.params.id);
+      await transaction(db, async (c, tx) => {
+        const t = schema.repositories;
+        const updated = await tx
+          .update(t)
+          .set({ nextPollAt: sql`now()` })
+          .where(eq(t.id, id))
+          .returning({ id: t.id });
+        if (!updated.length) throw notFound("Unknown repository");
+        await audit(
+          c,
+          res.locals.session.userId,
+          "repository.routing.reconcile",
+          String(id),
+        );
+      });
+      res.sendStatus(202);
     },
   );
   router.get("/repositories/:id", async (req, res) => {

@@ -17,6 +17,7 @@ import {
 } from "@self-hosted-ci/shared";
 import type { GitHub } from "@self-hosted-ci/engine/github/github.client";
 import type { cipher } from "./crypto.js";
+import { desiredRouting } from "./runner-routing.js";
 import { switchPreview } from "./switching.js";
 import { enqueue, audit } from "./queue.js";
 import { conflict } from "./errors.js";
@@ -147,7 +148,7 @@ export class Scheduler {
     }
     const jobs = (
       await this.db.pool.query(
-        `SELECT j.*,r.name AS repo_name,r.policy,r.eligible,wr.branch,wr.event,wr.head_repo_id,wr.metadata AS run_metadata,f.retry_after,f.attempts AS failures FROM jobs j JOIN repositories r ON r.id=j.repo_id JOIN workflow_runs wr ON wr.id=j.run_id LEFT JOIN registration_failures f ON f.job_id=j.id WHERE j.status='queued' AND NOT EXISTS(SELECT 1 FROM job_reservations x WHERE x.job_id=j.id) ORDER BY r.last_served_at NULLS FIRST,j.updated_at LIMIT 100`,
+        `SELECT j.*,r.name AS repo_name,r.policy,r.eligible,wr.workflow_id,wr.branch,wr.event,wr.head_repo_id,wr.metadata AS run_metadata,f.retry_after,f.attempts AS failures FROM jobs j JOIN repositories r ON r.id=j.repo_id JOIN workflow_runs wr ON wr.id=j.run_id LEFT JOIN registration_failures f ON f.job_id=j.id WHERE j.status='queued' AND NOT EXISTS(SELECT 1 FROM job_reservations x WHERE x.job_id=j.id) ORDER BY r.last_served_at NULLS FIRST,j.updated_at LIMIT 100`,
       )
     ).rows;
     if (!jobs.length) return;
@@ -194,20 +195,23 @@ export class Scheduler {
             ? "Repository is not trusted"
             : !policy.enabled
               ? "CI is disabled for this repository"
-              : policy.paused
-                ? "Repository scheduling is paused"
-                : !policy.branches.includes(job.branch)
-                  ? `Branch ${job.branch} is not allowed by policy`
-                  : !policy.events.includes(job.event)
-                    ? `Event ${job.event} is not allowed by policy`
-                    : String(job.head_repo_id) !== String(job.repo_id)
-                      ? "Run originates from a fork and is never provisioned"
-                      : job.failures >= 3
-                        ? "Runner registration failed repeatedly; retry provisioning manually after review"
-                        : job.retry_after &&
-                            new Date(job.retry_after).getTime() > Date.now()
-                          ? "Waiting for registration retry backoff"
-                          : null;
+              : desiredRouting(policy, job.eligible, job.workflow_id) ===
+                  "github-hosted"
+                ? "Routing policy selects GitHub-hosted execution"
+                : policy.paused
+                  ? "Repository scheduling is paused"
+                  : !policy.branches.includes(job.branch)
+                    ? `Branch ${job.branch} is not allowed by policy`
+                    : !policy.events.includes(job.event)
+                      ? `Event ${job.event} is not allowed by policy`
+                      : String(job.head_repo_id) !== String(job.repo_id)
+                        ? "Run originates from a fork and is never provisioned"
+                        : job.failures >= 3
+                          ? "Runner registration failed repeatedly; retry provisioning manually after review"
+                          : job.retry_after &&
+                              new Date(job.retry_after).getTime() > Date.now()
+                            ? "Waiting for registration retry backoff"
+                            : null;
         if (reason) {
           await this.decide(job.id, reason, !policy.trusted || !job.eligible);
           continue;
@@ -321,6 +325,22 @@ export class Scheduler {
           server.id,
         ])
       ).rows[0];
+      const repository = (
+        await c.query(
+          "SELECT eligible,policy FROM repositories WHERE id=$1 FOR SHARE",
+          [job.repo_id],
+        )
+      ).rows[0];
+      const policy = policySchema.safeParse(repository?.policy);
+      if (
+        !policy.success ||
+        !policy.data.trusted ||
+        !policy.data.enabled ||
+        policy.data.paused ||
+        desiredRouting(policy.data, repository.eligible, job.workflow_id) ===
+          "github-hosted"
+      )
+        return "Repository trust or runner routing changed before reservation";
       if (latest.paused) return "Global scheduling was paused";
       const health = workerHealth(s, this.offlineSeconds);
       const cap = health.capabilities;

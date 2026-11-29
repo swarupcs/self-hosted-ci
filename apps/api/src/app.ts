@@ -259,6 +259,16 @@ export function createApp(
           .returning({ id: schema.githubWebhookDeliveries.id });
         // Webhooks only accelerate polling; GitHub state is always re-read through the API.
         if (inserted.length) {
+          if (
+            [
+              "installation",
+              "installation_repositories",
+              "repository",
+            ].includes(event)
+          )
+            await tx
+              .delete(schema.githubSyncState)
+              .where(eq(schema.githubSyncState.key, "discovery"));
           await tx.update(schema.repositories).set({ nextPollAt: sql`now()` });
           await tx
             .insert(schema.schedulerState)

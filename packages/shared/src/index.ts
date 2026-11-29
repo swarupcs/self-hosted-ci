@@ -195,8 +195,17 @@ export const assignmentModes = [
   "pool",
   "architecture",
 ] as const;
+export const runnerRoutingOverride = z.enum([
+  "default",
+  "self-hosted",
+  "github-hosted",
+]);
 export const policySchema = z
   .strictObject({
+    runnerRouting: runnerRoutingOverride.optional(),
+    workflowRouting: z
+      .record(z.string().regex(/^\d+$/), runnerRoutingOverride)
+      .optional(),
     trusted: z.boolean(),
     enabled: z.boolean(),
     paused: z.boolean().default(false),

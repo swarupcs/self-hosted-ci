@@ -1,10 +1,15 @@
 import { and, eq, lte, ne, sql } from "drizzle-orm";
 import { ormFor, schema, transaction, type DB } from "@self-hosted-ci/database";
+import {
+  reconcileRepositoryRouting,
+  saveRoutingReport,
+} from "./runner-routing.js";
 import { GitHub } from "@self-hosted-ci/engine/github/github.client";
 /** Reasons a discovered repository may not execute on self-hosted infrastructure. */
 export function eligibilityReasons(
   r: {
     private: boolean;
+    visibility?: string;
     fork: boolean;
     archived?: boolean;
     disabled?: boolean;
@@ -15,7 +20,9 @@ export function eligibilityReasons(
   management = process.env.MANAGEMENT_REPOSITORY ?? "self-hosted-ci",
 ) {
   const reasons: string[] = [];
-  if (!r.private) reasons.push("Public repositories are rejected");
+  if (r.visibility === "internal")
+    reasons.push("Internal repositories are rejected");
+  else if (!r.private) reasons.push("Public repositories are rejected");
   if (r.fork) reasons.push("Forks are rejected");
   if (r.archived) reasons.push("Archived repositories are rejected");
   if (r.disabled) reasons.push("Disabled repositories are rejected");
@@ -108,7 +115,7 @@ export class GitHubSync {
               eligibility: reasons,
             };
             const eligible = reasons.length === 0;
-            // Discovery never touches the repository's trust policy.
+            // A formerly non-private repository needs a fresh trust review. Routing overrides survive.
             await tx
               .insert(t)
               .values({ id: r.id, name: r.name, eligible, metadata })
@@ -118,6 +125,11 @@ export class GitHubSync {
                   name: r.name,
                   eligible,
                   metadata,
+                  policy: eligible
+                    ? sql`CASE WHEN ${t.metadata}->>'visibility' IN ('public','internal')
+                        OR ${t.metadata}->>'private' = 'false'
+                        THEN ${t.policy} || '{"trusted":false,"enabled":false}'::jsonb ELSE ${t.policy} END`
+                    : undefined,
                   updatedAt: sql`now()`,
                 },
               });
@@ -133,23 +145,37 @@ export class GitHubSync {
       }
       const repositories = schema.repositories;
       const rows = await this.db.orm
-        .select({ id: repositories.id, name: repositories.name })
+        .select({
+          id: repositories.id,
+          name: repositories.name,
+          eligible: repositories.eligible,
+          metadata: repositories.metadata,
+          policy: repositories.policy,
+        })
         .from(repositories)
         .where(
           and(
-            eq(repositories.eligible, true),
+            sql`(${repositories.eligible} OR (${repositories.metadata}->>'installed' = 'true'
+              AND ${repositories.metadata}->'eligibility' = '["Public repositories are rejected"]'::jsonb))`,
             force ? undefined : lte(repositories.nextPollAt, sql`now()`),
           ),
         )
         .orderBy(repositories.nextPollAt, repositories.id)
         .limit(25);
-      const pollIn = (id: number, seconds: number) =>
+      const pollIn = (id: number, seconds: number, preserveRequest = false) =>
         this.db.orm
           .update(repositories)
           .set({
             nextPollAt: sql`now() + ${seconds}::int * interval '1 second'`,
           })
-          .where(eq(repositories.id, id));
+          .where(
+            and(
+              eq(repositories.id, id),
+              preserveRequest
+                ? sql`${repositories.nextPollAt} > now()`
+                : undefined,
+            ),
+          );
       for (const r of rows) {
         await pollIn(r.id, 60);
         const base = {
@@ -157,24 +183,38 @@ export class GitHubSync {
           repo: r.name,
           per_page: 100,
         };
-        const workflows = await this.github.api.paginate(
-          "GET /repos/{owner}/{repo}/actions/workflows",
-          base,
-        );
-        for (const w of workflows)
-          await this.db.orm
-            .insert(schema.workflows)
-            .values({
-              id: w.id,
-              repoId: r.id,
-              name: w.name,
-              path: w.path,
-              state: w.state,
-            })
-            .onConflictDoUpdate({
-              target: schema.workflows.id,
-              set: { name: w.name, path: w.path, state: w.state },
-            });
+        try {
+          const workflows = await this.github.api.paginate(
+            "GET /repos/{owner}/{repo}/actions/workflows",
+            base,
+          );
+          for (const w of workflows)
+            await this.db.orm
+              .insert(schema.workflows)
+              .values({
+                id: w.id,
+                repoId: r.id,
+                name: w.name,
+                path: w.path,
+                state: w.state,
+              })
+              .onConflictDoUpdate({
+                target: schema.workflows.id,
+                set: { name: w.name, path: w.path, state: w.state },
+              });
+          await reconcileRepositoryRouting(this.db, this.github, r, workflows);
+        } catch {
+          await saveRoutingReport(this.db, r.id, {
+            checkedAt: new Date().toISOString(),
+            error:
+              "Workflow synchronization failed. Check GitHub App installation access and Actions read permission.",
+          });
+          continue;
+        }
+        if (!r.eligible) {
+          await pollIn(r.id, 300, true);
+          continue;
+        }
         // Include recent completed runs so outcomes do not remain stuck in progress.
         const recent = (
           await this.github.api.request(
@@ -318,7 +358,7 @@ export class GitHubSync {
         const active = [...runs.values()].some(
           (run) => run.status !== "completed",
         );
-        await pollIn(r.id, active ? 30 : 300);
+        await pollIn(r.id, active ? 30 : 300, true);
       }
       const [count] = await orm
         .select({ n: sql<number>`count(*)::int` })

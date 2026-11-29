@@ -216,6 +216,7 @@ export function RepositoryDetail({ id }: { id: string }) {
               ]}
             />,
           ],
+          ["Runner routing", <RepositoryRouting key="routing" id={id} />],
           ["Onboarding", <Onboarding key="b" id={id} />],
           [
             "Workflows",
@@ -316,6 +317,135 @@ export function RepositoryDetail({ id }: { id: string }) {
     </>
   );
 }
+export function RepositoryRouting({
+  id,
+  workflowId,
+}: {
+  id: string;
+  workflowId?: string;
+}) {
+  const q = useQuery({
+    queryKey: ["repository-routing", id],
+    queryFn: () => request(`repositories/${id}/routing`),
+    refetchInterval: 15000,
+  });
+  if (q.isLoading) return <Loading label="Loading runner routing" />;
+  if (q.error && !q.data)
+    return <Failure error={q.error} retry={() => q.refetch()} />;
+  const data = q.data;
+  const workflows = (data.report?.workflows ?? []).filter(
+    (w: any) => !workflowId || String(w.id) === workflowId,
+  );
+  const override = workflowId
+    ? (data.workflowOverrides[workflowId] ?? "default")
+    : data.override;
+  return (
+    <section>
+      <KeyValues
+        entries={[
+          ["Repository default", data.desired],
+          ["Routing override", override],
+          [
+            "Last reconciliation",
+            data.report?.checkedAt ? timeAgo(data.report.checkedAt) : "Pending",
+          ],
+        ]}
+      />
+      {data.installed && (
+        <div className="actions">
+          <Editor
+            title="Runner routing"
+            label="Change runner routing"
+            initial={{ routing: override }}
+            options={{
+              routing: [
+                { value: "default", label: "Inherit default" },
+                { value: "self-hosted", label: "Self-hosted" },
+                { value: "github-hosted", label: "GitHub-hosted" },
+              ],
+            }}
+            submit={({ routing }) =>
+              request(`repositories/${id}/routing`, "PATCH", {
+                routing,
+                ...(workflowId && { workflowId }),
+              })
+            }
+          />
+          <Confirm
+            label="Reconcile routing"
+            detail="Queue a fresh inspection of the workflow files and their supported routing variables."
+            run={() =>
+              request(`repositories/${id}/routing/reconcile`, "POST", {})
+            }
+          />
+        </div>
+      )}
+      {data.report?.error && <p className="notice">{data.report.error}</p>}
+      {data.report?.incomplete && (
+        <p className="notice">
+          Workflow coverage is incomplete. Shared variables cannot be safely
+          reconciled.
+        </p>
+      )}
+      {workflows.map((w: any) => (
+        <article className="panel" key={w.id}>
+          <h3>{w.name}</h3>
+          <KeyValues
+            entries={[
+              ["Desired routing", w.desired],
+              ["Observed routing", w.actual],
+              ["Onboarding", <Badge key="state" value={w.status} />],
+              ["Synchronization", w.synchronization],
+            ]}
+          />
+          {w.error && <p className="notice">{w.error}</p>}
+          {w.inspection?.jobs.map((job: any) => (
+            <p key={job.name}>
+              <strong>{job.name}</strong> <code>{job.labels.join(", ")}</code>
+            </p>
+          ))}
+          {w.inspection?.switches.map((candidate: any) => (
+            <p key={candidate.variable}>
+              <code>{candidate.variable}</code> · {candidate.labels.join(", ")}
+              {" · "}
+              {candidate.matchingProfiles?.length
+                ? candidate.matchingProfiles
+                    .map(
+                      (profile: any) =>
+                        `${profile.name} (${profile.architecture})`,
+                    )
+                    .join(", ")
+                : "No matching approved profile"}
+              {candidate.dispatchSelfHosted &&
+                " · Manual dispatch uses self-hosted runners."}
+            </p>
+          ))}
+          {w.migration?.length > 0 && w.status === "review-required" && (
+            <details>
+              <summary>Prepare a reviewed workflow change</summary>
+              <p>
+                Replace only the listed jobs’ runner selection in a branch and
+                review the changes in a pull request.
+              </p>
+              {w.migration.map((change: any) => (
+                <div key={change.job}>
+                  <strong>{change.job}</strong>
+                  <pre>{change.replacement}</pre>
+                </div>
+              ))}
+              {w.reviewUrl && (
+                <a href={w.reviewUrl} target="_blank" rel="noreferrer">
+                  Open workflow on GitHub
+                </a>
+              )}
+            </details>
+          )}
+        </article>
+      ))}
+    </section>
+  );
+}
+
 function Onboarding({ id }: { id: string }) {
   const q = useQuery({
     queryKey: ["onboarding", id],
@@ -378,12 +508,6 @@ function Onboarding({ id }: { id: string }) {
                           <li key={x}>{x}</li>
                         ))}
                       </ul>
-                    )}
-                    {j.runner !== "platform" && (
-                      <details>
-                        <summary>Migration preview</summary>
-                        <pre>{`- runs-on: ${JSON.stringify(j.labels)}\n+ ${d.snippet}`}</pre>
-                      </details>
                     )}
                   </li>
                 ))}

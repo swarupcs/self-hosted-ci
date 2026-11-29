@@ -17,6 +17,8 @@ import {
   timeAgo,
 } from "../ui";
 
+import { RepositoryRouting } from "./repositories";
+
 function useOperations(target: string) {
   return useQuery({
     queryKey: ["github-operations", target],
@@ -133,6 +135,14 @@ export function WorkflowDetail({ id }: { id: string }) {
             ) : (
               <Empty key="r" title="No synchronized runs" />
             ),
+          ],
+          [
+            "Runner routing",
+            <RepositoryRouting
+              key="routing"
+              id={String(w.repo_id)}
+              workflowId={id}
+            />,
           ],
           [
             "Compatibility",
