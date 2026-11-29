@@ -60,12 +60,20 @@ export function Scheduling() {
           initial={{
             paused: s.paused,
             mode: s.mode,
+            placementStrategy: s.placementStrategy ?? "priority",
             maximum: s.maximum,
             failover: s.failover,
             defaultProfile: s.defaultProfile,
             maxQueueAgeHours: s.maxQueueAgeHours,
           }}
-          options={options}
+          options={{
+            ...options,
+            placementStrategy: [
+              { value: "priority", label: "Configured priority" },
+              { value: "least-loaded", label: "Least reserved" },
+              { value: "headroom", label: "Most resource headroom" },
+            ],
+          }}
           description="Automatic failover is off by default. When enabled in single-active mode, work moves to the fallback server only while the active server is unhealthy."
           submit={(v) => request("scheduling", "PATCH", v)}
         />
@@ -86,6 +94,27 @@ export function Scheduling() {
       </article>
       <article className="panel">
         <h2>Execution capacity</h2>
+        {d.capacity.some((c: any) => c.recommendations?.length) && (
+          <details>
+            <summary>Capacity recommendations</summary>
+            <ul className="list">
+              {d.capacity.flatMap((c: any) =>
+                (c.recommendations ?? []).map((message: string) => (
+                  <li key={`${c.id}:${message}`}>
+                    <strong>{c.name}</strong> · {message}
+                    {c.measured && (
+                      <small>
+                        {" "}
+                        · {c.measured.hours} hourly samples in the last seven
+                        days
+                      </small>
+                    )}
+                  </li>
+                )),
+              )}
+            </ul>
+          </details>
+        )}
         {d.capacity.length ? (
           <div className="table-wrap">
             <table>

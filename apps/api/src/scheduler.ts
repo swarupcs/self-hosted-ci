@@ -175,6 +175,9 @@ export class Scheduler {
     ).rows;
     const candidates: CandidateServer[] = servers.map((s) => {
       const cfg = serverConfigSchema.safeParse(s.configuration);
+      const cap = capabilitiesSchema.safeParse(s.capabilities).data;
+      const limits = cfg.data;
+      const load = s.reserved / (limits?.maximum ?? 1);
       return {
         id: s.id,
         name: s.name,
@@ -185,7 +188,21 @@ export class Scheduler {
           (!s.agent_state?.scheduling ||
             s.agent_state.scheduling === "enabled"),
         architecture: s.capabilities?.architecture ?? null,
-        load: s.reserved / (cfg.success ? cfg.data.maximum : 1),
+        load,
+        headroom:
+          cap && limits
+            ? Math.max(
+                0,
+                Math.min(
+                  1 - load,
+                  1 - cap.cpuPercent / 100,
+                  (cap.availableMemoryMb - limits.reserveMemoryMb) /
+                    cap.memoryMb,
+                  (cap.diskGb - limits.minimumFreeDiskGb) /
+                    limits.minimumFreeDiskGb,
+                ),
+              )
+            : undefined,
       };
     });
     const served = new Set<string>();
@@ -301,7 +318,13 @@ export class Scheduler {
           );
           if (await this.register(job, server, cap, p, outcome, timeout)) {
             served.add(String(job.repo_id));
-            candidate.load += 1;
+            const cfg = serverConfigSchema.safeParse(server.configuration).data;
+            candidate.load += 1 / (cfg?.maximum ?? 1);
+            if (candidate.headroom !== undefined)
+              candidate.headroom = Math.max(
+                0,
+                Math.min(candidate.headroom, 1 - candidate.load),
+              );
             await this.decide(
               job.id,
               `Runner provisioning on ${server.name}`,
@@ -347,6 +370,7 @@ export class Scheduler {
           server.id,
         ])
       ).rows[0];
+      if (!s) return "Worker no longer exists";
       const current = (
         await c.query(
           `SELECT (${privateAdmission} AND ${runAfterRepositoryReview}) AS eligible,r.policy,r.metadata AS repo_metadata,wr.workflow_id,wr.branch,wr.event,
@@ -411,6 +435,20 @@ export class Scheduler {
           latest.failover.enabled && latest.failover.fallbackServerId === s.id;
         if (!fallback) return "Server is not the active execution server";
       }
+      if (
+        !selectCandidates(latest, policy.data, [
+          {
+            id: s.id,
+            name: s.name,
+            state: s.state,
+            priority: s.priority,
+            healthy: true,
+            architecture: cap.architecture,
+            load: 0,
+          },
+        ]).servers.length
+      )
+        return "Repository worker placement changed before reservation";
       const name = `personal-ci-${job.repo_id}-${this.instance}-${cap.architecture}-${randomBytes(6).toString("hex")}`;
       const request = {
         cpu: cap.cpu <= 2 ? Math.min(p.cpu, 1.5) : p.cpu,

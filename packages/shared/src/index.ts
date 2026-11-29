@@ -369,6 +369,9 @@ export type RepositoryPolicy = z.infer<typeof policySchema>;
 export const schedulerSettingsSchema = z.strictObject({
   paused: z.boolean(),
   mode: z.enum(["single", "automatic", "repository"]),
+  placementStrategy: z
+    .enum(["priority", "least-loaded", "headroom"])
+    .optional(),
   activeServerId: z.uuid().nullable().default(null),
   maximum: z.number().int().min(1).max(64),
   failover: z
@@ -421,6 +424,7 @@ export interface CandidateServer {
   healthy: boolean;
   architecture: string | null;
   load: number;
+  headroom?: number;
 }
 /**
  * Orders the servers that may receive work for one repository, or explains why none may.
@@ -442,7 +446,15 @@ export function selectCandidates(
   const byId = (id: string | null) =>
     id ? usable.find((s) => s.id === id) : undefined;
   const ordered = (list: CandidateServer[]) =>
-    [...list].sort((a, b) => a.priority - b.priority || a.load - b.load);
+    [...list].sort((a, b) => {
+      const priority = a.priority - b.priority;
+      const load = a.load - b.load;
+      if (settings.placementStrategy === "least-loaded")
+        return load || priority;
+      if (settings.placementStrategy === "headroom")
+        return (b.headroom ?? 0) - (a.headroom ?? 0) || load || priority;
+      return priority || load;
+    });
   const assignment =
     policy.assignment === "global" && policy.serverId
       ? "dedicated"

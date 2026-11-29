@@ -28,23 +28,50 @@ export function scheduling(db: DB, env: Environment): express.Router {
         )
       ).rows[0]?.value,
     );
-    const [servers, decisions, reservations, leader] = await Promise.all([
-      db.pool.query(
-        "SELECT s.id,s.name,s.state,s.priority,s.heartbeat_at,s.credential_expires_at,s.capabilities,s.configuration,count(jr.job_id)::int AS reserved,coalesce(sum(ri.cpu),0)::real AS reserved_cpu,coalesce(sum(ri.memory_mb),0)::int AS reserved_memory_mb FROM servers s LEFT JOIN job_reservations jr ON jr.server_id=s.id LEFT JOIN runner_instances ri ON ri.name=jr.runner_name WHERE s.state NOT IN ('revoked','decommissioned') GROUP BY s.id ORDER BY s.priority,s.created_at",
-      ),
-      db.pool.query(
-        `SELECT d.job_id,d.reason,d.unschedulable,d.updated_at,d.server_id,j.labels,j.metadata->>'name' AS job_name,r.name AS repository,(${priorityLabel}) AS priority,(${priorityScore})::int AS priority_score,floor((${queueAge})/60)::int AS waiting_minutes FROM job_scheduling_decisions d JOIN jobs j ON j.id=d.job_id JOIN repositories r ON r.id=j.repo_id JOIN workflow_runs wr ON wr.id=j.run_id WHERE j.status='queued' ORDER BY d.unschedulable DESC,priority_score DESC,d.updated_at DESC LIMIT 200`,
-      ),
-      db.pool.query(
-        "SELECT jr.job_id,jr.runner_name,jr.server_id,s.name AS server_name,ri.state,ri.repo_id,ri.cpu,ri.memory_mb,ri.created_at FROM job_reservations jr JOIN runner_instances ri ON ri.name=jr.runner_name JOIN servers s ON s.id=jr.server_id ORDER BY ri.created_at DESC LIMIT 200",
-      ),
-      db.pool.query(
-        "SELECT value,updated_at FROM scheduler_state WHERE key='leader'",
-      ),
-    ]);
+    const [servers, decisions, reservations, leader, utilization] =
+      await Promise.all([
+        db.pool.query(
+          "SELECT s.id,s.name,s.state,s.priority,s.heartbeat_at,s.credential_expires_at,s.capabilities,s.configuration,count(jr.job_id)::int AS reserved,coalesce(sum(ri.cpu),0)::real AS reserved_cpu,coalesce(sum(ri.memory_mb),0)::int AS reserved_memory_mb FROM servers s LEFT JOIN job_reservations jr ON jr.server_id=s.id LEFT JOIN runner_instances ri ON ri.name=jr.runner_name WHERE s.state NOT IN ('revoked','decommissioned') GROUP BY s.id ORDER BY s.priority,s.created_at",
+        ),
+        db.pool.query(
+          `SELECT d.job_id,d.reason,d.unschedulable,d.updated_at,d.server_id,j.labels,j.metadata->>'name' AS job_name,r.name AS repository,(${priorityLabel}) AS priority,(${priorityScore})::int AS priority_score,floor((${queueAge})/60)::int AS waiting_minutes FROM job_scheduling_decisions d JOIN jobs j ON j.id=d.job_id JOIN repositories r ON r.id=j.repo_id JOIN workflow_runs wr ON wr.id=j.run_id WHERE j.status='queued' ORDER BY d.unschedulable DESC,priority_score DESC,d.updated_at DESC LIMIT 200`,
+        ),
+        db.pool.query(
+          "SELECT jr.job_id,jr.runner_name,jr.server_id,s.name AS server_name,ri.state,ri.repo_id,ri.cpu,ri.memory_mb,ri.created_at FROM job_reservations jr JOIN runner_instances ri ON ri.name=jr.runner_name JOIN servers s ON s.id=jr.server_id ORDER BY ri.created_at DESC LIMIT 200",
+        ),
+        db.pool.query(
+          "SELECT value,updated_at FROM scheduler_state WHERE key='leader'",
+        ),
+        db.pool.query(`SELECT server_id,count(*)::int AS hours,
+        percentile_cont(0.95) WITHIN GROUP (ORDER BY cpu) AS cpu,
+        percentile_cont(0.95) WITHIN GROUP (ORDER BY memory) AS memory
+        FROM server_metrics_hourly WHERE hour>=now()-interval '7 days' GROUP BY server_id HAVING count(*)>=24`),
+      ]);
+    const activity = new Map(
+      utilization.rows.map((row) => [row.server_id, row]),
+    );
     const capacity = servers.rows.map((s) => {
       const cfg = serverConfigSchema.safeParse(s.configuration),
         cap = s.capabilities ?? {};
+      const measured = activity.get(s.id);
+      const constraints = cfg.data;
+      const recommendations = [];
+      if (cap.pressure)
+        recommendations.push(
+          "Resolve current host pressure before raising runner concurrency.",
+        );
+      if (constraints && measured?.cpu >= constraints.maxCpuPercent)
+        recommendations.push(
+          "Review CPU reservations or move heavy jobs to another eligible worker.",
+        );
+      if (constraints && measured?.memory >= constraints.maxMemoryPercent)
+        recommendations.push(
+          "Review runner memory allocations and leave more room for other host services.",
+        );
+      if (constraints && cap.diskGb < constraints.minimumFreeDiskGb)
+        recommendations.push(
+          "Review runtime storage and expired cache entries before admitting more work.",
+        );
       return {
         id: s.id,
         name: s.name,
@@ -69,6 +96,14 @@ export function scheduling(db: DB, env: Environment): express.Router {
               )
             : null,
         pressure: !!cap.pressure,
+        measured: measured
+          ? {
+              hours: measured.hours,
+              cpu: measured.cpu,
+              memory: measured.memory,
+            }
+          : null,
+        recommendations,
       };
     });
     res.json({

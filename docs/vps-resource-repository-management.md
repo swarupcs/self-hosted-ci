@@ -85,7 +85,7 @@ A successful routing scan stores the observed workflow blob revision. A later sc
 
 - [ ] Measure live AMD64 and ARM64 capacity, pressure handling, reboot recovery and provisioning latency on disposable or staging workers.
 - [x] Add rootless filesystem and build-cache accounting, expired-cache cleanup, and stopped-orphan protection.
-- [ ] Add placement strategies and capacity recommendations.
+- [x] Add placement strategies and capacity recommendations.
 - [ ] Expand scanner dependency traversal, reviewed reusable workflow upgrades and coverage for drift beyond source revisions and the default branch.
 - [ ] Exercise a draft migration using the intended GitHub App installation on a disposable protected private repository.
 - [ ] Review the draft changes and production acceptance results before any merge.
@@ -97,3 +97,9 @@ The verified rootless broker reports the Docker data filesystem's block and inod
 The build-cache inventory reports stored bytes, reserved bytes, filesystem headroom and eligible expired entries. Recent authentication and confirmation are required to trim up to 32 expired entries. The existing cache lock and transfer leases protect active operations. Worker orphan reconciliation is bounded to four stopped managed containers per cycle. Its broker removes stopped orphans without force, so a container that starts during reconciliation is protected. Known runner termination and remote reservation release retain their existing gates. Upgrade the broker before the worker to enable stopped-orphan reconciliation.
 
 The storage inventory does not attribute Docker shared image layers to individual runners. Runner workspaces use bounded tmpfs. Rootless storage details report the measured filesystem capacity, which can be shared with other directories on that filesystem.
+
+## Placement strategies and capacity guidance
+
+The scheduling dashboard offers configured priority, least reserved, and most resource headroom. Headroom ranks eligible workers using the smallest of observed CPU availability, physical memory above the reserve, disk space above the floor and available runner slots. All repository assignments, runtime verification, architecture checks, transactionally reserved capacity and explicit failover are still enforced. The reservation transaction rechecks eligibility with the current repository placement rules.
+
+Capacity guidance uses seven days of hourly means, with at least 24 hours observed. Review notices identify memory or CPU p95 above the configured threshold as well as current pressure or low disk space. Recommendations are advisory. Clear the optional placement strategy before rolling back to a release that predates this field.
