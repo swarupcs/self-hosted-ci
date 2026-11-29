@@ -533,6 +533,128 @@ export function SwitchOperations() {
     </section>
   );
 }
+type Readiness = {
+  workerIssues: string[];
+  scheduling: {
+    paused: boolean;
+    mode: "single" | "automatic" | "repository";
+    activeServerId: string | null;
+  };
+  architecture: string | null;
+  approvedProfiles: {
+    id: string;
+    name: string;
+    image: string;
+    status: "verified" | "unverified" | "missing";
+  }[];
+  seedCandidates: string[];
+};
+
+function WorkerReadiness({
+  id,
+  readiness,
+}: {
+  id: string;
+  readiness: Readiness;
+}) {
+  const {
+    workerIssues,
+    scheduling,
+    architecture,
+    approvedProfiles,
+    seedCandidates,
+  } = readiness;
+  const verified = approvedProfiles.filter(
+    (profile) => profile.status === "verified",
+  ).length;
+  const total = approvedProfiles.length;
+  const active = scheduling.activeServerId === id;
+  return (
+    <section className="panel" aria-labelledby="worker-readiness">
+      <h3 id="worker-readiness">Worker readiness</h3>
+      <KeyValues
+        entries={[
+          [
+            "Worker health",
+            <Badge
+              key="health"
+              value={workerIssues.length ? "Attention" : "Healthy"}
+            />,
+          ],
+          [
+            "Active server",
+            <Link key="active" href="/scheduling">
+              {active
+                ? "This worker"
+                : scheduling.activeServerId
+                  ? "Another worker"
+                  : "None selected"}
+              {" · "}
+              {scheduling.mode} mode
+            </Link>,
+          ],
+          [
+            "Global scheduling",
+            <Link key="pause" href="/scheduling">
+              <Badge value={scheduling.paused ? "Paused" : "Enabled"} />
+            </Link>,
+          ],
+          [
+            "Approved database profiles",
+            !architecture
+              ? "Waiting for worker capabilities"
+              : total
+                ? `${verified} of ${total} verified on ${architecture}`
+                : `No approved profiles for ${architecture}`,
+          ],
+        ]}
+      />
+      {workerIssues.length > 0 && (
+        <ul className="list" aria-label="Worker health blockers">
+          {workerIssues.map((issue) => (
+            <li key={issue}>{issue}</li>
+          ))}
+        </ul>
+      )}
+      {total > 0 && (
+        <ul className="list" aria-label="Approved runner profiles">
+          {approvedProfiles.map(({ id, name, image, status }) => (
+            <li key={id}>
+              <strong>{name}</strong>{" "}
+              <Badge
+                value={status === "missing" ? "Digest missing" : status}
+                tone={status === "verified" ? "verified" : "unverified"}
+              />
+              {status !== "verified" && (
+                <>
+                  {" "}
+                  <code>{image}</code>
+                </>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+      {architecture && (
+        <p>
+          <Link href="/profiles">Review runner profiles</Link>
+        </p>
+      )}
+      {seedCandidates.length > 0 && (
+        <p className="muted">
+          The worker verified images for{" "}
+          <strong>{seedCandidates.join(", ")}</strong>. Their reviewed AMD64
+          profiles are missing from the database. Use the{" "}
+          <a href="https://github.com/swarupcs/self-hosted-ci/blob/main/docs/runner-profiles.md#seeding-the-reviewed-amd64-profiles">
+            profile seed dry run
+          </a>{" "}
+          to check the worker configuration.
+        </p>
+      )}
+    </section>
+  );
+}
+
 export function ServerDetail({ id }: { id: string }) {
   const q = useQuery({
     queryKey: ["server", id],
@@ -707,6 +829,9 @@ export function ServerDetail({ id }: { id: string }) {
           [
             "Health",
             <section key="h">
+              {s.readiness && (
+                <WorkerReadiness id={id} readiness={s.readiness} />
+              )}
               <KeyValues
                 entries={[
                   [

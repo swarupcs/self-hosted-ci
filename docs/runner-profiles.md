@@ -23,6 +23,8 @@ Workspaces retain the existing bounded tmpfs strategy. Workspace writes and brow
 
 The scheduler only uses profiles stored in the database. A worker can verify an image locally while the switch preview still reports "No approved runner profiles", because the two lists are separate. `pnpm seed:profiles` adds the reviewed AMD64 profiles from `config/config.example.yaml` (`monorepo`, `node`, `playwright`, and `light`, `express`, `nextjs` when the worker approves them). It reads `DATABASE_URL` from `apps/api/.env`.
 
+Open **Servers → worker → Health** for the readiness checklist. It shows worker health, the active-server assignment, the global pause, and each approved native profile's exact image match against the worker's latest report. When a reviewed AMD64 seed profile is missing from the database and its image is verified, the checklist links to the seed dry run. That dry run checks local profile settings as well as the verified image. Scheduling still checks repository policy, job labels, and available capacity.
+
 1. Copy only the `profiles:` block from the worker's `/etc/self-hosted-ci/config.yaml` into a local file outside the repository.
 2. Dry run (writes nothing):
 

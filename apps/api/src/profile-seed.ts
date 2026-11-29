@@ -187,8 +187,9 @@ export async function planSeed(db: DB, options: SeedOptions = {}) {
 }
 async function classify(
   orm: Pick<DB["orm"], "select">,
-  { profiles = amd64Profiles, workerProfiles, worker }: SeedOptions,
+  options: SeedOptions,
 ): Promise<Outcome[]> {
+  const { profiles = amd64Profiles } = options;
   const stored = profiles.length
     ? await orm
         .select()
@@ -200,6 +201,13 @@ async function classify(
           ),
         )
     : [];
+  return classifySeedProfiles(stored, options);
+}
+
+export function classifySeedProfiles(
+  stored: Stored[],
+  { profiles = amd64Profiles, workerProfiles, worker }: SeedOptions,
+): Outcome[] {
   return profiles.map((profile) => {
     const existing = stored.find(
       (s) => s.name === profile.name && s.architecture === profile.architecture,
