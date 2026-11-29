@@ -61,6 +61,36 @@ export const envSchema = z.object({
     .default(45),
   /** Sensitive operations require a password or GitHub sign-in within this window. */
   RECENT_AUTH_SECONDS: z.coerce.number().int().min(60).max(86400).default(600),
+  EVENT_DRIVEN_QUEUE: z
+    .union([z.boolean(), z.enum(["true", "false"])])
+    .default("true")
+    .transform((value) => value === true || value === "true"),
+  AGENT_COMMAND_WAIT_SECONDS: z.coerce
+    .number()
+    .int()
+    .min(0)
+    .max(10)
+    .default(10),
+  QUEUE_RECONCILE_SECONDS: z.coerce.number().int().min(5).max(30).default(5),
+  GITHUB_ACTIVE_POLL_SECONDS: z.coerce
+    .number()
+    .int()
+    .min(15)
+    .max(300)
+    .default(30),
+  GITHUB_IDLE_POLL_SECONDS: z.coerce
+    .number()
+    .int()
+    .min(30)
+    .max(3600)
+    .default(300),
+  GITHUB_HINT_BATCH_SIZE: z.coerce.number().int().min(1).max(24).default(8),
+  GITHUB_RATE_LIMIT_RESERVE: z.coerce
+    .number()
+    .int()
+    .min(100)
+    .max(1000)
+    .default(100),
   APP_URL: optionalUrl,
   API_URL: optionalUrl,
   WORKER_RELEASE_PUBLIC_KEY_FILE: z.string().startsWith("/").optional(),

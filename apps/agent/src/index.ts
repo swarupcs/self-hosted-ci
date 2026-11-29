@@ -157,6 +157,7 @@ cli
     let recoveryProtocol = false;
     let upgradeProtocol = false;
     let rollbackProtocol = false;
+    let commandWait = 0;
     try {
       while (!stopping) {
         const start = Date.now();
@@ -230,6 +231,13 @@ cli
           recoveryProtocol = ack.runtimeRecoverySupported === true;
           upgradeProtocol = ack.workerUpgradeSupported === true;
           rollbackProtocol = ack.workerRollbackSupported === true;
+          commandWait = z
+            .number()
+            .int()
+            .min(0)
+            .max(10)
+            .catch(0)
+            .parse(ack.commandWaitSeconds);
           state.ack(z.array(z.uuid()).parse(ack.acknowledged));
           // Rotate every 30 days, or immediately when an administrator requests it.
           if (
@@ -258,13 +266,19 @@ cli
 
           const commands = await request(
             base,
-            "/commands",
+            commandWait ? `/commands?wait=${commandWait}` : "/commands",
             undefined,
             identity.credential,
           );
-          for (const command of z.array(z.unknown()).max(10).parse(commands))
-            await worker.execute(command);
+          const receivedAt = Date.now();
+          const batch = z.array(z.unknown()).max(10).parse(commands);
+          for (const command of batch)
+            await worker.execute(command, receivedAt);
           failures = 0;
+          // Report command outcomes immediately. An empty long poll already
+          // paced the heartbeat without a separate idle polling loop.
+          if (commandWait && (batch.length || Date.now() - start >= 1000))
+            continue;
         } catch (error) {
           if (error instanceof ControlPlaneError && error.status === 400) {
             recoveryProtocol = false;

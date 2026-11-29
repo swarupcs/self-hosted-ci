@@ -26,7 +26,7 @@ export const requestSchema = z.discriminatedUnion("op", [
   z.strictObject({ op: z.literal("list") }),
   z.strictObject({ op: z.literal("doctor") }),
   z.strictObject({ op: z.literal("status") }),
-  z.strictObject({ op: z.literal("images") }),
+  z.strictObject({ op: z.literal("images"), refresh: z.boolean().optional() }),
   z.strictObject({ op: z.literal("policy") }),
   z.strictObject({ op: z.literal("apply-policy"), policy: policyEnvelope }),
   z.strictObject({

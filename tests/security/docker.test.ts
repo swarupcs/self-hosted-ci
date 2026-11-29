@@ -96,6 +96,23 @@ it("rejects approved image references with anonymous Docker volumes", async () =
   expect(images.every((image) => !image.verified)).toBe(true);
 });
 
+it("reuses advisory image reports and probes again after refresh or invalidation", async () => {
+  const docker = new Docker(config());
+  const inspect = vi.spyOn(docker, "approvedImage").mockResolvedValue(true);
+  const initial = await docker.images();
+  expect(initial.every(({ verified }) => verified)).toBe(true);
+  expect(await docker.images()).toEqual(initial);
+  expect(inspect).toHaveBeenCalledTimes(initial.length);
+  inspect.mockResolvedValue(false);
+  expect((await docker.images(true)).every(({ verified }) => !verified)).toBe(
+    true,
+  );
+  docker.invalidateImages();
+  inspect.mockResolvedValue(true);
+  expect(await docker.images()).toEqual(initial);
+  expect(inspect).toHaveBeenCalledTimes(initial.length * 3);
+});
+
 it("rejects starting a provisioned container after invalidation", async () => {
   const docker = new Docker(config());
   vi.spyOn(docker, "list").mockResolvedValue([

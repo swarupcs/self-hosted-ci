@@ -183,6 +183,26 @@ export const githubWebhookDeliveries = pgTable("github_webhook_deliveries", {
   receivedAt: tz("received_at").notNull().defaultNow(),
 });
 
+/** Coalesced, authenticated workflow_job wake-ups. GitHub REST supplies job authority. */
+export const githubJobHints = pgTable(
+  "github_job_hints",
+  {
+    jobId: int8("job_id").primaryKey(),
+    repoId: int8("repo_id").notNull(),
+    runId: int8("run_id").notNull(),
+    deliveryId: uuid("delivery_id").notNull(),
+    stage: integer("stage").notNull(),
+    receivedAt: tz("received_at").notNull().defaultNow(),
+    queuedWebhookAt: tz("queued_webhook_at"),
+    nextAttemptAt: tz("next_attempt_at").notNull().defaultNow(),
+    attempts: integer("attempts").notNull().default(0),
+  },
+  (t) => [
+    fkey(t.repoId, repositories.id),
+    index("github_job_hints_due").on(t.nextAttemptAt, t.jobId),
+  ],
+);
+
 export const githubSyncState = pgTable("github_sync_state", {
   key: text("key").primaryKey(),
   value: jsonb("value").notNull(),

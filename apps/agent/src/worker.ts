@@ -174,7 +174,7 @@ export class Worker {
       if (r.state === "running" && Date.now() > r.deadline)
         await this.cleanup(r.name);
   }
-  async execute(raw: unknown) {
+  async execute(raw: unknown, receivedAt = Date.now()) {
     const command = commandSchema.parse(raw);
     if (command.serverId !== this.serverId)
       throw new Error("Command belongs to another server");
@@ -214,7 +214,7 @@ export class Worker {
           this.state.finish(command.id, false);
         }
       } else {
-        await this.perform(command);
+        await this.perform(command, receivedAt);
         this.state.finish(command.id, true);
       }
       return;
@@ -224,7 +224,7 @@ export class Worker {
       .prepare("INSERT INTO commands VALUES(?,?,'accepted',?)")
       .run(command.id, fingerprint, Date.now());
     try {
-      await this.perform(command);
+      await this.perform(command, receivedAt);
       this.state.finish(command.id, true);
     } catch (error) {
       const p = command.payload;
@@ -241,7 +241,7 @@ export class Worker {
       );
     }
   }
-  async perform(command: Command) {
+  async perform(command: Command, receivedAt = Date.now()) {
     const p = command.payload;
     if (p.type === "PROVISION_RUNNER") {
       if (this.scheduling() !== "enabled")
@@ -292,6 +292,7 @@ export class Worker {
           p.diskGb,
           Date.now() + p.timeoutMinutes * 60000,
         );
+      const createStartedAt = Date.now();
       await this.broker.call({
         op: "create",
         name: p.name,
@@ -301,13 +302,23 @@ export class Worker {
         diskGb: p.diskGb,
         low: p.low,
       });
-      if (command.expiresAt <= Date.now())
+      const createdAt = Date.now();
+      if (command.expiresAt <= createdAt)
         throw new Error("Provisioning expired during creation");
       await this.broker.call({ op: "start", name: p.name, jit: p.jit });
       this.state.db
         .prepare("UPDATE runners SET state='running' WHERE name=?")
         .run(p.name);
-      this.state.event({ name: p.name, type: "runner.started" });
+      this.state.event({
+        name: p.name,
+        type: "runner.started",
+        detail: JSON.stringify({
+          receivedAt,
+          createStartedAt,
+          createdAt,
+          startedAt: Date.now(),
+        }),
+      });
     } else if (p.type === "UPDATE_CONFIGURATION") {
       if (this.state.runners().length)
         throw new Error("Drain runners before configuration changes");
@@ -382,7 +393,7 @@ export class Worker {
       }
     } else if (p.type === "RECONCILE") await this.reconcile();
     else if (p.type === "VERIFY_IMAGES")
-      await this.broker.call({ op: "images" });
+      await this.broker.call({ op: "images", refresh: true });
     else await this.broker.call({ op: "doctor" });
   }
 }

@@ -15,6 +15,15 @@ const exec = promisify(execFile);
 export class Docker {
   readonly host: string;
   readonly management: Management;
+  private imageReports = new Map<
+    string,
+    { checkedAt: number; verified: boolean }
+  >();
+  private verificationEpoch?: number;
+
+  invalidateImages() {
+    this.imageReports.clear();
+  }
   constructor(readonly c: Config) {
     this.management = new Management(c, architecture());
     this.host =
@@ -35,21 +44,35 @@ export class Docker {
     }
   }
   async doctor() {
-    const { runnerDns, verifiedAt, checkedAt } = runtimeAttestation(this.host);
+    let proof;
+    try {
+      proof = runtimeAttestation(this.host);
+    } catch (error) {
+      this.invalidateImages();
+      throw error;
+    }
+    const { runnerDns, verifiedAt, checkedAt } = proof;
+    if (this.verificationEpoch !== verifiedAt) {
+      this.invalidateImages();
+      this.verificationEpoch = verifiedAt;
+    }
     let info;
     try {
       info = JSON.parse(
         await this.command(["info", "--format", "{{json .}}"], 5000),
       );
     } catch {
+      this.invalidateImages();
       throw new RuntimeError("ROOTLESS_DOCKER_UNAVAILABLE");
     }
     if (
       !info.SecurityOptions?.some((s: string) => s.includes("rootless")) ||
       info.CgroupVersion !== "2" ||
       info.CgroupDriver !== "systemd"
-    )
+    ) {
+      this.invalidateImages();
       throw new RuntimeError("ROOTLESS_DOCKER_UNSUPPORTED");
+    }
     const disk = statfsSync(info.DockerRootDir);
     return {
       rootless: true,
@@ -114,6 +137,9 @@ export class Docker {
     if (!Object.values(this.c.profiles).some((p) => p.image === image))
       throw new Error("Image is not approved");
     await this.doctor();
+    this.invalidateImages();
+    if (await this.approvedImage(image).catch(() => false))
+      return { image, verified: true };
     await this.command(
       ["pull", "--platform", `linux/${architecture()}`, image],
       60000,
@@ -126,14 +152,21 @@ export class Docker {
     const row = await this.owned(name);
     return this.command(["logs", "--tail", String(tail), row.id], 5000);
   }
-  async images() {
+  async images(refresh = false) {
+    if (refresh) this.invalidateImages();
     const profiles = Object.values(this.c.profiles);
     return Promise.all(
       [...new Set(profiles.map((profile) => profile.image))].map(
-        async (image) => ({
-          image,
-          verified: await this.approvedImage(image).catch(() => false),
-        }),
+        async (image) => {
+          const cached = this.imageReports.get(image);
+          // Heartbeat observations are advisory. Admission still inspects
+          // the exact approved digest before creating every container.
+          if (cached && Date.now() - cached.checkedAt < 15000)
+            return { image, verified: cached.verified };
+          const verified = await this.approvedImage(image).catch(() => false);
+          this.imageReports.set(image, { checkedAt: Date.now(), verified });
+          return { image, verified };
+        },
       ),
     );
   }

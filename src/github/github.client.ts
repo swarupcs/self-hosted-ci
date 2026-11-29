@@ -18,6 +18,7 @@ export class GitHub {
   constructor(
     readonly c: Config,
     api?: Octokit,
+    rateLimitReserve = 100,
   ) {
     this.api =
       api ??
@@ -42,7 +43,10 @@ export class GitHub {
     });
     this.api.hook.after("request", (response) => {
       this.lastSuccess = Date.now();
-      if (Number(response.headers["x-ratelimit-remaining"] ?? 9999) < 100)
+      if (
+        Number(response.headers["x-ratelimit-remaining"] ?? 9999) <
+        rateLimitReserve
+      )
         this.blockedUntil =
           (Number(response.headers["x-ratelimit-reset"]) * 1000 ||
             Date.now() + 60_000) + 1000;

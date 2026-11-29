@@ -121,6 +121,8 @@ export const runnerInstances = pgTable(
       .on(t.jobId)
       .where(noneOf(t.state, releasedRunnerStates)),
     index("active_server_runners").on(t.serverId, t.state),
+    index("runner_actual_job").on(t.actualJobId),
+    index("runner_requested_job").on(t.jobId),
   ],
 );
 
@@ -149,7 +151,10 @@ export const runnerLifecycleEvents = pgTable(
     state: text("state").notNull(),
     createdAt: createdAt(),
   },
-  (t) => [fkey(t.runnerName, runnerInstances.name)],
+  (t) => [
+    fkey(t.runnerName, runnerInstances.name),
+    index("runner_lifecycle_timing").on(t.runnerName, t.state, t.createdAt),
+  ],
 );
 
 export const runnerLogChunks = pgTable(

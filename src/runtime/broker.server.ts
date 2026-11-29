@@ -50,6 +50,7 @@ export async function serveBroker(c: Config) {
               if ((await docker.list()).length)
                 throw new Error("Drain containers before policy changes");
               value = docker.management.apply(r.policy);
+              docker.invalidateImages();
               break;
             case "preload":
               value = await docker.preload(r.image);
@@ -61,7 +62,7 @@ export async function serveBroker(c: Config) {
               value = await docker.doctor();
               break;
             case "images":
-              value = await docker.images();
+              value = await docker.images(r.refresh);
               break;
             case "list":
               value = await docker.list();

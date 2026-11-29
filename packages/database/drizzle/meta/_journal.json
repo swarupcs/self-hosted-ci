@@ -15,6 +15,20 @@
       "when": 1795886282924,
       "tag": "0001_two_step_sign_in",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1795939739484,
+      "tag": "0002_github_job_hints",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1795939926752,
+      "tag": "0003_runner_timing_indexes",
+      "breakpoints": true
     }
   ]
 }

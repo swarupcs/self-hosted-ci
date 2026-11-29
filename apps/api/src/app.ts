@@ -33,6 +33,8 @@ import { cipher, hash, token } from "./crypto.js";
 import { envSchema } from "./config.js";
 import { readSettings, workerHealth, type Scheduler } from "./scheduler.js";
 import type { GitHubSync } from "./github.js";
+import { QueueSignals, notifyQueue } from "./queue-signals.js";
+import { recordJobHint } from "./github-hints.js";
 import { audit, claimCommands, enqueue } from "./queue.js";
 import { operations } from "./operations.js";
 import { actions } from "./actions.js";
@@ -51,6 +53,36 @@ import {
 } from "./worker-rollout.js";
 import { openapi } from "./openapi.js";
 import "./types.js";
+
+const runnerTiming = z.strictObject({
+  receivedAt: z.number().int().positive(),
+  createStartedAt: z.number().int().positive(),
+  createdAt: z.number().int().positive(),
+  startedAt: z.number().int().positive(),
+});
+function provisioningTiming(detail: string) {
+  try {
+    const { receivedAt, createStartedAt, createdAt, startedAt } =
+      runnerTiming.parse(JSON.parse(detail));
+    const now = Date.now();
+    if (
+      receivedAt <= createStartedAt &&
+      createStartedAt <= createdAt &&
+      createdAt <= startedAt &&
+      receivedAt >= now - 3600000 &&
+      startedAt <= now + 60000
+    )
+      return [
+        ["command_received", new Date(receivedAt)],
+        ["container_creating", new Date(createStartedAt)],
+        ["container_created", new Date(createdAt)],
+        ["container_started", new Date(startedAt)],
+      ] as const;
+  } catch {
+    /* Older agents omit timings. */
+  }
+  return [];
+}
 
 interface ListQuery {
   from: string;
@@ -181,6 +213,7 @@ export function createApp(
   input: z.input<typeof envSchema>,
   scheduler?: Scheduler,
   sync?: GitHubSync,
+  signals?: QueueSignals,
 ): express.Express {
   const env = envSchema.parse(input);
   const app = express(),
@@ -250,33 +283,29 @@ export function createApp(
       }
       const id = z.uuid().parse(req.get("x-github-delivery")),
         event = z.string().max(100).parse(req.get("x-github-event"));
-      await transaction(db, async (_c, tx) => {
+      await transaction(db, async (c, tx) => {
         // Deliveries are deduplicated by GitHub's delivery ID.
         const inserted = await tx
           .insert(schema.githubWebhookDeliveries)
           .values({ id, event })
           .onConflictDoNothing()
           .returning({ id: schema.githubWebhookDeliveries.id });
-        // Webhooks only accelerate polling; GitHub state is always re-read through the API.
-        if (inserted.length) {
-          if (
-            [
-              "installation",
-              "installation_repositories",
-              "repository",
-            ].includes(event)
+        if (!inserted.length) return;
+        if (
+          event === "workflow_job" &&
+          env.EVENT_DRIVEN_QUEUE &&
+          sync?.github.c?.github
+        ) {
+          await recordJobHint(c, req.body, id, sync.github.c.github);
+        } else if (
+          ["installation", "installation_repositories", "repository"].includes(
+            event,
           )
-            await tx
-              .delete(schema.githubSyncState)
-              .where(eq(schema.githubSyncState.key, "discovery"));
-          await tx.update(schema.repositories).set({ nextPollAt: sql`now()` });
+        ) {
           await tx
-            .insert(schema.schedulerState)
-            .values({ key: "github-sync-requested", value: true })
-            .onConflictDoUpdate({
-              target: schema.schedulerState.key,
-              set: { value: true, updatedAt: sql`now()` },
-            });
+            .delete(schema.githubSyncState)
+            .where(eq(schema.githubSyncState.key, "discovery"));
+          if (env.EVENT_DRIVEN_QUEUE) await notifyQueue(c, "github");
         }
       });
       res.sendStatus(202);
@@ -381,6 +410,12 @@ export function createApp(
     const data = heartbeatSchema.parse(req.body),
       s = res.locals.server;
     const ack = await transaction(db, async (c) => {
+      const previous = (
+        await c.query(
+          "SELECT capabilities,heartbeat_at,agent_state FROM servers WHERE id=$1 FOR UPDATE",
+          [s.id],
+        )
+      ).rows[0];
       await c.query(
         "UPDATE servers SET heartbeat_at=now(),capabilities=$2,agent_state=$3 WHERE id=$1",
         [
@@ -461,12 +496,40 @@ export function createApp(
             "UPDATE runner_instances SET state=$3,started_at=CASE WHEN $3='online' THEN coalesce(started_at,now()) ELSE started_at END,updated_at=now() WHERE name=$1 AND server_id=$2 AND state NOT IN ('destroyed','failed','cleanup_pending') AND ($3!='online' OR state NOT IN ('terminating','orphaned'))",
             [e.name, s.id, state],
           );
-          if (changed.rowCount)
+          if (changed.rowCount) {
             await c.query(
               "INSERT INTO runner_lifecycle_events(runner_name,state) VALUES($1,$2)",
               [e.name, state],
             );
+            if (e.type === "runner.started") {
+              for (const [stage, at] of provisioningTiming(e.detail))
+                await c.query(
+                  "INSERT INTO runner_lifecycle_events(runner_name,state,created_at) VALUES($1,$2,$3)",
+                  [e.name, stage, at],
+                );
+            }
+          }
         }
+      }
+      const nowReady =
+        data.capabilities.verified &&
+        !data.capabilities.pressure &&
+        data.agent?.scheduling !== "paused" &&
+        data.agent?.scheduling !== "draining";
+      if (
+        env.EVENT_DRIVEN_QUEUE &&
+        (data.events.some((event) => event.type === "runner.destroyed") ||
+          (nowReady &&
+            previous &&
+            (previous.capabilities?.pressure ||
+              previous.agent_state?.scheduling === "paused" ||
+              previous.agent_state?.scheduling === "draining" ||
+              workerHealth(
+                { ...previous, credential_expires_at: s.credential_expires_at },
+                env.AGENT_OFFLINE_THRESHOLD_SECONDS,
+              ).issues.length)))
+      ) {
+        await notifyQueue(c, "scheduler");
       }
       return acknowledged;
     });
@@ -477,6 +540,10 @@ export function createApp(
       runtimeRecoverySupported: true,
       workerUpgradeSupported: true,
       workerRollbackSupported: true,
+      commandWaitSeconds:
+        env.EVENT_DRIVEN_QUEUE && signals?.connected
+          ? env.AGENT_COMMAND_WAIT_SECONDS
+          : 0,
     });
   });
   agent.get("/upgrades/:releaseId/restore", async (req, res) => {
@@ -595,32 +662,68 @@ export function createApp(
       await file.close();
     }
   });
-  agent.get("/commands", async (_req, res) => {
+  agent.get("/commands", async (req, res) => {
     const s = res.locals.server;
-    const rows = await transaction(db, async (c) => {
-      const settings = readSettings(
-        (
+    const wait = z.coerce
+      .number()
+      .int()
+      .min(0)
+      .max(10)
+      .default(0)
+      .parse(req.query.wait);
+    const claim = () =>
+      transaction(db, async (c) => {
+        const settings = readSettings(
+          (
+            await c.query(
+              "SELECT value FROM system_settings WHERE key='scheduler' FOR SHARE",
+            )
+          ).rows[0]?.value,
+        );
+        const worker = (
           await c.query(
-            "SELECT value FROM system_settings WHERE key='scheduler' FOR SHARE",
+            `SELECT id,generation,state,heartbeat_at,credential_expires_at,capabilities,agent_state FROM servers
+           WHERE id=$1 AND credential_expires_at>now() AND (credential_hash=$2 OR
+             id IN (SELECT server_id FROM server_credentials WHERE token_hash=$2 AND expires_at>now())) FOR UPDATE`,
+            [s.id, hash(req.get("authorization")!.slice(7))],
           )
-        ).rows[0]?.value,
-      );
-      const worker = (
-        await c.query(
-          "SELECT id,generation,state,heartbeat_at,credential_expires_at,capabilities,agent_state FROM servers WHERE id=$1 FOR UPDATE",
-          [s.id],
-        )
-      ).rows[0];
-      if (!worker || ["revoked", "decommissioned"].includes(worker.state))
-        return [];
-      const gate = worker.agent_state?.scheduling;
-      const allowProvision =
-        !settings.paused &&
-        (gate === undefined || gate === "enabled") &&
-        workerHealth(worker, env.AGENT_OFFLINE_THRESHOLD_SECONDS).issues
-          .length === 0;
-      return claimCommands(c, worker, allowProvision);
-    });
+        ).rows[0];
+        if (!worker || ["revoked", "decommissioned"].includes(worker.state))
+          return [];
+        const gate = worker.agent_state?.scheduling;
+        const allowProvision =
+          !settings.paused &&
+          (gate === undefined || gate === "enabled") &&
+          workerHealth(worker, env.AGENT_OFFLINE_THRESHOLD_SECONDS).issues
+            .length === 0;
+        return claimCommands(c, worker, allowProvision);
+      });
+    const abort = new AbortController();
+    const close = () => abort.abort();
+    res.once("close", close);
+    let rows;
+    try {
+      let remaining = Math.min(wait, env.AGENT_COMMAND_WAIT_SECONDS) * 1000;
+      const deadline = Date.now() + remaining;
+      while (true) {
+        const waiter =
+          remaining && env.EVENT_DRIVEN_QUEUE
+            ? signals?.wait(s.id, remaining, abort.signal)
+            : undefined;
+        try {
+          rows = await claim();
+          if (rows.length || !waiter || abort.signal.aborted) break;
+          await waiter.done;
+          remaining = Math.max(0, deadline - Date.now());
+        } finally {
+          waiter?.cancel();
+        }
+        if (abort.signal.aborted) return;
+      }
+    } finally {
+      res.off("close", close);
+    }
+    if (abort.signal.aborted) return;
     res.json(
       rows.map((r) => ({
         version: 1,

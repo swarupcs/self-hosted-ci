@@ -3,6 +3,7 @@ import type { PoolClient } from "pg";
 import { and, eq, sql } from "drizzle-orm";
 import { ormFor, schema } from "@self-hosted-ci/database";
 import { commandPayload } from "@self-hosted-ci/shared";
+import { notifyQueue } from "./queue-signals.js";
 import type { cipher } from "./crypto.js";
 export async function enqueue(
   c: PoolClient,
@@ -26,6 +27,7 @@ export async function enqueue(
       payload: crypt.seal(parsed),
       expiresAt: sql`now() + interval '5 minutes'`,
     });
+  await notifyQueue(c, `worker:${serverId}`);
   return id;
 }
 export async function audit(

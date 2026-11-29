@@ -1,6 +1,6 @@
 # GitHub App setup
 
-Create a private App owned by your personal account. Disable webhooks. Grant repository **Metadata: read**, **Actions: read**, and **Administration: read and write**. Contents, Secrets, Deployments, Pull requests and Workflows permissions are unnecessary for the manager.
+Create a private App owned by your personal account. The standalone manager uses REST polling. For the distributed API, enable signed workflow job webhooks as described in [Queue latency and rollout](queue-latency.md). Grant repository **Metadata: read**, **Actions: read**, and **Administration: read and write**. Contents, Secrets, Deployments, Pull requests and Workflows permissions are unnecessary for the standalone manager.
 
 Administration write is required by repository JIT registration and is broad. Start with selected private test repositories. Record App ID and installation ID. Keep the PEM outside the checkout; installation gives it mode 0400 owned by ci-manager. Never commit or deliver it to jobs.
 
