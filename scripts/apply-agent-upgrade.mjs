@@ -25,6 +25,7 @@ const state = "/opt/.self-hosted-ci-upgrade";
 const config = "/etc/self-hosted-ci";
 const journal = join(state, "transaction.json");
 const previous = join(state, "previous");
+const retained = join(state, "retained");
 const attempt = join(state, "last-attempt.json");
 const marker = join(config, "worker-release.json");
 const agentDirectory = "/var/lib/self-hosted-ci-agent";
@@ -222,11 +223,18 @@ async function rollback() {
   const pending = JSON.parse(await readFile(journal, "utf8"));
   if (pending.completed) {
     await save(marker, pending.completed, 0o644);
+    await rm(retained, { recursive: true, force: true });
     await unlink(journal);
     return;
   }
   stopServices();
   if ((await lstat(install)).ino !== pending.installInode) await exchange();
+  if (
+    (await exists(previous)) &&
+    (await lstat(previous)).ino === pending.candidateInode
+  )
+    await rm(previous, { recursive: true, force: true });
+  if (await exists(retained)) await rename(retained, previous);
   await configure(install);
   if (pending.installed) await save(marker, pending.installed, 0o644);
   else await rm(marker, { force: true });
@@ -306,12 +314,18 @@ async function apply() {
     await authorise(raw.commandId, document.id);
     idle();
     const timerActive = active(timer);
-    await rm(previous, { recursive: true, force: true });
+    // Until health checks commit the exchange, retain the earlier good tree too.
+    if (await exists(previous)) {
+      if (await exists(retained))
+        await rm(previous, { recursive: true, force: true });
+      else await rename(previous, retained);
+    }
     await rename(candidate, previous);
     const transaction = {
       installed,
       timerActive,
       installInode: (await lstat(install)).ino,
+      candidateInode: (await lstat(previous)).ino,
     };
     await save(attempt, raw.commandId);
     await save(journal, transaction);
@@ -333,6 +347,7 @@ async function apply() {
         await authorise(raw.commandId, document.id, "running");
         await save(journal, { ...transaction, completed: next });
         await save(marker, next, 0o644);
+        await rm(retained, { recursive: true, force: true });
         await unlink(journal);
         console.log("Worker upgrade completed", document.id);
         return;
