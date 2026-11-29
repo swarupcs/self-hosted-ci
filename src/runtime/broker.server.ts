@@ -2,6 +2,7 @@ import { createServer } from "node:http";
 import { chmodSync, existsSync, statSync } from "node:fs";
 import { dirname } from "node:path";
 import { requestSchema } from "./broker.schema.js";
+import { RuntimeError, withRuntimeAdmission } from "./readiness.js";
 import { Docker } from "./docker.adapter.js";
 import type { Config } from "../config/config.schema.js";
 export async function serveBroker(c: Config) {
@@ -11,7 +12,6 @@ export async function serveBroker(c: Config) {
       "Broker socket requires a private, non-group-writable directory",
     );
   const docker = new Docker(c);
-  await docker.doctor();
   if (existsSync(c.runtime.socket))
     throw new Error(
       "Broker socket exists; systemd must remove stale runtime directory",
@@ -40,6 +40,9 @@ export async function serveBroker(c: Config) {
           );
           let value: unknown;
           switch (r.op) {
+            case "status":
+              value = true;
+              break;
             case "policy":
               value = docker.management.current();
               break;
@@ -64,20 +67,21 @@ export async function serveBroker(c: Config) {
               value = await docker.list();
               break;
             case "create":
-              value = await docker.create(r);
+              value = await withRuntimeAdmission(() => docker.create(r));
               break;
             case "start":
-              await docker.start(r.name, r.jit);
+              await withRuntimeAdmission(() => docker.start(r.name, r.jit));
               break;
             case "remove":
               await docker.remove(r.name);
           }
           res.setHeader("content-type", "application/json");
           res.end(JSON.stringify({ ok: true, value: value ?? null }));
-        } catch {
+        } catch (error) {
           res.writeHead(400, { "content-type": "application/json" }).end(
             JSON.stringify({
               ok: false,
+              ...(error instanceof RuntimeError ? { code: error.code } : {}),
               error:
                 "Runtime operation rejected; check policy and runtime verification",
             }),

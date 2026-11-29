@@ -284,16 +284,18 @@ describe.skipIf(!url)(
       });
       const server = { id: serverId, generation: 1, state: "active" };
       const batches = await Promise.all(
-        [1, 2, 3].map(() => transaction(db, (c) => claimCommands(c, server))),
+        [1, 2, 3].map(() =>
+          transaction(db, (c) => claimCommands(c, server, true)),
+        ),
       );
       const ids = batches.flat().map((r) => r.id);
       expect(new Set(ids).size).toBe(ids.length);
       expect(ids).toHaveLength(15);
       expect(batches.flat().every((r) => r.generation === 1)).toBe(true);
       // Redelivery is rate limited, so an immediate poll returns nothing.
-      expect(await transaction(db, (c) => claimCommands(c, server))).toEqual(
-        [],
-      );
+      expect(
+        await transaction(db, (c) => claimCommands(c, server, true)),
+      ).toEqual([]);
       const stale = await db.orm
         .select({ state: schema.agentCommands.state })
         .from(schema.agentCommands)

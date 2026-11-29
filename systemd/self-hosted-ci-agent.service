@@ -1,6 +1,5 @@
 [Unit]
 Description=Self-Hosted CI outbound worker agent
-Requires=self-hosted-ci-runtime.service
 After=network-online.target self-hosted-ci-runtime.service
 Conflicts=self-hosted-ci.service
 StartLimitIntervalSec=300

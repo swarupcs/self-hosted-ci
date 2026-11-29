@@ -23,7 +23,7 @@ import {
 import { databaseRateLimit, verifyWebhook } from "./auth.js";
 import { cipher, hash, token } from "./crypto.js";
 import { envSchema } from "./config.js";
-import type { Scheduler } from "./scheduler.js";
+import { readSettings, workerHealth, type Scheduler } from "./scheduler.js";
 import type { GitHubSync } from "./github.js";
 import { audit, claimCommands, enqueue } from "./queue.js";
 import { operations } from "./operations.js";
@@ -450,11 +450,35 @@ export function createApp(
       acknowledged: ack,
       generation: s.generation,
       rotate: !!s.rotation_requested,
+      runtimeRecoverySupported: true,
     });
   });
   agent.get("/commands", async (_req, res) => {
     const s = res.locals.server;
-    const rows = await transaction(db, (c) => claimCommands(c, s));
+    const rows = await transaction(db, async (c) => {
+      const settings = readSettings(
+        (
+          await c.query(
+            "SELECT value FROM system_settings WHERE key='scheduler' FOR SHARE",
+          )
+        ).rows[0]?.value,
+      );
+      const worker = (
+        await c.query(
+          "SELECT id,generation,state,heartbeat_at,credential_expires_at,capabilities,agent_state FROM servers WHERE id=$1 FOR UPDATE",
+          [s.id],
+        )
+      ).rows[0];
+      if (!worker || ["revoked", "decommissioned"].includes(worker.state))
+        return [];
+      const gate = worker.agent_state?.scheduling;
+      const allowProvision =
+        !settings.paused &&
+        (gate === undefined || gate === "enabled") &&
+        workerHealth(worker, env.AGENT_OFFLINE_THRESHOLD_SECONDS).issues
+          .length === 0;
+      return claimCommands(c, worker, allowProvision);
+    });
     res.json(
       rows.map((r) => ({
         version: 1,

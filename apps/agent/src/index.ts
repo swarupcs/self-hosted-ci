@@ -3,6 +3,7 @@ import { Command } from "commander";
 import { z } from "zod";
 import pino from "pino";
 import { loadConfig } from "@self-hosted-ci/engine/config/config.loader";
+import { RuntimeError } from "@self-hosted-ci/engine/runtime/readiness";
 import { Broker } from "@self-hosted-ci/engine/runtime/broker.client";
 import { managerLock } from "@self-hosted-ci/engine/utils/lock";
 import { AgentState } from "./state.js";
@@ -28,6 +29,12 @@ function url(value: string) {
     throw new Error("Use an API origin without credentials or path");
   return u.origin;
 }
+class ControlPlaneError extends Error {
+  constructor(readonly status: number) {
+    super("Control plane rejected the request");
+  }
+}
+
 async function request(
   base: string,
   path: string,
@@ -44,8 +51,7 @@ async function request(
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     signal: AbortSignal.timeout(30000),
   });
-  if (!response.ok)
-    throw new Error(`Agent request rejected (${response.status})`);
+  if (!response.ok) throw new ControlPlaneError(response.status);
   return (await response.json()) as any;
 }
 function save(path: string, value: unknown) {
@@ -133,6 +139,8 @@ cli
           enforcing = false;
         });
     }, 5000);
+    let lastReconciliationCode: string | undefined;
+    let recoveryProtocol = false;
     try {
       while (!stopping) {
         const start = Date.now();
@@ -148,19 +156,34 @@ cli
           ...disk,
           rotatedAt: disk.rotatedAt ?? st.mtimeMs,
         });
+        let reconciled = false;
         try {
           await worker.reconcile();
-        } catch {
-          log.error("Local runner reconciliation failed");
+          reconciled = true;
+          lastReconciliationCode = undefined;
+        } catch (error) {
+          const code =
+            error instanceof RuntimeError
+              ? error.code
+              : "AGENT_RECONCILIATION_FAILED";
+          if (code !== lastReconciliationCode)
+            log.warn(
+              { component: "agent", operation: "reconcile", code },
+              "Local runner reconciliation deferred",
+            );
+          lastReconciliationCode = code;
         }
         try {
-          const capabilities = await worker.capabilities();
+          const { runtimeStatus, ...capabilities } =
+            await worker.capabilities(reconciled);
           const ack = await request(
             base,
             "/heartbeat",
             {
               version: 1,
-              capabilities,
+              capabilities: recoveryProtocol
+                ? { ...capabilities, runtimeStatus }
+                : capabilities,
               events: state.events(),
               runners: state
                 .runners()
@@ -169,6 +192,7 @@ cli
             },
             identity.credential,
           );
+          recoveryProtocol = ack.runtimeRecoverySupported === true;
           state.ack(z.array(z.uuid()).parse(ack.acknowledged));
           // Rotate every 30 days, or immediately when an administrator requests it.
           if (
@@ -204,11 +228,19 @@ cli
           for (const command of z.array(z.unknown()).max(10).parse(commands))
             await worker.execute(command);
           failures = 0;
-        } catch {
+        } catch (error) {
+          if (error instanceof ControlPlaneError && error.status === 400)
+            recoveryProtocol = false;
           failures++;
-          log.warn(
-            "Control plane unavailable or command rejected; existing runners remain locally bounded",
-          );
+          if (failures === 1)
+            log.warn(
+              {
+                component: "agent",
+                operation: "heartbeat-or-command",
+                code: "CONTROL_PLANE_UNAVAILABLE_OR_REJECTED",
+              },
+              "Control plane unavailable or command rejected; existing runners remain locally bounded",
+            );
         }
         // Local enforcement continues every five seconds even during network backoff.
         const delay =

@@ -2,8 +2,12 @@
 set -euo pipefail
 [[ $EUID == 0 ]] || exit 1
 : "${PROBE_IMAGE:?Set an approved node runner image with @sha256 digest}"
-[[ "$PROBE_IMAGE" =~ @sha256:[a-f0-9]{64}$ ]] || exit 1
-rm -f /etc/self-hosted-ci/runtime-verified.json
+[[ "$PROBE_IMAGE" =~ ^[a-z0-9./:_-]+@sha256:[a-f0-9]{64}$ ]] || exit 1
+config=/etc/self-hosted-ci
+# shellcheck source=scripts/runtime-lock.sh
+source "$(dirname "$0")/runtime-lock.sh"
+runtime_lock "$config"
+rm -f "$config/runtime-verified.json"
 uid=$(id -u ci-runtime)
 systemctl start "user@${uid}.service"
 dhost="unix:///run/user/$uid/docker.sock"
@@ -18,7 +22,11 @@ done
 info=$(docker_ci info --format '{{json .}}')
 jq -e '.CgroupVersion == "2" and .CgroupDriver == "systemd" and any(.SecurityOptions[]; contains("rootless"))' <<< "$info" >/dev/null
 bash "$(dirname "$0")/check-registry.sh" ghcr.io
+bash "$(dirname "$0")/setup-security.sh" --check-rendered
 network_snapshot=$(bash "$(dirname "$0")/check-network.sh" --snapshot)
+firewall=$(jq -er '.networkInputs.firewall' <<<"$network_snapshot")
+[[ -f "$config/applied-firewall.sha256" && "$firewall" == "$(cat "$config/applied-firewall.sha256")" ]] ||
+  { echo 'SECURITY_FIREWALL_DOES_NOT_MATCH_APPLIED_POLICY' >&2; exit 1; }
 dns_json=$(jq -ce '.runnerDns | select(type == "array" and length > 0)' /etc/self-hosted-ci/network-dns.json)
 dns_lines=$(jq -r '.[]' <<< "$dns_json")
 dns_args=(--dns-search .)
@@ -94,12 +102,14 @@ done
   echo 'Network policy changed during verification; retry.' >&2
   exit 1
 }
-RUNNER_DNS="$dns_json" NETWORK_SNAPSHOT="$network_snapshot" BOOT_ID=$(cat /proc/sys/kernel/random/boot_id) DOCKER_HOST_VALUE="$dhost" python3 - <<'PY'
-import json,os,pathlib
-p=pathlib.Path('/etc/self-hosted-ci/runtime-verified.json')
-pending=p.with_suffix('.tmp')
-pending.write_text(json.dumps(dict(bootId=os.environ['BOOT_ID'],dockerHost=os.environ['DOCKER_HOST_VALUE'],enforcement=True,network=True,runnerDns=json.loads(os.environ['RUNNER_DNS']),**json.loads(os.environ['NETWORK_SNAPSHOT']))))
-pending.chmod(0o644)
-pending.replace(p)
+RUNNER_DNS="$dns_json" NETWORK_SNAPSHOT="$network_snapshot" BOOT_ID=$(cat /proc/sys/kernel/random/boot_id) DOCKER_HOST_VALUE="$dhost" python3 - <<'PY' | runtime_atomic_write "$config/runtime-verified.json"
+import json, os, time
+now = int(time.time())
+print(json.dumps(dict(
+    version=2, verifiedAt=now, checkedAt=now, bootId=os.environ['BOOT_ID'],
+    dockerHost=os.environ['DOCKER_HOST_VALUE'], enforcement=True, network=True,
+    runnerDns=json.loads(os.environ['RUNNER_DNS']),
+    **json.loads(os.environ['NETWORK_SNAPSHOT']),
+)))
 PY
 echo 'Runtime resource and network verification passed'

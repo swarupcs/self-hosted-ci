@@ -4,5 +4,6 @@ After=self-hosted-ci-network.service
 
 [Service]
 Type=oneshot
-ExecStart=/bin/bash /opt/self-hosted-ci/scripts/check-network.sh
-TimeoutStartSec=15
+EnvironmentFile=/etc/self-hosted-ci/runtime.env
+ExecStart=/bin/bash /opt/self-hosted-ci/scripts/network-recovery.sh
+TimeoutStartSec=300

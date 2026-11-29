@@ -75,7 +75,7 @@ export class AgentState {
       .onConflictDoUpdate({ target: schema.metadata.key, set: { value } })
       .run();
   }
-  finish(id: string, ok: boolean) {
+  finish(id: string, ok: boolean, failure?: string) {
     this.db.transaction(() => {
       // Only an accepted command can finish, exactly once.
       const changed = this.orm
@@ -94,7 +94,8 @@ export class AgentState {
           type: ok ? "command.completed" : "command.failed",
           detail: ok
             ? ""
-            : "Local operation rejected or recovered; run diagnostics",
+            : (failure ??
+              "Local operation rejected or recovered; run diagnostics"),
         });
     })();
   }

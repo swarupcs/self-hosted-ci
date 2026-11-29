@@ -8,8 +8,7 @@ ConditionPathExists=/etc/self-hosted-ci/runtime.env
 [Service]
 Type=oneshot
 EnvironmentFile=/etc/self-hosted-ci/runtime.env
-ExecStart=/bin/bash /opt/self-hosted-ci/scripts/setup-security.sh
-ExecStart=/bin/bash /opt/self-hosted-ci/scripts/verify-runtime.sh
+ExecStart=/bin/bash /opt/self-hosted-ci/scripts/network-recovery.sh --initialize
 RemainAfterExit=true
 TimeoutStartSec=300
 

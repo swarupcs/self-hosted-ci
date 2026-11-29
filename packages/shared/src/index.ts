@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { policyEnvelope } from "@self-hosted-ci/engine/runtime/management.schema";
+import { runtimeErrorCode } from "@self-hosted-ci/engine/runtime/readiness";
 import { releaseEnvelope } from "@self-hosted-ci/engine/security/releases";
 export const architecture = z.enum(["amd64", "arm64"]);
 export const runnerName = z
@@ -84,6 +85,38 @@ export const runtimeVerificationFailureSchema = z.strictObject({
   changedInputs: z.array(networkInput).max(4),
   unreadableInputs: z.array(networkInput).max(4),
 });
+const epoch = z.number().int().positive().max(4102444800);
+export const recoveryStatusSchema = z.strictObject({
+  phase: z.enum(["recovering", "backoff", "exhausted", "recovered"]),
+  code: z.enum([
+    "VERIFIED",
+    "NETWORK_FINGERPRINT_CHANGED",
+    "NETWORK_FINGERPRINT_FAILED",
+    "VERIFICATION_RECORD_MISSING",
+    "VERIFICATION_RECORD_INVALID",
+    "VERIFICATION_SCHEMA_UNSUPPORTED",
+    "VERIFICATION_RECORD_EXPIRED",
+    "ISOLATION_QUARANTINE_FAILED",
+    "RUNNER_CONTAINMENT_FAILED",
+    "ROOTLESS_DOCKER_UNAVAILABLE",
+    "SECURITY_POLICY_FAILED",
+    "SECURITY_VERIFICATION_FAILED",
+  ]),
+  attempt: z.number().int().min(1).max(5),
+  lastAttemptAt: epoch,
+  nextAttemptAt: epoch.nullable(),
+  lastVerifiedAt: epoch.nullable(),
+  lastCheckedAt: epoch.nullable(),
+});
+const runtimeStatusSchema = z.strictObject({
+  brokerResponsive: z.boolean(),
+  issue: z
+    .union([runtimeErrorCode, z.literal("AGENT_RECONCILIATION_FAILED")])
+    .optional(),
+  verifiedAt: epoch.optional(),
+  checkedAt: epoch.optional(),
+  recovery: recoveryStatusSchema.optional(),
+});
 export const capabilitiesSchema = z.strictObject({
   architecture,
   cpu: z.number().positive().max(1024),
@@ -97,6 +130,7 @@ export const capabilitiesSchema = z.strictObject({
   cgroupV2: z.boolean(),
   verified: z.boolean(),
   runtimeVerificationFailure: runtimeVerificationFailureSchema.optional(),
+  runtimeStatus: runtimeStatusSchema.optional(),
   system: z
     .strictObject({
       os: z.string().max(200),

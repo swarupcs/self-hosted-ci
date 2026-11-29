@@ -1,16 +1,19 @@
 [Unit]
 Description=Self-Hosted CI restricted runtime broker
-Requires=self-hosted-ci-network.service
+Wants=self-hosted-ci-network.service
 After=self-hosted-ci-network.service
 StartLimitIntervalSec=300
-StartLimitBurst=10
+StartLimitBurst=4
 
 [Service]
+Type=exec
 User=ci-runtime
 Group=ci-broker
 Environment=PATH=/opt/self-hosted-ci-tools/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 Environment=CONFIG_PATH=/etc/self-hosted-ci/config.yaml
 ExecStart=/usr/bin/env node /opt/self-hosted-ci/dist/cli.js runtime
+ExecStartPost=/usr/bin/env node /opt/self-hosted-ci/dist/cli.js runtime-ready
+TimeoutStartSec=30
 Restart=on-failure
 RestartSec=15
 RuntimeDirectory=self-hosted-ci-runtime

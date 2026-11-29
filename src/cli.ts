@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+import { setTimeout as delay } from "node:timers/promises";
+import { RuntimeError } from "./runtime/readiness.js";
 import { Command } from "commander";
 import { resolve, dirname, join } from "node:path";
 import {
@@ -148,6 +150,26 @@ program
   .description("Run the restricted runtime broker")
   .action(async () => {
     await serveBroker(loadConfig(program.opts().config));
+  });
+program
+  .command("runtime-ready")
+  .description("Wait for the restricted broker socket to answer")
+  .action(async () => {
+    const broker = new Broker(loadConfig(program.opts().config).runtime.socket);
+    const deadline = Date.now() + 10000;
+    while (Date.now() < deadline) {
+      try {
+        if ((await broker.call({ op: "status" }, 1000)) === true) return;
+      } catch (error) {
+        if (
+          error instanceof RuntimeError &&
+          error.code !== "RUNTIME_BROKER_UNAVAILABLE"
+        )
+          throw error;
+      }
+      await delay(250);
+    }
+    throw new RuntimeError("RUNTIME_BROKER_UNAVAILABLE");
   });
 command("start", "Run the manager", async ({ c, store, path, broker }) => {
   const unlock = managerLock(path + ".lock");
@@ -507,7 +529,7 @@ program
     });
   });
 program.parseAsync().catch((error: unknown) => {
-  if (error instanceof ConfigError) {
+  if (error instanceof RuntimeError || error instanceof ConfigError) {
     console.error(error.message);
     process.exitCode = 1;
     return;
