@@ -4,8 +4,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 
-const python = spawnSync("python3", ["--version"]).status === 0;
-describe.skipIf(!python)("native archive extraction", () => {
+// The worker installer uses Linux filesystem semantics, including symlink creation.
+const supported =
+  process.platform === "linux" &&
+  spawnSync("python3", ["--version"]).status === 0;
+describe.skipIf(!supported)("native archive extraction", () => {
   function extract(type: string, name: string, target = "") {
     const temp = mkdtempSync(join(tmpdir(), "worker-archive-"));
     try {
@@ -30,7 +33,7 @@ with tarfile.open(file, 'w:gz') as archive:
         type,
         target,
       ]);
-      expect(make.status).toBe(0);
+      expect(make.status, make.stderr.toString()).toBe(0);
       const result = spawnSync("python3", [
         "scripts/extract-worker-release.py",
         archive,
@@ -38,14 +41,15 @@ with tarfile.open(file, 'w:gz') as archive:
       ]);
       if (!result.status && name.startsWith("node_modules/"))
         expect(readFileSync(join(output, name), "utf8")).toBe("ok");
-      return result.status;
+      return result;
     } finally {
       rmSync(temp, { recursive: true, force: true });
     }
   }
 
   it("allows a relative dependency symlink inside the package", () => {
-    expect(extract("2", "node_modules/dependency", "../dist/cli.js")).toBe(0);
+    const result = extract("2", "node_modules/dependency", "../dist/cli.js");
+    expect(result.status, result.stderr.toString()).toBe(0);
   });
 
   it.each([
@@ -56,6 +60,6 @@ with tarfile.open(file, 'w:gz') as archive:
     ["2", "node_modules/dependency", "../../escape"],
     ["2", "scripts/link", "../dist/cli.js"],
   ])("rejects unsafe member %s %s", (type, name, target) => {
-    expect(extract(type, name, target)).not.toBe(0);
+    expect(extract(type, name, target).status).toBe(1);
   });
 });
