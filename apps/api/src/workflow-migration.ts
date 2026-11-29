@@ -13,6 +13,7 @@ type Selection = {
   instance: string;
   profile: string;
   catalogCommit?: string;
+  driftRepair?: boolean;
 };
 
 function replaceValue(
@@ -155,7 +156,10 @@ export async function reviseReusableWorkflow(
 }
 
 type RepoTarget = Selection & { repoId: number; repo: string; path: string };
-export async function migrationPreview(github: GitHub, target: RepoTarget) {
+export async function readWorkflowHead(
+  github: GitHub,
+  target: Pick<RepoTarget, "repo" | "repoId" | "branch" | "path">,
+) {
   if (!migrationPath.test(target.path))
     throw conflict("Unsupported workflow file");
   const base = { owner: github.c.github.owner, repo: target.repo };
@@ -195,6 +199,14 @@ export async function migrationPreview(github: GitHub, target: RepoTarget) {
   const source = bytes.toString("utf8");
   if (!Buffer.from(source).equals(bytes))
     throw conflict("Only UTF-8 workflow files can be migrated");
+  return { base, baseSha, blob: data.sha, source };
+}
+
+export async function migrationPreview(github: GitHub, target: RepoTarget) {
+  const { base, baseSha, blob, source } = await readWorkflowHead(
+    github,
+    target,
+  );
   const revised = target.catalogCommit
     ? await reviseReusableWorkflow(
         source,
@@ -226,12 +238,12 @@ export async function migrationPreview(github: GitHub, target: RepoTarget) {
         target.repo,
         target.path,
         baseSha,
-        data.sha,
+        blob,
         revised.next,
       ]),
     )
     .digest("hex");
-  return { base, baseSha, blob: data.sha, fingerprint, ...revised };
+  return { base, baseSha, blob, fingerprint, ...revised };
 }
 
 type Preview = Awaited<ReturnType<typeof migrationPreview>>;
@@ -271,13 +283,17 @@ export async function publishMigrationDraft(
 ) {
   const { base, baseSha, fingerprint } = preview;
   const branch =
-    (target.catalogCommit
-      ? "self-hosted-ci/reusable-"
-      : "self-hosted-ci/routing-") + fingerprint.slice(0, 32);
+    (target.driftRepair
+      ? "self-hosted-ci/drift-"
+      : target.catalogCommit
+        ? "self-hosted-ci/reusable-"
+        : "self-hosted-ci/routing-") + fingerprint.slice(0, 32);
   const title =
-    (target.catalogCommit
-      ? "Update reviewed reusable workflow for "
-      : "Add guarded self-hosted routing for ") + target.job;
+    (target.driftRepair
+      ? "Restore reviewed workflow revision for "
+      : target.catalogCommit
+        ? "Update reviewed reusable workflow for "
+        : "Add guarded self-hosted routing for ") + target.job;
   const { api } = github;
   const existing = await authorizedWrite(
     () =>
@@ -378,9 +394,11 @@ export async function publishMigrationDraft(
         base: target.branch,
         draft: true,
         title,
-        body: target.catalogCommit
-          ? "This draft changes one reusable workflow reference to a reviewed commit.\n\n- [ ] Review the called workflow and permissions\n- [ ] Verify expected inputs, outputs, and secrets\n- [ ] Verify required checks on a trusted branch\n"
-          : "This draft changes one runner selector. Default-branch pushes can use an approved self-hosted profile when the configured routing variable is enabled. The existing hosted runner remains the fallback.\n\n- [ ] Review the source and referenced actions\n- [ ] Verify the approved native runner profile\n- [ ] Validate hosted fallback and trusted push routing\n",
+        body: target.driftRepair
+          ? "This draft restores the previously observed workflow source. Review the diff, permissions and branch checks before merging.\n"
+          : target.catalogCommit
+            ? "This draft changes one reusable workflow reference to a reviewed commit.\n\n- [ ] Review the called workflow and permissions\n- [ ] Verify expected inputs, outputs, and secrets\n- [ ] Verify required checks on a trusted branch\n"
+            : "This draft changes one runner selector. Default-branch pushes can use an approved self-hosted profile when the configured routing variable is enabled. The existing hosted runner remains the fallback.\n\n- [ ] Review the source and referenced actions\n- [ ] Verify the approved native runner profile\n- [ ] Validate hosted fallback and trusted push routing\n",
       }),
     "Pull requests: write",
   );

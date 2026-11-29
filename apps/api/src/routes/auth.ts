@@ -17,6 +17,7 @@ import {
   type Factor,
 } from "../mfa.js";
 import { newSecret, otpauthUri, verify } from "../totp.js";
+import { issueOperatorSession, operatorCookie } from "../operator-session.js";
 
 /** Wrong codes allowed for one password sign-in before it must start again. */
 const challengeAttempts = 5;
@@ -58,6 +59,12 @@ export async function issueSession(
     sameSite: cookie.sameSite,
     path: "/",
     maxAge: 12 * 3600000,
+  });
+  res.clearCookie(operatorCookie(cookie.secure), {
+    httpOnly: true,
+    secure: cookie.secure,
+    sameSite: cookie.sameSite,
+    path: "/",
   });
   return csrf;
 }
@@ -320,6 +327,19 @@ export function publicAuth(
         : null;
       // Authorization is by immutable numeric account ID, never by mutable login name.
       if (!account?.id || !allowed.has(String(account.id))) {
+        if (
+          account?.id &&
+          (await issueOperatorSession(db, res, env, cookie.secure, account.id))
+        ) {
+          res.clearCookie(cookie.name, {
+            httpOnly: true,
+            secure: cookie.secure,
+            sameSite: cookie.sameSite,
+            path: "/",
+          });
+          res.redirect(302, new URL("/", app).href);
+          return;
+        }
         await transaction(db, (c) =>
           audit(c, "anonymous", "auth.login.failed", undefined, {
             method: "github",

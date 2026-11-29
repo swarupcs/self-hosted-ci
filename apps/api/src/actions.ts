@@ -2,6 +2,7 @@ import express from "express";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { transaction, type DB } from "@self-hosted-ci/database";
+import type { PoolClient } from "pg";
 import type { GitHubSync } from "./github.js";
 import { audit } from "./queue.js";
 import { HttpError } from "./errors.js";
@@ -45,7 +46,7 @@ async function permissions(db: DB) {
     )
   ).rows[0]?.value ?? null) as Record<string, string> | null;
 }
-async function requireOperation(db: DB, operation: string) {
+export async function requireOperation(db: DB, operation: string) {
   const gaps = permissionGaps(await permissions(db));
   const gap = gaps?.find((g) => g.operation === operation);
   if (gap)
@@ -97,59 +98,63 @@ export async function signedLocation(
   if (u.protocol !== "https:") throw new Error("Unexpected download location");
   return u.href;
 }
+export async function recordGitHubOperation(
+  db: DB,
+  kind: Kind,
+  target: string,
+  repoId: string | number | null,
+  actor: string,
+  detail: Record<string, unknown>,
+  call: () => Promise<unknown>,
+  authorize?: (client: PoolClient) => Promise<void>,
+) {
+  const id = randomUUID();
+  await transaction(db, async (c) => {
+    await authorize?.(c);
+    await c.query(
+      "INSERT INTO github_operations(id,kind,target,repo_id,actor,detail) VALUES($1,$2,$3,$4,$5,$6)",
+      [id, kind, target, repoId, actor, JSON.stringify(detail)],
+    );
+    await audit(
+      c,
+      actor,
+      kind === "enable" || kind === "disable"
+        ? "workflow." + kind
+        : kind === "dispatch"
+          ? "workflow.dispatch"
+          : "run." + kind,
+      target,
+      detail,
+    );
+  });
+  try {
+    await call();
+    await db.pool.query(
+      "UPDATE github_operations SET state='pending',updated_at=now() WHERE id=$1",
+      [id],
+    );
+  } catch (e) {
+    const status = (e as { status?: number }).status;
+    await db.pool.query(
+      "UPDATE github_operations SET state='failed',error=$2,updated_at=now() WHERE id=$1",
+      [id, `GitHub rejected the request (${status ?? "network"})`],
+    );
+    throw new HttpError(
+      status === 403 || status === 404 || status === 409 || status === 422
+        ? 409
+        : 502,
+      `GitHub rejected the request (${status ?? "network"})`,
+    );
+  }
+  return { id, state: "pending" };
+}
 export function actions(db: DB, sync: GitHubSync | undefined): express.Router {
   const router = express.Router();
   const configured = (res: express.Response) => {
     if (!sync) res.status(503).json({ error: "GitHub App not configured" });
     return sync;
   };
-  async function record(
-    kind: Kind,
-    target: string,
-    repoId: string | number | null,
-    actor: string,
-    detail: Record<string, unknown>,
-    call: () => Promise<unknown>,
-  ) {
-    const id = randomUUID();
-    await transaction(db, async (c) => {
-      await c.query(
-        "INSERT INTO github_operations(id,kind,target,repo_id,actor,detail) VALUES($1,$2,$3,$4,$5,$6)",
-        [id, kind, target, repoId, actor, JSON.stringify(detail)],
-      );
-      await audit(
-        c,
-        actor,
-        kind === "enable" || kind === "disable"
-          ? "workflow." + kind
-          : kind === "dispatch"
-            ? "workflow.dispatch"
-            : "run." + kind,
-        target,
-        detail,
-      );
-    });
-    try {
-      await call();
-      await db.pool.query(
-        "UPDATE github_operations SET state='pending',updated_at=now() WHERE id=$1",
-        [id],
-      );
-    } catch (e) {
-      const status = (e as { status?: number }).status;
-      await db.pool.query(
-        "UPDATE github_operations SET state='failed',error=$2,updated_at=now() WHERE id=$1",
-        [id, `GitHub rejected the request (${status ?? "network"})`],
-      );
-      throw new HttpError(
-        status === 403 || status === 404 || status === 409 || status === 422
-          ? 409
-          : 502,
-        `GitHub rejected the request (${status ?? "network"})`,
-      );
-    }
-    return { id, state: "pending" };
-  }
+  const record = recordGitHubOperation.bind(null, db);
   router.get("/github/permissions", async (_req, res) => {
     const granted = await permissions(db);
     res.json({

@@ -434,6 +434,7 @@ function workflowRevisionChanges(
   to?: z.infer<typeof revisionReport>,
 ) {
   const workflowIds: number[] = [];
+  const revisions: { workflowId: number; before: string; after: string }[] = [];
   const categories: { workflowId: number; changed: string[] }[] = [];
   if (from && to) {
     const earlier = new Map(from.workflows.map((item) => [item.id, item]));
@@ -445,6 +446,11 @@ function workflowRevisionChanges(
         previous.sourceSha !== sourceSha
       ) {
         workflowIds.push(id);
+        revisions.push({
+          workflowId: id,
+          before: previous.sourceSha,
+          after: sourceSha,
+        });
         const prior = previous.inspection?.signatures;
         const current = inspection?.signatures;
         if (prior && current) {
@@ -456,13 +462,17 @@ function workflowRevisionChanges(
       }
     }
   }
+  const branchChange =
+    from?.defaultBranch &&
+    to?.defaultBranch &&
+    from.defaultBranch !== to.defaultBranch
+      ? { before: from.defaultBranch, after: to.defaultBranch }
+      : undefined;
   return {
     workflowIds,
+    ...(revisions.length ? { revisions } : {}),
     ...(categories.length ? { categories } : {}),
-    defaultBranch: Boolean(
-      from?.defaultBranch &&
-      to?.defaultBranch &&
-      from.defaultBranch !== to.defaultBranch,
-    ),
+    defaultBranch: Boolean(branchChange),
+    ...(branchChange ? { branchChange } : {}),
   };
 }

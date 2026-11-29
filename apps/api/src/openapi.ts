@@ -1,4 +1,5 @@
-type Auth = "public" | "session" | "session+recent" | "agent" | "signature";
+type Auth =
+  "public" | "session" | "session+recent" | "agent" | "signature" | "operator";
 const routes: [method: string, path: string, auth: Auth, summary: string][] = [
   ["get", "/health/live", "public", "Liveness probe"],
   [
@@ -22,6 +23,68 @@ const routes: [method: string, path: string, auth: Auth, summary: string][] = [
   ],
   ["get", "/api/v1/auth/github/callback", "public", "GitHub OAuth callback"],
   ["get", "/api/v1/auth/session", "session", "Current session and CSRF token"],
+  [
+    "get",
+    "/api/v1/operator/session",
+    "operator",
+    "Current repository-scoped operator session",
+  ],
+  ["post", "/api/v1/operator/logout", "operator", "End operator session"],
+  [
+    "get",
+    "/api/v1/operator/jobs",
+    "operator",
+    "List jobs in assigned repositories",
+  ],
+  [
+    "get",
+    "/api/v1/operator/jobs/{id}",
+    "operator",
+    "Inspect a job in an assigned repository",
+  ],
+  [
+    "post",
+    "/api/v1/operator/jobs/{id}/rerun",
+    "operator",
+    "Retry an eligible job in an assigned repository",
+  ],
+  [
+    "get",
+    "/api/v1/operator-accounts",
+    "session",
+    "List scoped operator grants",
+  ],
+  [
+    "put",
+    "/api/v1/operator-accounts/{githubId}",
+    "session+recent",
+    "Set or revoke an operator grant",
+  ],
+  [
+    "get",
+    "/api/v1/scheduling/worker-insights",
+    "session",
+    "Worker forecasts and reliability metrics",
+  ],
+  ["get", "/api/v1/workflow-drift", "session", "List workflow drift reviews"],
+  [
+    "patch",
+    "/api/v1/workflow-drift/{id}",
+    "session",
+    "Assign or update a workflow drift review",
+  ],
+  [
+    "get",
+    "/api/v1/workflow-drift/{id}/{workflowId}/diff",
+    "session",
+    "Get exact drift and restore previews",
+  ],
+  [
+    "post",
+    "/api/v1/workflow-drift/{id}/{workflowId}/fix",
+    "session+recent",
+    "Open a reviewed draft restore",
+  ],
   [
     "post",
     "/api/v1/auth/reauthenticate",
@@ -517,7 +580,9 @@ export function openapi() {
           ? []
           : auth === "agent"
             ? [{ agentBearer: [] }]
-            : [{ session: [], csrf: [] }],
+            : auth === "operator"
+              ? [{ operatorSession: [], csrf: [] }]
+              : [{ session: [], csrf: [] }],
       "x-recent-authentication": auth === "session+recent",
       responses: {
         "2XX": { description: "Success" },
@@ -537,6 +602,11 @@ export function openapi() {
     components: {
       securitySchemes: {
         session: { type: "apiKey", in: "cookie", name: "__Host-ci_session" },
+        operatorSession: {
+          type: "apiKey",
+          in: "cookie",
+          name: "__Host-ci_operator_session",
+        },
         csrf: { type: "apiKey", in: "header", name: "X-CSRF-Token" },
         agentBearer: { type: "http", scheme: "bearer" },
       },

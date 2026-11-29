@@ -14,6 +14,7 @@ import {
 } from "../ui";
 import { SwitchOperations, WorkerRollout } from "./servers";
 import { useServerOptions } from "./repositories";
+import { WorkerInsights } from "./worker-insights";
 
 export function Scheduling() {
   const q = useQuery({
@@ -94,6 +95,7 @@ export function Scheduling() {
       </article>
       <article className="panel">
         <h2>Execution capacity</h2>
+        <WorkerInsights />
         {d.capacity.some((c: any) => c.recommendations?.length) && (
           <details>
             <summary>Capacity recommendations</summary>

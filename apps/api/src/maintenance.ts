@@ -153,6 +153,9 @@ export async function maintain(db: DB) {
     .where(expired(t.signInChallenges.expiresAt));
   await db.orm.delete(t.sessions).where(expired(t.sessions.expiresAt));
   await db.orm
+    .delete(t.operatorSessions)
+    .where(expired(t.operatorSessions.expiresAt));
+  await db.orm
     .delete(t.serverEnrollmentTokens)
     .where(olderThan(t.serverEnrollmentTokens.expiresAt, 1));
   await db.orm
@@ -178,6 +181,9 @@ export async function maintain(db: DB) {
   await db.orm
     .delete(t.auditLogs)
     .where(olderThan(t.auditLogs.createdAt, retention.auditDays));
+  await db.pool
+    .query(`DELETE FROM system_settings s WHERE key LIKE 'workflow-drift-review:%'
+    AND NOT EXISTS(SELECT 1 FROM audit_logs a WHERE a.id::text=split_part(s.key,':',2) AND a.action='repository.workflow-drift')`);
   // Sealed payloads (which may contain JIT configuration) are erased once a command ends.
   await db.orm
     .update(t.agentCommands)

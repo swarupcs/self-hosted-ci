@@ -258,6 +258,19 @@ describe.skipIf(!url)(
         .get(`/api/v1/servers/${serverId}`)
         .set("Cookie", cookie);
       expect(read.body.hostResources).toEqual({ sample, stale: false });
+      const insight = await request(app)
+        .get("/api/v1/scheduling/worker-insights")
+        .set("Cookie", cookie);
+      expect(insight.status).toBe(200);
+      expect(
+        insight.body.workers.find(
+          (worker: { id: string }) => worker.id === serverId,
+        ),
+      ).toMatchObject({
+        architecture: "amd64",
+        forecasts: { cpu: { state: "insufficient-data" } },
+        reliability: { attempts: 0, samples: 1 },
+      });
       expect(read.body.capabilities.hostResources).toBeUndefined();
       expect(
         (
@@ -480,7 +493,11 @@ describe.skipIf(!url)(
           detail: {
             target: "1",
             defaultBranch: true,
+            branchChange: { before: "main", after: "trunk" },
             workflowIds: [42],
+            revisions: [
+              { workflowId: 42, before: "a".repeat(40), after: "b".repeat(40) },
+            ],
             categories: [{ workflowId: 42, changed: ["triggers"] }],
           },
         },

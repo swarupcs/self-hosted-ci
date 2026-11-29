@@ -48,6 +48,9 @@ import { HttpError, conflict } from "./errors.js";
 import { publicAuth, sessionRoutes, recentAuth } from "./routes/auth.js";
 import { servers } from "./routes/servers.js";
 import { scheduling } from "./routes/scheduling.js";
+import { workerInsights } from "./worker-insights.js";
+import { driftReview } from "./drift-review.js";
+import { operatorAccess, operatorAdministration } from "./operator-access.js";
 import {
   effectiveRepositoryPolicy,
   readRepositorySettings,
@@ -854,6 +857,10 @@ export function createApp(
     res.json({ credential });
   });
   app.use("/api/v1/agent", agent);
+  app.use(
+    "/api/v1/operator",
+    operatorAccess(db, env, sync, cookie.secure, origins),
+  );
   const admin = express.Router();
   admin.use(async (req, res, next) => {
     const value = req.cookies[cookie.name];
@@ -1252,6 +1259,9 @@ export function createApp(
   admin.use(observationViews(db));
   admin.use(performanceRoutes(db, sync));
   admin.use(scheduling(db, env));
+  admin.use(workerInsights(db));
+  admin.use(driftReview(db, env, sync));
+  admin.use(operatorAdministration(db, env));
   admin.use(servers(db, env, crypt, scheduler));
   admin.use(repositoryPolicyRoutes(db, env, sync));
   admin.use(repositories(db, env, sync));

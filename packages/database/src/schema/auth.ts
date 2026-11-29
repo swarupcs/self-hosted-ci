@@ -1,4 +1,5 @@
 import {
+  boolean,
   check,
   index,
   integer,
@@ -90,4 +91,28 @@ export const authenticationLimits = pgTable(
     resetAt: tz("reset_at").notNull(),
   },
   (t) => [index("authentication_limit_retention").on(t.resetAt)],
+);
+
+/** Operators have separate identities and tokens to preserve isolation during an API rollback. */
+export const operatorAccounts = pgTable("operator_accounts", {
+  id: uuid("id").primaryKey(),
+  githubId: int8("github_id")
+    .notNull()
+    .unique("operator_accounts_github_id_key"),
+  repositories: text("repositories").array().notNull(),
+  canRetry: boolean("can_retry").notNull().default(false),
+  enabled: boolean("enabled").notNull().default(true),
+});
+
+export const operatorSessions = pgTable(
+  "operator_sessions",
+  {
+    tokenHash: text("token_hash").primaryKey(),
+    operatorId: uuid("operator_id").notNull(),
+    expiresAt: tz("expires_at").notNull(),
+  },
+  (t) => [
+    fkey(t.operatorId, operatorAccounts.id).onDelete("cascade"),
+    index("operator_sessions_expiration").on(t.expiresAt),
+  ],
 );
