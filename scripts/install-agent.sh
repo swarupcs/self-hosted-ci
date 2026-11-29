@@ -23,7 +23,7 @@ if "$check" || "$dry"; then
 fi
 [[ "$api_url" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?$ ]] || { echo 'Supply an HTTPS API origin' >&2; exit 2; }
 [[ -n "$config_file" && "$config_file" == /* && -f "$config_file" ]] || { echo 'Supply --config /absolute/reviewed/worker.yaml (no GitHub key required)' >&2; exit 2; }
-exec 9>/run/lock/self-hosted-ci-bootstrap.lock
+exec 9>/run/self-hosted-ci-bootstrap.lock
 flock -n 9 || { echo 'Another installer is active' >&2; exit 1; }
 [[ ! -e /var/lib/self-hosted-ci-agent/identity.json ]] || { echo 'Existing identity found; use upgrade-agent.sh' >&2; exit 1; }
 for unit in self-hosted-ci.service self-hosted-ci-agent.service self-hosted-ci-runtime.service; do

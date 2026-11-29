@@ -14,7 +14,6 @@ import { Broker } from "@self-hosted-ci/engine/runtime/broker.client";
 import { detectHardware } from "@self-hosted-ci/engine/hardware/hardware.service";
 import type { Config } from "@self-hosted-ci/engine/config/config.schema";
 import { AgentState } from "./state.js";
-import { prepareUpgrade } from "./upgrades.js";
 export type SchedulingState = "enabled" | "paused" | "draining";
 export const agentVersion = "0.3.0";
 
@@ -48,7 +47,10 @@ export class Worker {
     readonly storage: string,
     readonly upgrade: (
       release: unknown,
-    ) => Promise<{ id: string; version: string }> = prepareUpgrade,
+      commandId: string,
+    ) => Promise<{ id: string; version: string }> = async () => {
+      throw new Error("Upgrade transport unavailable");
+    },
   ) {}
   meta(key: string) {
     return this.state.meta(key);
@@ -204,7 +206,7 @@ export class Worker {
         });
         return;
       }
-      await this.reconcile();
+      if (command.payload.type !== "PREPARE_UPGRADE") await this.reconcile();
       if (command.payload.type === "PROVISION_RUNNER") {
         if (!this.state.runners().some((r) => r.command_id === command.id)) {
           await this.cleanup(command.payload.name);
@@ -353,7 +355,7 @@ export class Worker {
           "Pause or drain and clean up runners before staging an upgrade",
         );
       try {
-        const staged = await this.upgrade(p.release);
+        const staged = await this.upgrade(p.release, command.id);
         this.setMeta(
           "upgrade",
           JSON.stringify({

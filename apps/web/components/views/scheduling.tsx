@@ -12,7 +12,7 @@ import {
   timeAgo,
   value,
 } from "../ui";
-import { SwitchOperations } from "./servers";
+import { SwitchOperations, WorkerRollout } from "./servers";
 import { useServerOptions } from "./repositories";
 
 export function Scheduling() {
@@ -175,6 +175,7 @@ export function Scheduling() {
         )}
       </article>
       <article className="panel">
+        <WorkerRollout />
         <SwitchOperations />
       </article>
     </>

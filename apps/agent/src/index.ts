@@ -1,4 +1,10 @@
-import { readFileSync, writeFileSync, renameSync, lstatSync } from "node:fs";
+import {
+  readFileSync,
+  writeFileSync,
+  renameSync,
+  lstatSync,
+  existsSync,
+} from "node:fs";
 import { Command } from "commander";
 import { z } from "zod";
 import pino from "pino";
@@ -7,6 +13,7 @@ import { RuntimeError } from "@self-hosted-ci/engine/runtime/readiness";
 import { Broker } from "@self-hosted-ci/engine/runtime/broker.client";
 import { managerLock } from "@self-hosted-ci/engine/utils/lock";
 import { AgentState } from "./state.js";
+import { prepareUpgrade } from "./upgrades.js";
 import { Worker } from "./worker.js";
 const log = pino(),
   cli = new Command();
@@ -117,6 +124,12 @@ cli
         state,
         new Broker(config.runtime.socket),
         "/var/lib/self-hosted-ci-agent",
+        (raw, commandId) =>
+          prepareUpgrade(raw, {
+            commandId,
+            base,
+            credential: identity.credential,
+          }),
       );
     let stopping = false;
     process.once("SIGTERM", () => {
@@ -141,6 +154,7 @@ cli
     }, 5000);
     let lastReconciliationCode: string | undefined;
     let recoveryProtocol = false;
+    let upgradeProtocol = false;
     try {
       while (!stopping) {
         const start = Date.now();
@@ -176,6 +190,16 @@ cli
         try {
           const { runtimeStatus, ...capabilities } =
             await worker.capabilities(reconciled);
+          let installedRelease;
+          if (upgradeProtocol) {
+            try {
+              installedRelease = JSON.parse(
+                readFileSync("/etc/self-hosted-ci/worker-release.json", "utf8"),
+              );
+            } catch {
+              // An existing installation may have no signed release metadata yet.
+            }
+          }
           const ack = await request(
             base,
             "/heartbeat",
@@ -188,11 +212,20 @@ cli
               runners: state
                 .runners()
                 .map((r) => ({ name: r.name, running: r.state === "running" })),
-              agent: worker.agentReport(),
+              agent: {
+                ...worker.agentReport(),
+                installedRelease,
+                upgradeReady:
+                  upgradeProtocol &&
+                  existsSync("/etc/self-hosted-ci/agent-release.pub")
+                    ? true
+                    : undefined,
+              },
             },
             identity.credential,
           );
           recoveryProtocol = ack.runtimeRecoverySupported === true;
+          upgradeProtocol = ack.workerUpgradeSupported === true;
           state.ack(z.array(z.uuid()).parse(ack.acknowledged));
           // Rotate every 30 days, or immediately when an administrator requests it.
           if (

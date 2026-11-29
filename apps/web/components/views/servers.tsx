@@ -506,6 +506,103 @@ function ForceSwitch({ op }: { op: any }) {
     </Confirm>
   );
 }
+export function WorkerRollout() {
+  const { data } = useQuery({
+    queryKey: ["worker-rollout"],
+    queryFn: () => request("worker-rollout"),
+    refetchInterval: 5000,
+  });
+  return (
+    <section>
+      <h3>Worker release rollout</h3>
+      {data && (
+        <KeyValues
+          entries={[
+            ["Status", <Badge key="status" value={data.status} />],
+            ["Release", data.manifests[0].document.version],
+            [
+              "Commit",
+              <code key="commit">
+                {data.manifests[0].document.build.commit}
+              </code>,
+            ],
+            [
+              "Architectures",
+              data.manifests
+                .map((manifest: any) => manifest.document.architecture)
+                .join(", "),
+            ],
+            [
+              "Workers upgraded",
+              `${data.finished.length} / ${data.workers.length}`,
+            ],
+            ["Current worker", data.current?.id],
+            ["Failure", data.failure],
+          ]}
+        />
+      )}
+      <div className="actions">
+        {!data?.current && data?.status !== "running" && (
+          <Editor
+            title="Approve signed worker release"
+            label="Approve release"
+            description="Paste a JSON array of signed envelopes and enter worker IDs in rollout order. The first worker is the canary."
+            initial={{ signedManifests: "", workers: [], drainMinutes: 30 }}
+            submit={({ signedManifests, workers, drainMinutes }) =>
+              request("worker-rollout/approve", "POST", {
+                manifests: JSON.parse(signedManifests),
+                workers,
+                drainMinutes,
+              })
+            }
+          />
+        )}
+        {data?.status === "paused" && !data.failure && (
+          <Confirm
+            label="Start or resume rollout"
+            detail="Drain and upgrade one worker at a time in the approved order."
+            run={() =>
+              request("worker-rollout", "PATCH", { status: "running" })
+            }
+          />
+        )}
+        {data?.status === "paused" && data.failedWorker && (
+          <Confirm
+            label="Retry failed worker"
+            detail="Issue a new command after the prior authorization expires. The worker stays drained during retry."
+            run={() => request("worker-rollout", "PATCH", { status: "retry" })}
+          />
+        )}
+        {data?.status === "running" && (
+          <Confirm
+            label="Pause rollout"
+            detail="Pause further installation commands. An installation already authorized may finish."
+            run={() => request("worker-rollout", "PATCH", { status: "paused" })}
+          />
+        )}
+        {data && data.status !== "revoked" && (
+          <Confirm
+            danger
+            label="Revoke release"
+            detail="Deny new installations of these signed manifests."
+            run={() =>
+              request("worker-rollout", "PATCH", { status: "revoked" })
+            }
+          />
+        )}
+        {["running", "paused"].includes(data?.status) && (
+          <Confirm
+            label="Cancel rollout"
+            detail="Cancel remaining upgrades. Check scheduling on any worker already draining."
+            run={() =>
+              request("worker-rollout", "PATCH", { status: "cancelled" })
+            }
+          />
+        )}
+      </div>
+    </section>
+  );
+}
 export function SwitchOperations() {
   const q = useQuery({
     queryKey: ["switches"],
@@ -871,6 +968,18 @@ export function ServerDetail({ id }: { id: string }) {
                   s.agent_state?.upgrade
                     ? `${s.agent_state.upgrade.version} (${s.agent_state.upgrade.state})`
                     : null,
+                ],
+                [
+                  "Installed worker release",
+                  s.agent_state?.installedRelease?.pending
+                    ? "Validating"
+                    : s.agent_state?.installedRelease?.version,
+                ],
+                [
+                  "Installed worker commit",
+                  s.agent_state?.installedRelease?.pending
+                    ? null
+                    : s.agent_state?.installedRelease?.commit,
                 ],
                 ["Fencing generation", s.generation],
                 [

@@ -1,67 +1,148 @@
-# Controlled upgrades
+# Worker releases and upgrades
 
-Backend: pause scheduling, let in-flight provisioning reconcile, take and verify an encrypted PostgreSQL backup, review migrations, apply them once with the migration role, build/deploy the reviewed Docker image, then verify readiness, authentication, GitHub sync and retained reservations before resuming. Restore database/key backups into an isolated environment to test rollback. Do not roll binaries back across an incompatible schema change.
+The optional native release workflow builds the exact production branch head on
+Ubuntu 24.04 amd64 and arm64. Each job checks out with the short-lived Actions
+credential and builds with locked dependencies. It runs lint, type checks,
+tests and a native SQLite smoke test. The artifacts include the compiled
+engine, runtime and agent, production dependencies, network recovery scripts,
+and worker service and timer templates.
 
-Worker: drain in the dashboard and confirm no reservations, containers or GitHub registrations remain. Obtain and checksum-verify a reviewed release. Stop only the agent, then run:
+The optional publishing job runs only after both builds succeed. It checks
+the production head again, signs both manifests on a separate protected
+runner, and publishes both archives to a private volume. The approval file is
+replaced only after both archives pass signature, size, and checksum checks.
+The API checks the approval file at startup and every five minutes. It can
+also approve a signed release through **Scheduling → Worker release rollout**.
+Signed manifest sequences increase independently of the package version.
+
+## Configure the builder and publisher
+
+Set these GitHub repository or protected environment variables.
+
+| Variable                          | Value                                                                    |
+| --------------------------------- | ------------------------------------------------------------------------ |
+| `WORKER_RELEASE_REPOSITORY_ID`    | Immutable numeric GitHub repository ID                                   |
+| `WORKER_RELEASE_BRANCH`           | Protected release branch, default `main`                                 |
+| `WORKER_RELEASE_AUTOPUBLISH`      | `true` to enable the protected publisher job                             |
+| `WORKER_RELEASE_WORKERS`          | JSON array of enrolled worker UUIDs in rollout order, canary first       |
+| `WORKER_RELEASE_SEQUENCE_BASE`    | Optional nonnegative offset when replacing an older publication sequence |
+| `WORKER_ARTIFACT_DIRECTORY`       | Absolute path to the artifact directory on the publisher volume          |
+| `WORKER_RELEASE_APPROVAL_FILE`    | Absolute path to the approval file on that volume                        |
+| `WORKER_RELEASE_SIGNING_KEY_FILE` | Absolute path to the private key on the publisher only                   |
+| `WORKER_RELEASE_PUBLIC_KEY_FILE`  | Absolute path to the corresponding public key                            |
+
+Create the protected GitHub environment `worker-release-publish`. Restrict the
+publisher runner to reviewed production releases and the trusted workflow.
+Use an isolated runner labeled `worker-release-publisher`. The build runner
+labels are `worker-release` plus the standard Linux and architecture labels.
+Use dedicated isolated native runners and restrict access to the trusted
+workflow. For a public repository, this setup requires runner isolation and
+runner access restrictions that prevent pull request or fork code from landing
+on the publisher. Keep the signing key on the publisher only. The build jobs
+receive read-only GitHub repository access and need no signing, database,
+or GitHub App secrets. The existing GitHub App continues serving job scheduling
+and repository sync. The release workflow uses GitHub Actions authentication.
+
+On the protected publisher, create the key pair once. Deliver the public key
+to Dokploy and the workers using an independent trusted channel.
 
 ```bash
+umask 077
+openssl genpkey -algorithm ED25519 -out agent-release-signing.pem
+openssl pkey -in agent-release-signing.pem -pubout -out agent-release.pub
+openssl pkey -pubin -in agent-release.pub -outform DER | sha256sum
+```
+
+Create an artifact directory and a separate approval-file location on a
+persistent private filesystem. Give the publisher write access and Dokploy
+read access. Use a shared group with setgid publication directories when
+the publisher and API use separate Unix identities. Mount the volume
+read-only in the API. Set these Dokploy variables to paths **inside the API
+container**.
+
+```dotenv
+WORKER_ARTIFACT_DIRECTORY=/var/lib/self-hosted-ci-releases/artifacts
+WORKER_RELEASE_APPROVAL_FILE=/var/lib/self-hosted-ci-releases/approved.json
+WORKER_RELEASE_PUBLIC_KEY_FILE=/etc/self-hosted-ci/agent-release.pub
+```
+
+Omit `WORKER_RELEASE_APPROVAL_FILE` for manual dashboard approval. The API
+uses PostgreSQL's existing scheduler state and audit tables.
+
+## Enrolled worker migration
+
+Deploy the updated API first. Check the existing database schema with
+`pnpm db:check`, apply pending migrations with `pnpm db:migrate`, and verify
+the applied schema with `pnpm db:drift`. These changes add no migrations.
+Deploy the matching frontend before using the dashboard rollout controls.
+
+For an older enrolled worker, select **Drain** in the dashboard. Wait for
+its reservations and runners to clear. Acquire the reviewed bootstrap
+checkout using the repository's authorized access and independently verify
+the intended full commit. Keep the worker drained during the migration.
+
+On the worker, set `REVIEWED_CHECKOUT` to the reviewed checkout,
+`REVIEWED_COMMIT` to its independently verified full commit, and
+`TRUSTED_PUBLIC_KEY` to the independently acquired Ed25519 public key.
+Populate the values locally before executing this block.
+
+```bash
+test "$(git -C "$REVIEWED_CHECKOUT" rev-parse HEAD)" = "$REVIEWED_COMMIT"
+openssl pkey -pubin -in "$TRUSTED_PUBLIC_KEY" -outform DER | sha256sum
+sudo bash "$REVIEWED_CHECKOUT/scripts/preflight.sh" --reuse-existing-runtime
 sudo systemctl stop self-hosted-ci-agent.service
-sudo bash scripts/upgrade-agent.sh
-sudo journalctl -u self-hosted-ci-agent.service -n 100 --no-pager
+sudo env RELEASE_DIRECTORY="$REVIEWED_CHECKOUT" RELEASE_COMMIT="$REVIEWED_COMMIT" \
+  bash "$REVIEWED_CHECKOUT/scripts/upgrade-agent.sh"
+sudo bash /opt/self-hosted-ci/scripts/enable-worker-upgrades.sh \
+  "$TRUSTED_PUBLIC_KEY" https://ci.api.swarupdas.dev
+sudo systemctl is-active self-hosted-ci-agent.service self-hosted-ci-runtime.service \
+  self-hosted-ci-agent-upgrade.path
+sudo bash /opt/self-hosted-ci/scripts/check-network.sh --verify-only
 ```
 
-Identity and SQLite remain in `/var/lib/self-hosted-ci-agent`. Broker/image configuration changes require stopping and reviewing the broker separately. No rootful Docker, Swarm, Dokploy, unrelated container or other service is restarted by the upgrade script. Automatic dashboard release installation is not implemented.
+Compare the public-key fingerprint before installation. The existing
+migration builds the reviewed checkout, preserves identity and persistent
+state in place, and prints its root-private backup path. Review the worker's
+health and server ID in the dashboard. Resume it only after the checks pass.
+For fresh enrollments, run the enable script after installation with the same
+key and origin. During key rotation, pause rollout, replace the independently
+verified public key on each enrolled worker and the API, and switch the
+publisher key before signing a new sequence.
 
-To disable the worker after verified drain and credential revocation:
+## Rollout and recovery
+
+The controller advances one approved worker at a time. It uses the current
+scheduler's drain and fencing behavior. It waits for the worker's local drain
+report and reservation cleanup before issuing an upgrade command. A worker
+with an invalid runtime can still heartbeat and fetch a command. The private
+download endpoint requires a live command for that enrolled worker and
+generation, and serves only the signed checksum's file on the private volume.
+
+A root-owned systemd path activates the installer. The installer rechecks
+authorization, signature, size, checksum, architecture, Node ABI, glibc and
+archive paths. It checks the CI rootless Docker daemon for live runners. It
+stops the worker and its recovery units, records a recovery journal and uses
+Linux directory exchange to swap the application at its fixed path. It
+reinstalls the worker units, runs network verification, and waits for a healthy
+heartbeat for the candidate commit. The controller resumes scheduling only
+after the worker reports the committed installation.
+
+If installation fails, the journal restores the previous tree and worker units.
+Recovery checks the previous release's revocation state and verifies networking
+before restarting the worker. Identity, SQLite and runtime state remain in
+place. Inspect installer and network recovery logs after a failure.
 
 ```bash
-sudo bash scripts/uninstall-agent.sh --drained-and-revoked
+sudo journalctl --no-pager -n 150 \
+  -u self-hosted-ci-agent-upgrade.service \
+  -u self-hosted-ci-network.service \
+  -u self-hosted-ci-runtime.service
 ```
 
-This retains state, runtime and firewall for inspection; it does not delete production resources.
-
-## Building native worker artifacts
-
-The native worker packaging workflow is optional. Set the GitHub repository
-variable `WORKER_RELEASE_REPOSITORY_ID` to the immutable numeric repository ID.
-Set `WORKER_RELEASE_BRANCH` if the protected production branch differs from
-`main`. Configure dedicated, disposable Ubuntu 24.04 Linux runners with the
-`worker-release` label for both X64 and ARM64. Restrict runner access to the
-trusted production workflow and branch. Do not connect these runners to
-production secrets or use the regular CI workers as release builders.
-
-A push to the production branch, including a merge commit, or a manual dispatch
-on that branch builds the event's exact commit. Checkout uses the repository's
-short-lived Actions credential with Contents read permission for public and
-private repositories. Checkout does not persist that credential. The workflow
-stores candidate archives as Actions artifacts with repository-level access.
-It does not sign, approve or deploy them.
-
-To build on an isolated native Ubuntu 24.04 host with Node 24, pnpm 10.28.1,
-Python, Make and a C++ compiler:
-
-```bash
-bash scripts/package-worker-release.sh /absolute/path/outside/checkout
-```
-
-The script builds from `git archive HEAD` and checks lint, types and unit tests.
-Set `TEST_DATABASE_URL` to a disposable PostgreSQL instance to include PostgreSQL
-integration tests. The archive contains the compiled agent, runtime and engine,
-production dependencies, scripts, units and a `worker-build.json` record.
-SQLite is loaded on the build host to verify the native dependency.
-
-The existing signing utility can include the build record and the archive's
-exact size in the signed envelope. Review the outputs together on a separate
-trusted machine with the signing key stored in a private file. Use the
-signing and verification code from a trusted checkout.
-
-```bash
-node scripts/sign-agent-release.mjs "$archive" "$version" "$architecture" "$sequence" "$github_release_url" --native
-node scripts/verify-agent-release.mjs "$archive" "$archive.manifest.json" "$trusted_public_key"
-```
-
-Run verification on the target architecture using Node 24 and a glibc
-version at least as recent as the build host. The legacy
-manifest and downloader still require a GitHub Release URL. Actions artifact
-storage can hold private candidates, but the enrolled worker does not yet have
-an authenticated path to those artifacts or an installer for these packages.
+A failed rollout leaves its worker drained for inspection. Pause prevents new
+upgrade commands. Cancel stops the remaining rollout. Revoking its release
+denies new authorizations and prevents the installer from restoring that
+release during automatic rollback. An installation already past its final
+authorization check reaches either committed startup or recovery. Existing CI
+Docker services have their own user and socket. Unrelated rootful Docker
+workloads remain outside the upgrade service's scope.

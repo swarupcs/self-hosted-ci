@@ -6,7 +6,7 @@ set -euo pipefail
 [[ "$RELEASE_COMMIT" =~ ^[a-f0-9]{40}$ ]]
 [[ "$(git -C "$RELEASE_DIRECTORY" rev-parse HEAD)" == "$RELEASE_COMMIT" ]]
 [[ -f /var/lib/self-hosted-ci-agent/identity.json ]] || { echo 'Agent is not enrolled' >&2; exit 1; }
-exec 9>/run/lock/self-hosted-ci-bootstrap.lock
+exec 9>/run/self-hosted-ci-bootstrap.lock
 flock -n 9 || { echo 'Another CI installation or upgrade is active' >&2; exit 1; }
 for unit in self-hosted-ci.service self-hosted-ci-agent.service; do
   if systemctl is-active --quiet "$unit"; then

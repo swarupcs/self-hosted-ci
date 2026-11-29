@@ -33,7 +33,7 @@ if "$check_only"; then
   bash scripts/preflight.sh --inventory
   exit 0
 fi
-exec 9>/run/lock/self-hosted-ci-bootstrap.lock
+exec 9>/run/self-hosted-ci-bootstrap.lock
 flock -n 9 || { echo 'Another CI bootstrap is running.' >&2; exit 1; }
 for unit in self-hosted-ci.service self-hosted-ci-runtime.service; do
   if systemctl is-active --quiet "$unit"; then

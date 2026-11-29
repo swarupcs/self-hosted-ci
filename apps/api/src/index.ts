@@ -14,6 +14,10 @@ import {
   maintain,
   notificationTarget,
 } from "./maintenance.js";
+import {
+  advanceWorkerRollout,
+  reconcileWorkerApproval,
+} from "./worker-rollout.js";
 import { autoMigrate } from "./auto-migrate.js";
 const env = envSchema.parse(process.env),
   db = database(env.DATABASE_URL),
@@ -55,6 +59,7 @@ server.keepAliveTimeout = 65000;
 server.headersTimeout = 66000;
 let busy = false,
   lastSync = 0,
+  lastApproval = 0,
   stopping = false;
 const loop = async () => {
   if (busy || stopping) return;
@@ -66,6 +71,27 @@ const loop = async () => {
       lastSync = Date.now();
     }
     await scheduler?.tick();
+    if (
+      scheduler &&
+      env.WORKER_RELEASE_PUBLIC_KEY_FILE &&
+      env.WORKER_RELEASE_APPROVAL_FILE &&
+      Date.now() - lastApproval >= 300_000
+    ) {
+      lastApproval = Date.now();
+      await reconcileWorkerApproval(
+        db,
+        env.WORKER_RELEASE_PUBLIC_KEY_FILE,
+        env.WORKER_RELEASE_APPROVAL_FILE,
+      ).catch(() =>
+        log.warn("Worker release approval could not be reconciled"),
+      );
+    }
+    if (scheduler && env.WORKER_RELEASE_PUBLIC_KEY_FILE)
+      await advanceWorkerRollout(
+        db,
+        cipher(env.COMMAND_ENCRYPTION_KEY),
+        env.AGENT_OFFLINE_THRESHOLD_SECONDS,
+      );
   } catch {
     log.error(
       "Control plane reconciliation failed; credentials and response data withheld",

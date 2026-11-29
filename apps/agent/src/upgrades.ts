@@ -16,6 +16,7 @@ import { architecture } from "@self-hosted-ci/engine/hardware/hardware.service";
 import { join } from "node:path";
 export async function prepareUpgrade(
   raw: unknown,
+  authorization: { commandId: string; base: string; credential: string },
   directory = "/var/lib/self-hosted-ci-agent/upgrades",
   trustFile = "/etc/self-hosted-ci/agent-release.pub",
 ) {
@@ -31,10 +32,41 @@ export async function prepareUpgrade(
     await readFile(trustFile, "utf8"),
     architecture(),
   );
+  const installed = await readFile(
+    "/etc/self-hosted-ci/worker-release.json",
+    "utf8",
+  )
+    .then((metadata) => JSON.parse(metadata))
+    .catch(() => undefined);
+  if (installed?.id === release.document.id)
+    return {
+      id: release.document.id,
+      version: release.document.version,
+      bytes: 0,
+    };
   await mkdir(directory, { recursive: true, mode: 0o700 });
   let url = release.document.artifactUrl,
     response: Response | undefined;
-  for (let redirects = 0; redirects < 5; redirects++) {
+  if (release.document.artifactSource === "control-plane") {
+    response = await fetch(
+      authorization.base +
+        "/api/v1/agent/upgrades/" +
+        authorization.commandId +
+        "/" +
+        release.document.id +
+        "/artifact",
+      {
+        headers: { Authorization: "Bearer " + authorization.credential },
+        redirect: "error",
+        signal: AbortSignal.timeout(120000),
+      },
+    );
+  }
+  for (
+    let redirects = 0;
+    release.document.artifactSource !== "control-plane" && redirects < 5;
+    redirects++
+  ) {
     const u = new URL(url);
     if (
       u.protocol !== "https:" ||
@@ -91,10 +123,14 @@ export async function prepareUpgrade(
     if (hash.digest("hex") !== release.document.sha256)
       throw new Error("Release checksum rejected");
     await rename(temporary, path);
-    await writeFile(temporaryRequest, JSON.stringify(release), {
-      mode: 0o600,
-      flag: "wx",
-    });
+    await writeFile(
+      temporaryRequest,
+      JSON.stringify({ release, commandId: authorization.commandId }),
+      {
+        mode: 0o600,
+        flag: "wx",
+      },
+    );
     await rename(temporaryRequest, join(directory, "request.json"));
   } catch (e) {
     await handle.close().catch(() => {});

@@ -10,11 +10,11 @@ const [archive, version, architecture, sequence, artifactUrl, format] =
   process.argv.slice(2);
 if (
   !archive ||
-  (format && format !== "--native") ||
+  (format && !["--native", "--private"].includes(format)) ||
   !process.env.RELEASE_SIGNING_PRIVATE_KEY_PATH
 )
   throw new Error(
-    "Usage: sign-agent-release.mjs ARCHIVE VERSION ARCHITECTURE SEQUENCE GITHUB_RELEASE_URL [--native]; configure a private signing-key file",
+    "Usage: sign-agent-release.mjs ARCHIVE VERSION ARCHITECTURE SEQUENCE GITHUB_RELEASE_URL [--native|--private]; configure a private signing-key file",
   );
 const artifact = fs.lstatSync(archive);
 if (
@@ -44,6 +44,7 @@ const document = releaseDocument.parse({
   artifactUrl,
   sha256: createHash("sha256").update(fs.readFileSync(archive)).digest("hex"),
   ...(build && { build, artifactBytes: artifact.size }),
+  ...(format === "--private" && { artifactSource: "control-plane" }),
 });
 const key = fs.lstatSync(process.env.RELEASE_SIGNING_PRIVATE_KEY_PATH);
 if (!key.isFile() || (process.platform === "linux" && (key.mode & 0o077) !== 0))

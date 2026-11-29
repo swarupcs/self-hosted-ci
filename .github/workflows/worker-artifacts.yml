@@ -2,6 +2,8 @@ name: Native worker artifacts
 on:
   push:
   workflow_dispatch:
+  release:
+    types: [published]
 permissions:
   contents: read
 jobs:
@@ -9,7 +11,9 @@ jobs:
     if: >-
       vars.WORKER_RELEASE_REPOSITORY_ID != '' &&
       format('{0}', github.repository_id) == vars.WORKER_RELEASE_REPOSITORY_ID &&
-      github.ref == format('refs/heads/{0}', vars.WORKER_RELEASE_BRANCH || 'main')
+      (github.ref == format('refs/heads/{0}', vars.WORKER_RELEASE_BRANCH || 'main') ||
+      (github.event_name == 'release' && github.event.release.prerelease == false &&
+      github.event.release.target_commitish == (vars.WORKER_RELEASE_BRANCH || 'main')))
     strategy:
       fail-fast: false
       matrix:
@@ -21,6 +25,22 @@ jobs:
     runs-on: [self-hosted, Linux, "${{ matrix.runner }}", worker-release]
     timeout-minutes: 45
     steps:
+      - name: Verify production branch head
+        env:
+          GH_READ_TOKEN: ${{ github.token }}
+          RELEASE_BRANCH: ${{ vars.WORKER_RELEASE_BRANCH || 'main' }}
+        run: |
+          node --input-type=module <<'JS'
+          const url = new URL("https://api.github.com/repos/" + process.env.GITHUB_REPOSITORY +
+            "/git/ref/heads/" + encodeURIComponent(process.env.RELEASE_BRANCH));
+          const response = await fetch(url, {
+            headers: { Authorization: "Bearer " + process.env.GH_READ_TOKEN, "User-Agent": "worker-release-publisher" },
+            signal: AbortSignal.timeout(15000),
+            redirect: "error"
+          });
+          if (!response.ok || (await response.json()).object.sha !== process.env.GITHUB_SHA)
+            throw new Error("Production branch no longer points to this release commit");
+          JS
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           ref: ${{ github.sha }}
@@ -48,3 +68,79 @@ jobs:
       - name: Clear build output
         if: always() && env.ARTIFACT_OUTPUT != ''
         run: rm -rf -- "$ARTIFACT_OUTPUT"
+  publish:
+    needs: build
+    if: vars.WORKER_RELEASE_AUTOPUBLISH == 'true'
+    runs-on: [self-hosted, Linux, worker-release-publisher]
+    environment: worker-release-publish
+    permissions:
+      contents: read
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: "24"
+      - name: Prepare trusted signing tools
+        run: |
+          pnpm --filter @self-hosted-ci/engine install --frozen-lockfile --ignore-scripts
+          pnpm build:engine
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: worker-${{ github.sha }}-linux-*
+          path: ${{ runner.temp }}/ci-candidates-${{ github.run_id }}-${{ github.run_attempt }}
+          merge-multiple: true
+      - name: Verify production branch head
+        env:
+          GH_READ_TOKEN: ${{ github.token }}
+          RELEASE_BRANCH: ${{ vars.WORKER_RELEASE_BRANCH || 'main' }}
+        run: |
+          node --input-type=module <<'JS'
+          const url = new URL("https://api.github.com/repos/" + process.env.GITHUB_REPOSITORY +
+            "/git/ref/heads/" + encodeURIComponent(process.env.RELEASE_BRANCH));
+          const response = await fetch(url, {
+            headers: { Authorization: "Bearer " + process.env.GH_READ_TOKEN, "User-Agent": "worker-release-publisher" },
+            signal: AbortSignal.timeout(15000),
+            redirect: "error"
+          });
+          if (!response.ok || (await response.json()).object.sha !== process.env.GITHUB_SHA)
+            throw new Error("Production branch no longer points to this release commit");
+          JS
+      - name: Sign and publish both architectures
+        env:
+          CANDIDATES: ${{ runner.temp }}/ci-candidates-${{ github.run_id }}-${{ github.run_attempt }}
+          WORKER_ARTIFACT_DIRECTORY: ${{ vars.WORKER_ARTIFACT_DIRECTORY }}
+          WORKER_RELEASE_APPROVAL_FILE: ${{ vars.WORKER_RELEASE_APPROVAL_FILE }}
+          RELEASE_SIGNING_PRIVATE_KEY_PATH: ${{ vars.WORKER_RELEASE_SIGNING_KEY_FILE }}
+          WORKER_RELEASE_PUBLIC_KEY_FILE: ${{ vars.WORKER_RELEASE_PUBLIC_KEY_FILE }}
+          ROLLOUT_WORKERS: ${{ vars.WORKER_RELEASE_WORKERS }}
+          SEQUENCE_BASE: ${{ vars.WORKER_RELEASE_SEQUENCE_BASE || '0' }}
+        run: |
+          [[ "$SEQUENCE_BASE" =~ ^(0|[1-9][0-9]{0,8})$ ]]
+          version=$(node -p 'require("./package.json").version')
+          sequence=$((SEQUENCE_BASE + GITHUB_RUN_NUMBER))
+          amd="$CANDIDATES/self-hosted-ci-worker-$GITHUB_SHA-linux-amd64.tar.gz"
+          arm="$CANDIDATES/self-hosted-ci-worker-$GITHUB_SHA-linux-arm64.tar.gz"
+          for architecture in amd64 arm64; do
+            archive="$CANDIDATES/self-hosted-ci-worker-$GITHUB_SHA-linux-$architecture.tar.gz"
+            node scripts/sign-agent-release.mjs "$archive" "$version" "$architecture" "$sequence" \
+              "https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_SHA/worker-$architecture.tar.gz" --private
+          done
+          node --input-type=module - "$amd" "$arm" > "$CANDIDATES/approval.json" <<'JS'
+          import { readFileSync } from "node:fs";
+          const manifests = process.argv.slice(2).map((file) => JSON.parse(readFileSync(file + ".manifest.json", "utf8")));
+          if (manifests.some(({ document }) => document.build.commit !== process.env.GITHUB_SHA))
+            throw new Error("Build commit does not match reviewed source");
+          console.log(JSON.stringify({ manifests, workers: JSON.parse(process.env.ROLLOUT_WORKERS) }));
+          JS
+          flock "$WORKER_RELEASE_APPROVAL_FILE.lock" node scripts/publish-worker-release.mjs \
+            "$CANDIDATES/approval.json" "$WORKER_RELEASE_PUBLIC_KEY_FILE" "$amd" "$arm"
+      - name: Clear publication workspace
+        if: always()
+        env:
+          CANDIDATES: ${{ runner.temp }}/ci-candidates-${{ github.run_id }}-${{ github.run_attempt }}
+        run: rm -rf -- "$CANDIDATES"

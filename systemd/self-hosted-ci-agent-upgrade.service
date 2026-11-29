@@ -6,8 +6,8 @@ After=network-online.target
 Type=oneshot
 User=root
 Environment=PATH=/opt/self-hosted-ci-tools/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-ExecStart=/usr/bin/env node /opt/self-hosted-ci/scripts/apply-agent-upgrade.mjs
-TimeoutStartSec=180
+ExecStart=/usr/bin/flock -n /run/self-hosted-ci-bootstrap.lock /usr/bin/env node /opt/self-hosted-ci/scripts/apply-agent-upgrade.mjs
+TimeoutStartSec=900
 UMask=0077
 NoNewPrivileges=true
 PrivateTmp=true

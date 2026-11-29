@@ -63,6 +63,9 @@ export const envSchema = z.object({
   RECENT_AUTH_SECONDS: z.coerce.number().int().min(60).max(86400).default(600),
   APP_URL: optionalUrl,
   API_URL: optionalUrl,
+  WORKER_RELEASE_PUBLIC_KEY_FILE: z.string().startsWith("/").optional(),
+  WORKER_RELEASE_APPROVAL_FILE: z.string().startsWith("/").optional(),
+  WORKER_ARTIFACT_DIRECTORY: z.string().startsWith("/").optional(),
   GITHUB_OAUTH_CLIENT_ID: z.string().max(100).optional(),
   GITHUB_OAUTH_CLIENT_SECRET: z.string().max(200).optional(),
   /** Immutable numeric GitHub account IDs allowed to sign in with GitHub. */

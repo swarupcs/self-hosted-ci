@@ -560,7 +560,7 @@ export function servers(
         .where(eq(schema.servers.id, id))
         .for("update");
       if (!s) throw notFound("Unknown server");
-      if (!["paused", "maintenance", "standby"].includes(s.state))
+      if (!["paused", "maintenance", "standby", "draining"].includes(s.state))
         throw conflict(
           "Pause, drain or place the server in maintenance before upgrading",
         );

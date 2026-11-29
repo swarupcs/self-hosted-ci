@@ -1,10 +1,20 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
-import { randomUUID } from "node:crypto";
+import { mkdtemp, writeFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createHash, generateKeyPairSync, sign, randomUUID } from "node:crypto";
 import { migrate } from "../../packages/database/src/migrations.js";
 import { database } from "../../packages/database/src/index.js";
 import { createApp } from "../../apps/api/src/app.js";
 import { passwordHash, hash, cipher } from "../../apps/api/src/crypto.js";
 import { Scheduler } from "../../apps/api/src/scheduler.js";
+import {
+  advanceWorkerRollout,
+  approveWorkerRollout,
+  setWorkerRollout,
+  workerRolloutStatus,
+} from "../../apps/api/src/worker-rollout.js";
+import { releaseDocument } from "../../src/security/releases.js";
 import type { GitHub } from "../../src/github/github.client.js";
 // Explicit opt-in; each run uses an isolated schema and never production credentials.
 const url = process.env.TEST_DATABASE_URL;
@@ -330,6 +340,190 @@ describe.skipIf(!url)(
       expect(
         (await db.pool.query("SELECT * FROM job_reservations")).rowCount,
       ).toBe(0);
+    });
+    it("serves private artifacts only for the drained worker's live command", async () => {
+      const directory = await mkdtemp(join(tmpdir(), "worker-artifact-"));
+      const files = createApp(db, {
+        ...env,
+        WORKER_ARTIFACT_DIRECTORY: directory,
+      });
+      const body = Buffer.from("private worker artifact");
+      const sha256 = createHash("sha256").update(body).digest("hex");
+      const id = randomUUID();
+      const release = {
+        document: {
+          id,
+          architecture: "amd64",
+          sequence: 1,
+          version: "0.1.0",
+          sha256,
+          artifactUrl:
+            "https://github.com/example/ci/releases/download/v1/worker.tar.gz",
+          artifactSource: "control-plane",
+          artifactBytes: body.length,
+          build: {
+            commit: "a".repeat(40),
+            architecture: "amd64",
+            nodeAbi: 137,
+            nodeMajor: 24,
+            glibc: "2.39",
+          },
+        },
+        signature: "a".repeat(86) + "==",
+      };
+      const command = randomUUID();
+      const path = "/api/v1/agent/upgrades/" + command + "/" + id;
+      try {
+        await writeFile(join(directory, sha256 + ".tar.gz"), body);
+        await db.pool.query(
+          "UPDATE servers SET state='paused',agent_state=$2 WHERE id=$1",
+          [serverId, { scheduling: "paused" }],
+        );
+        await db.pool.query(
+          `INSERT INTO agent_commands(id,server_id,generation,type,payload,expires_at,state)
+           SELECT $2,id,generation,'PREPARE_UPGRADE',$3,now()+interval '5 minutes','delivered' FROM servers WHERE id=$1`,
+          [
+            serverId,
+            command,
+            cipher(key).seal({ type: "PREPARE_UPGRADE", release }),
+          ],
+        );
+        expect((await request(files).get(path + "/artifact")).status).toBe(401);
+        const download = () =>
+          request(files)
+            .get(path + "/artifact")
+            .set("Authorization", "Bearer " + credential);
+        const authorized = await download();
+        expect(authorized.status).toBe(200);
+        expect(Number(authorized.headers["content-length"])).toBe(body.length);
+        await db.pool.query("UPDATE servers SET state='active' WHERE id=$1", [
+          serverId,
+        ]);
+        expect((await download()).status).toBe(403);
+        await db.pool.query("UPDATE servers SET state='paused' WHERE id=$1", [
+          serverId,
+        ]);
+        await db.pool.query(
+          "UPDATE agent_commands SET expires_at=now()-interval '1 second' WHERE id=$1",
+          [command],
+        );
+        expect((await download()).status).toBe(403);
+      } finally {
+        await rm(directory, { recursive: true, force: true });
+      }
+    });
+    it("drains an approved canary and resumes only after its committed healthy heartbeat", async () => {
+      const worker = randomUUID();
+      const directory = await mkdtemp(join(tmpdir(), "worker-key-"));
+      const keyPath = join(directory, "release.pub");
+      const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+      await writeFile(
+        keyPath,
+        publicKey.export({ type: "spki", format: "pem" }),
+      );
+      const document = releaseDocument.parse({
+        id: randomUUID(),
+        architecture: "amd64",
+        version: "0.1.0",
+        sequence: 1,
+        sha256: "b".repeat(64),
+        artifactUrl:
+          "https://github.com/example/ci/releases/download/v1/worker.tar.gz",
+        artifactBytes: 10,
+        build: {
+          commit: "a".repeat(40),
+          architecture: "amd64",
+          nodeMajor: 24,
+          nodeAbi: 137,
+          glibc: "2.39",
+        },
+      });
+      const signed = {
+        document,
+        signature: sign(
+          null,
+          Buffer.from(JSON.stringify(document)),
+          privateKey,
+        ).toString("base64"),
+      };
+      try {
+        const capabilities = {
+          architecture: "amd64",
+          cpu: 6,
+          memoryMb: 16384,
+          availableMemoryMb: 14000,
+          diskGb: 100,
+          cpuPercent: 1,
+          memoryPercent: 15,
+          pressure: false,
+          linux: true,
+          cgroupV2: true,
+          verified: true,
+          images: [],
+        };
+        const report = { upgradeReady: true, scheduling: "enabled" };
+        await db.pool.query(
+          `INSERT INTO servers(id,name,mode,state,credential_expires_at,heartbeat_at,capabilities,agent_state,configuration)
+           VALUES($1,'upgrade canary','dedicated','standby',now()+interval '1 day',now(),$2,$3,'{}')`,
+          [worker, capabilities, report],
+        );
+        await db.pool.query(
+          "UPDATE system_settings SET value=jsonb_set(value,'{paused}','false') WHERE key='scheduler'",
+        );
+        // Previous scheduling cases may retain switch history, so end any pending test switch before this scenario.
+        await db.pool.query(
+          "UPDATE server_switch_operations SET state='cancelled' WHERE state IN ('requested','validating','draining','waiting_for_cleanup','blocked','activating')",
+        );
+        const tick = () => advanceWorkerRollout(db, cipher(key), 60);
+        await approveWorkerRollout(
+          db,
+          keyPath,
+          { workers: [worker], manifests: [signed] },
+          "test",
+        );
+        await tick();
+        expect((await workerRolloutStatus(db))?.current).toBeUndefined();
+        await setWorkerRollout(db, { status: "running" }, "test");
+        await tick();
+        expect((await workerRolloutStatus(db))?.current?.id).toBe(worker);
+        await tick();
+        expect(
+          (await workerRolloutStatus(db))?.current?.command,
+        ).toBeUndefined();
+        const heartbeat = async (installedRelease?: object) =>
+          db.pool.query(
+            "UPDATE servers SET heartbeat_at=now(),agent_state=$2 WHERE id=$1",
+            [worker, { ...report, scheduling: "draining", installedRelease }],
+          );
+        await heartbeat();
+        await tick();
+        expect((await workerRolloutStatus(db))?.current?.command).toBeTruthy();
+        const installed = {
+          id: document.id,
+          version: document.version,
+          commit: document.build!.commit,
+          sequence: 1,
+        };
+        await heartbeat({ ...installed, pending: true });
+        await tick();
+        expect((await workerRolloutStatus(db))?.finished).toEqual([]);
+        await heartbeat(installed);
+        await tick();
+        expect((await workerRolloutStatus(db))?.finished).toEqual([worker]);
+        await tick();
+        expect((await workerRolloutStatus(db))?.status).toBe("completed");
+        expect(
+          (
+            await db.pool.query("SELECT state FROM servers WHERE id=$1", [
+              worker,
+            ])
+          ).rows[0].state,
+        ).toBe("standby");
+        await setWorkerRollout(db, { status: "revoked" }, "test");
+        expect((await workerRolloutStatus(db))?.status).toBe("revoked");
+      } finally {
+        await rm(directory, { recursive: true, force: true });
+      }
     });
     it("retains an overlap window when rotating credentials and revokes access immediately", async () => {
       const rotated = await request(app)

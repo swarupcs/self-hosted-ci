@@ -165,6 +165,16 @@ export const heartbeatSchema = z.strictObject({
   agent: z
     .strictObject({
       scheduling: z.enum(["enabled", "paused", "draining"]),
+      upgradeReady: z.literal(true).optional(),
+      installedRelease: z
+        .strictObject({
+          id: z.uuid(),
+          version: z.string().max(40),
+          commit: z.string().regex(/^[a-f0-9]{40}$/),
+          sequence: z.number().int().positive(),
+          pending: z.literal(true).optional(),
+        })
+        .optional(),
       upgrade: z
         .strictObject({
           id: z.uuid(),

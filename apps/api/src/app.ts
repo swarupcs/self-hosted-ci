@@ -1,3 +1,11 @@
+import { constants } from "node:fs";
+import { open } from "node:fs/promises";
+import { join } from "node:path";
+import { pipeline } from "node:stream/promises";
+import {
+  maxWorkerArtifactBytes,
+  releaseEnvelope,
+} from "@self-hosted-ci/engine/security/releases";
 import express, {
   type Request,
   type Response,
@@ -35,6 +43,11 @@ import { servers } from "./routes/servers.js";
 import { scheduling } from "./routes/scheduling.js";
 import { repositories } from "./routes/repositories.js";
 import { insights } from "./routes/insights.js";
+import {
+  approveWorkerRollout,
+  setWorkerRollout,
+  workerRolloutStatus,
+} from "./worker-rollout.js";
 import { openapi } from "./openapi.js";
 import "./types.js";
 
@@ -406,7 +419,7 @@ export function createApp(
           );
           const cmd = (
             await c.query(
-              "UPDATE agent_commands SET state=$3,payload='' WHERE id=$1 AND server_id=$2 RETURNING type,runner_name",
+              "UPDATE agent_commands SET state=$3,payload=CASE WHEN type='PREPARE_UPGRADE' AND $3='completed' THEN payload ELSE '' END WHERE id=$1 AND server_id=$2 RETURNING type,runner_name",
               [e.commandId, s.id, state],
             )
           ).rows[0];
@@ -451,7 +464,102 @@ export function createApp(
       generation: s.generation,
       rotate: !!s.rotation_requested,
       runtimeRecoverySupported: true,
+      workerUpgradeSupported: true,
     });
+  });
+  agent.get("/upgrades/:releaseId/restore", async (req, res) => {
+    const id = z.uuid().parse(req.params.releaseId);
+    const revoked = await db.pool.query(
+      "SELECT 1 FROM scheduler_state WHERE key=$1",
+      ["worker-release-revoked:" + id],
+    );
+    res.sendStatus(revoked.rowCount ? 403 : 204);
+  });
+  agent.get("/upgrades/:commandId/:releaseId/:action", async (req, res) => {
+    const { commandId, releaseId, action } = z
+      .strictObject({
+        commandId: z.uuid(),
+        releaseId: z.uuid(),
+        action: z.enum(["authorize", "artifact", "running"]),
+      })
+      .parse(req.params);
+    const s = res.locals.server;
+    const result = await db.pool.query(
+      `SELECT c.payload,s.capabilities,s.agent_state,s.heartbeat_at,s.credential_expires_at,s.state FROM agent_commands c JOIN servers s ON s.id=c.server_id
+       WHERE c.id=$1 AND s.id=$2 AND c.type='PREPARE_UPGRADE'
+         AND c.generation=s.generation AND c.expires_at>now()
+         AND s.state IN ('standby','paused','maintenance','draining')
+         AND s.agent_state->>'scheduling' IN ('paused','draining')
+         AND c.state IN ('delivered','completed') AND c.payload!=''
+         AND NOT EXISTS (SELECT 1 FROM job_reservations WHERE server_id=s.id)
+         AND NOT EXISTS (SELECT 1 FROM scheduler_state WHERE key='worker-release-revoked:' || $3)`,
+      [commandId, s.id, releaseId],
+    );
+    if (!result.rows.length) {
+      res.sendStatus(403);
+      return;
+    }
+    const {
+      release: { document },
+    } = z
+      .object({ release: releaseEnvelope })
+      .parse(crypt.open(result.rows[0].payload));
+    if (
+      document.id !== releaseId ||
+      !document.build ||
+      !document.artifactBytes
+    ) {
+      res.sendStatus(403);
+      return;
+    }
+    if (action === "running") {
+      const worker = result.rows[0];
+      const installed = worker.agent_state?.installedRelease;
+      if (
+        installed?.id !== releaseId ||
+        installed.commit !== document.build.commit ||
+        workerHealth(worker, env.AGENT_OFFLINE_THRESHOLD_SECONDS).issues.length
+      ) {
+        res.sendStatus(409);
+        return;
+      }
+      res.sendStatus(204);
+      return;
+    }
+    if (action === "authorize") {
+      res.sendStatus(204);
+      return;
+    }
+    if (
+      !env.WORKER_ARTIFACT_DIRECTORY ||
+      document.artifactSource !== "control-plane"
+    ) {
+      res.sendStatus(404);
+      return;
+    }
+    const file = await open(
+      join(env.WORKER_ARTIFACT_DIRECTORY, document.sha256 + ".tar.gz"),
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+    ).catch(() => undefined);
+    if (!file) {
+      res.sendStatus(404);
+      return;
+    }
+    try {
+      const stat = await file.stat();
+      if (
+        !stat.isFile() ||
+        stat.size !== document.artifactBytes ||
+        stat.size > maxWorkerArtifactBytes
+      ) {
+        res.sendStatus(404);
+        return;
+      }
+      res.type("application/gzip").setHeader("Content-Length", stat.size);
+      await pipeline(file.createReadStream({ autoClose: false }), res);
+    } finally {
+      await file.close();
+    }
   });
   agent.get("/commands", async (_req, res) => {
     const s = res.locals.server;
@@ -544,6 +652,29 @@ export function createApp(
     next();
   });
   admin.use(sessionRoutes(db, env, cookie));
+  admin.get("/worker-rollout", async (_req, res) =>
+    res.json(await workerRolloutStatus(db)),
+  );
+  admin.post("/worker-rollout/approve", recentAuth(env), async (req, res) => {
+    if (!env.WORKER_RELEASE_PUBLIC_KEY_FILE) {
+      res.sendStatus(503);
+      return;
+    }
+    res
+      .status(201)
+      .json(
+        await approveWorkerRollout(
+          db,
+          env.WORKER_RELEASE_PUBLIC_KEY_FILE,
+          req.body,
+          res.locals.session.userId,
+        ),
+      );
+  });
+  admin.patch("/worker-rollout", recentAuth(env), async (req, res) => {
+    res.json(await setWorkerRollout(db, req.body, res.locals.session.userId));
+  });
+
   for (const [path, query] of Object.entries(lists))
     admin.get("/" + path, async (req, res) => {
       const page = z.coerce

@@ -27,6 +27,7 @@ export const releaseDocument = z.strictObject({
     );
   }, "Use a reviewed GitHub release artifact URL"),
   build: workerBuild.optional(),
+  artifactSource: z.literal("control-plane").optional(),
   artifactBytes: z
     .number()
     .int()
@@ -61,18 +62,26 @@ function compatibleBuild(
   );
 }
 
-export function verifyRelease(raw: unknown, publicKey: string, arch: string) {
-  const v = releaseEnvelope.parse(raw);
+export function verifyReleaseSignature(raw: unknown, publicKey: string) {
+  const release = releaseEnvelope.parse(raw);
   if (
-    v.document.architecture !== arch ||
-    (v.document.build && !compatibleBuild(v.document.build, arch)) ||
     !verify(
       null,
-      Buffer.from(JSON.stringify(v.document)),
+      Buffer.from(JSON.stringify(release.document)),
       publicKey,
-      Buffer.from(v.signature, "base64"),
+      Buffer.from(release.signature, "base64"),
     )
   )
-    throw new Error("Release signature or native architecture rejected");
-  return v;
+    throw new Error("Release signature rejected");
+  return release;
+}
+
+export function verifyRelease(raw: unknown, publicKey: string, arch: string) {
+  const release = verifyReleaseSignature(raw, publicKey);
+  if (
+    release.document.architecture !== arch ||
+    (release.document.build && !compatibleBuild(release.document.build, arch))
+  )
+    throw new Error("Native release compatibility rejected");
+  return release;
 }

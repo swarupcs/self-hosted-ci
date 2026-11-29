@@ -3,6 +3,7 @@ Description=Watch for a verified CI agent upgrade request
 
 [Path]
 PathExists=/var/lib/self-hosted-ci-agent/upgrades/request.json
+PathExists=/opt/.self-hosted-ci-upgrade/transaction.json
 Unit=self-hosted-ci-agent-upgrade.service
 
 [Install]
