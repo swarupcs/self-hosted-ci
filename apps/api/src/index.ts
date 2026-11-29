@@ -18,6 +18,7 @@ import {
   advanceWorkerRollout,
   reconcileWorkerApproval,
 } from "./worker-rollout.js";
+import { QueueSignals, coalescedTask } from "./queue-signals.js";
 import { autoMigrate } from "./auto-migrate.js";
 const env = envSchema.parse(process.env),
   db = database(env.DATABASE_URL),
@@ -41,18 +42,29 @@ try {
   process.exit(1);
 }
 notificationTarget();
-const github = process.env.GITHUB_APP_ID ? new GitHub(loadConfig()) : undefined;
+const github = process.env.GITHUB_APP_ID
+  ? new GitHub(loadConfig(), undefined, env.GITHUB_RATE_LIMIT_RESERVE)
+  : undefined;
 const scheduler = github
   ? new Scheduler(db, github, cipher(env.COMMAND_ENCRYPTION_KEY), {
       offlineSeconds: env.AGENT_OFFLINE_THRESHOLD_SECONDS,
     })
   : undefined;
-const sync = github ? new GitHubSync(db, github) : undefined;
-const server = createApp(db, env, scheduler, sync).listen(env.PORT, () =>
-  log.info(
-    { port: env.PORT, scheduler: !!scheduler },
-    "Control plane listening",
-  ),
+const sync = github
+  ? new GitHubSync(db, github, {
+      activeSeconds: env.GITHUB_ACTIVE_POLL_SECONDS,
+      idleSeconds: env.GITHUB_IDLE_POLL_SECONDS,
+      hintBatch: env.GITHUB_HINT_BATCH_SIZE,
+    })
+  : undefined;
+const signals = new QueueSignals();
+const server = createApp(db, env, scheduler, sync, signals).listen(
+  env.PORT,
+  () =>
+    log.info(
+      { port: env.PORT, scheduler: !!scheduler },
+      "Control plane listening",
+    ),
 );
 // SSE connections stay open; keep-alive stays above typical reverse-proxy idle limits.
 server.keepAliveTimeout = 65000;
@@ -61,6 +73,34 @@ let busy = false,
   lastSync = 0,
   lastApproval = 0,
   stopping = false;
+const schedulingTask = coalescedTask(
+  async () => {
+    if (!stopping) await scheduler?.tick();
+  },
+  () => log.warn("Scheduler tick failed; durable work will be retried"),
+);
+const hintTask = coalescedTask(
+  async () => {
+    if (!stopping && env.EVENT_DRIVEN_QUEUE) await sync?.syncHints();
+  },
+  () =>
+    log.warn(
+      "Targeted GitHub synchronization failed; durable hints will be retried",
+    ),
+);
+const stopSignals = env.EVENT_DRIVEN_QUEUE
+  ? signals.listen(
+      db,
+      (signal) => {
+        if (signal === "github") hintTask.wake();
+        else schedulingTask.wake();
+      },
+      () =>
+        log.warn(
+          "Queue notification listener unavailable; periodic reconciliation continues",
+        ),
+    )
+  : undefined;
 const loop = async () => {
   if (busy || stopping) return;
   busy = true;
@@ -69,8 +109,8 @@ const loop = async () => {
       await sync.sync();
       await confirmOperations(db);
       lastSync = Date.now();
+      schedulingTask.wake();
     }
-    await scheduler?.tick();
     if (
       scheduler &&
       env.WORKER_RELEASE_PUBLIC_KEY_FILE &&
@@ -106,7 +146,16 @@ const loop = async () => {
     busy = false;
   }
 };
-const timer = setInterval(() => void loop(), 5000);
+const reconcileQueue = () => {
+  hintTask.wake();
+  schedulingTask.wake();
+};
+const queueTimer = setInterval(
+  reconcileQueue,
+  env.QUEUE_RECONCILE_SECONDS * 1000,
+);
+const inventoryTimer = setInterval(() => void loop(), 5000);
+reconcileQueue();
 void loop();
 let tasksBusy = false;
 const taskTimer = setInterval(() => {
@@ -124,7 +173,9 @@ const retention = setInterval(() => {
 void maintain(db).catch(() => log.error("Retention failed"));
 async function shutdown() {
   stopping = true;
-  clearInterval(timer);
+  clearInterval(queueTimer);
+  clearInterval(inventoryTimer);
+  stopSignals?.();
   clearInterval(retention);
   clearInterval(taskTimer);
   server.close();
@@ -133,7 +184,8 @@ async function shutdown() {
   timeout.unref();
   // Durable state is already in PostgreSQL; waiting lets in-flight transactions finish and
   // releases advisory scheduler leadership with the session.
-  while (busy || tasksBusy) await new Promise((r) => setTimeout(r, 100));
+  while (busy || tasksBusy || schedulingTask.busy || hintTask.busy)
+    await new Promise((r) => setTimeout(r, 100));
   await db.pool.end();
   clearTimeout(timeout);
 }

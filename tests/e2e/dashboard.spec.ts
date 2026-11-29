@@ -296,6 +296,12 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
     await expect(page.getByText("Repository is not trusted")).toBeVisible();
     await page.goto("/jobs/71");
     await expect(page.getByText("Repository is not trusted")).toBeVisible();
+    const timing = page.getByRole("region", { name: "Job timing" });
+    await expect(
+      timing.getByText("terminating", { exact: true }),
+    ).toBeVisible();
+    await timing.getByText("Stage timestamps", { exact: true }).click();
+    await expect(timing.getByText("reserved", { exact: true })).toBeVisible();
     for (const [path, heading] of [
       ["/analytics", "Analytics"],
       ["/backups", "Backups"],
@@ -318,6 +324,15 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
   test("keeps the shell during navigation and dialogs open until closed", async ({
     page,
   }) => {
+    await db.pool.query(
+      "INSERT INTO repositories(id,name,eligible,policy,metadata) VALUES(8,'dialog-app',true,'{}','{}')",
+    );
+    await db.pool.query(
+      "INSERT INTO workflow_runs(id,repo_id,attempt,status,branch,event,head_repo_id,metadata) VALUES(80,8,1,'queued','main','push',8,'{}')",
+    );
+    await db.pool.query(
+      "INSERT INTO jobs(id,repo_id,run_id,attempt,status,labels,metadata) VALUES(81,8,80,1,'queued','[]','{}')",
+    );
     await page.setViewportSize({ width: 1280, height: 900 });
     await page.goto("/");
     await page.getByLabel("Email", { exact: true }).fill("browser@example.com");
@@ -351,17 +366,21 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
     ).toEqual({ sessionChecks: 0, sameSidebar: true });
 
     // A row dialog keeps typed input through a data refresh and an outside click.
-    await page.getByRole("button", { name: "Edit policy" }).click();
+    const repository = page.getByRole("row").filter({ hasText: "dialog-app" });
+    await repository.getByRole("button", { name: "Edit policy" }).click();
     const dialog = page.getByRole("dialog");
     const branches = dialog.getByLabel("Allowed branches");
     await branches.fill("main, release");
     await db.pool.query(
-      "INSERT INTO jobs(id,repo_id,run_id,attempt,status,labels,metadata) VALUES(72,7,70,1,'queued','[]','{}')",
+      "INSERT INTO jobs(id,repo_id,run_id,attempt,status,labels,metadata) VALUES(82,8,80,1,'queued','[]','{}')",
     );
     // Lists refresh every 15 seconds and after live events.
-    await expect(page.locator("td", { hasText: "2 queued" })).toHaveCount(1, {
-      timeout: 25000,
-    });
+    await expect(page.locator("tr", { hasText: "dialog-app" })).toContainText(
+      "2 queued",
+      {
+        timeout: 25000,
+      },
+    );
     await expect(dialog).toBeVisible();
     await expect(branches).toHaveValue("main, release");
     await page.mouse.click(5, 5);

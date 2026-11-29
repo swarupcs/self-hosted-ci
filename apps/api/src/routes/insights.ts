@@ -1,3 +1,4 @@
+import { jobTiming, timingPercentiles } from "../job-timing.js";
 import express from "express";
 import { z } from "zod";
 import type { DB } from "@self-hosted-ci/database";
@@ -33,7 +34,7 @@ const range = z
   });
 // Execution and queue durations derive from GitHub timestamps; rows without them are excluded, not zeroed.
 const durations = `WITH j AS (
-  SELECT j.*,r.name AS repo_name,(j.metadata->>'started_at')::timestamptz AS started,(j.metadata->>'completed_at')::timestamptz AS completed,(wr.metadata->>'created_at')::timestamptz AS queued
+  SELECT j.*,r.name AS repo_name,(j.metadata->>'started_at')::timestamptz AS started,(j.metadata->>'completed_at')::timestamptz AS completed,coalesce(j.metadata->>'queued_at',wr.metadata->>'created_at')::timestamptz AS queued
   FROM jobs j JOIN repositories r ON r.id=j.repo_id JOIN workflow_runs wr ON wr.id=j.run_id
   WHERE j.updated_at BETWEEN $1 AND $2)`;
 export function insights(db: DB, env: Environment): express.Router {
@@ -143,6 +144,18 @@ export function insights(db: DB, env: Environment): express.Router {
       charts: { jobs: series.rows, utilization: metrics.rows },
     });
   });
+  router.get("/jobs/:id/timing", async (req, res) => {
+    const id = z
+      .string()
+      .regex(/^[0-9]{1,18}$/)
+      .parse(req.params.id);
+    const data = await jobTiming(db, id);
+    if (!data) {
+      res.sendStatus(404);
+      return;
+    }
+    res.json(data);
+  });
   router.get("/analytics", async (req, res) => {
     const parsed = range.safeParse(req.query);
     if (!parsed.success) {
@@ -162,6 +175,7 @@ export function insights(db: DB, env: Environment): express.Router {
       provisioning,
       utilization,
       startup,
+      latency,
       github,
     ] = await Promise.all([
       db.pool.query(
@@ -200,6 +214,7 @@ export function insights(db: DB, env: Environment): express.Router {
         "SELECT avg(extract(epoch FROM o.created_at-r.created_at)) AS startup_seconds,avg(extract(epoch FROM d.created_at-c.created_at)) FILTER (WHERE c.created_at IS NOT NULL) AS cleanup_seconds FROM runner_instances ri JOIN LATERAL (SELECT created_at FROM runner_lifecycle_events WHERE runner_name=ri.name AND state='reserved' ORDER BY id LIMIT 1) r ON true LEFT JOIN LATERAL (SELECT created_at FROM runner_lifecycle_events WHERE runner_name=ri.name AND state='online' ORDER BY id LIMIT 1) o ON true LEFT JOIN LATERAL (SELECT created_at FROM runner_lifecycle_events WHERE runner_name=ri.name AND state='terminating' ORDER BY id LIMIT 1) c ON true LEFT JOIN LATERAL (SELECT created_at FROM runner_lifecycle_events WHERE runner_name=ri.name AND state='destroyed' ORDER BY id LIMIT 1) d ON true WHERE ri.created_at BETWEEN $1 AND $2",
         args,
       ),
+      timingPercentiles(db, from, to),
       db.pool.query(
         "SELECT value FROM scheduler_state WHERE key='github-failures'",
       ),
@@ -217,6 +232,7 @@ export function insights(db: DB, env: Environment): express.Router {
         ...provisioning.rows[0],
         githubApiFailures: github.rows[0]?.value?.count ?? 0,
       },
+      latency,
       series: series.rows,
       repositories: repos.rows,
       servers: servers.rows,

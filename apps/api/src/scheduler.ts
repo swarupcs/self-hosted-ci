@@ -148,7 +148,7 @@ export class Scheduler {
     }
     const jobs = (
       await this.db.pool.query(
-        `SELECT j.*,r.name AS repo_name,r.policy,r.eligible,wr.workflow_id,wr.branch,wr.event,wr.head_repo_id,wr.metadata AS run_metadata,f.retry_after,f.attempts AS failures FROM jobs j JOIN repositories r ON r.id=j.repo_id JOIN workflow_runs wr ON wr.id=j.run_id LEFT JOIN registration_failures f ON f.job_id=j.id WHERE j.status='queued' AND NOT EXISTS(SELECT 1 FROM job_reservations x WHERE x.job_id=j.id) ORDER BY r.last_served_at NULLS FIRST,j.updated_at LIMIT 100`,
+        `SELECT j.*,r.name AS repo_name,r.policy,r.eligible,wr.workflow_id,wr.branch,wr.event,wr.head_repo_id,wr.metadata AS run_metadata,f.retry_after,f.attempts AS failures FROM jobs j JOIN repositories r ON r.id=j.repo_id JOIN workflow_runs wr ON wr.id=j.run_id LEFT JOIN registration_failures f ON f.job_id=j.id WHERE j.status='queued' AND j.attempt=wr.attempt AND NOT EXISTS(SELECT 1 FROM job_reservations x WHERE x.job_id=j.id) ORDER BY r.last_served_at NULLS FIRST,j.updated_at LIMIT 100`,
       )
     ).rows;
     if (!jobs.length) return;
@@ -216,9 +216,9 @@ export class Scheduler {
           await this.decide(job.id, reason, !policy.trusted || !job.eligible);
           continue;
         }
-        const created = job.run_metadata?.created_at
-          ? new Date(job.run_metadata.created_at).getTime()
-          : Date.now();
+        const queuedAt =
+          job.metadata?.queued_at ?? job.run_metadata?.created_at;
+        const created = queuedAt ? new Date(queuedAt).getTime() : Date.now();
         if (Date.now() - created > settings.maxQueueAgeHours * 3600000) {
           await this.decide(
             job.id,
@@ -267,7 +267,7 @@ export class Scheduler {
               cap.images.some((i) => i.verified && i.image === p.image),
           );
           if (!p) continue;
-          const outcome = await this.reserve(job, policy.maximum, server, p);
+          const outcome = await this.reserve(job, server, p);
           if (typeof outcome === "string") {
             last = `${server.name}: ${outcome}`;
             continue;
@@ -306,7 +306,6 @@ export class Scheduler {
   /** Transactionally reserves capacity. Returns the runner name or the reason it was refused. */
   async reserve(
     job: Row,
-    repoMaximum: number,
     server: Row,
     p: Row,
   ): Promise<
@@ -325,20 +324,31 @@ export class Scheduler {
           server.id,
         ])
       ).rows[0];
-      const repository = (
+      const current = (
         await c.query(
-          "SELECT eligible,policy FROM repositories WHERE id=$1 FOR SHARE",
-          [job.repo_id],
+          `SELECT r.eligible,r.policy,wr.workflow_id,wr.branch,wr.event,
+                  wr.head_repo_id,j.labels
+             FROM jobs j JOIN repositories r ON r.id=j.repo_id
+             JOIN workflow_runs wr ON wr.id=j.run_id
+            WHERE j.id=$1 AND j.repo_id=$2 AND j.attempt=$3
+              AND j.attempt=wr.attempt AND j.status='queued'
+            FOR NO KEY UPDATE OF r FOR SHARE OF j,wr`,
+          [job.id, job.repo_id, job.attempt],
         )
       ).rows[0];
-      const policy = policySchema.safeParse(repository?.policy);
+      if (!current) return "GitHub job state changed before reservation";
+      const policy = policySchema.safeParse(current.policy);
       if (
         !policy.success ||
+        !current.eligible ||
         !policy.data.trusted ||
         !policy.data.enabled ||
         policy.data.paused ||
-        desiredRouting(policy.data, repository.eligible, job.workflow_id) ===
-          "github-hosted"
+        desiredRouting(policy.data, current.eligible, current.workflow_id) ===
+          "github-hosted" ||
+        !policy.data.branches.includes(current.branch) ||
+        !policy.data.events.includes(current.event) ||
+        String(current.head_repo_id) !== String(job.repo_id)
       )
         return "Repository trust or runner routing changed before reservation";
       if (latest.paused) return "Global scheduling was paused";
@@ -350,6 +360,8 @@ export class Scheduler {
         return "Worker scheduling is paused or draining";
       if (
         cap.architecture !== p.architecture ||
+        (policy.data.profile && policy.data.profile !== p.name) ||
+        !compatible(current.labels, p.name, p.architecture, this.instance) ||
         !cap.images.some((image) => image.verified && image.image === p.image)
       )
         return "Worker image or architecture changed before reservation";
@@ -378,7 +390,7 @@ export class Scheduler {
           )
         ).rows[0].count,
       );
-      if (repoCount >= repoMaximum)
+      if (repoCount >= policy.data.maximum)
         return "Repository concurrency limit reached";
       const rows = (
         await c.query(
@@ -538,10 +550,16 @@ export class Scheduler {
             r.job_id,
             "Runner exited without an assigned job",
           );
-        const remote = (await this.github.runners(r.repo_name)).find(
-          (x) => x.name === r.name,
-        );
-        if (remote) await this.github.remove(r.repo_name, remote.id);
+        // A locally confirmed cleanup can delete the known registration
+        // directly. GitHub returns 404 when an ephemeral runner already left.
+        if (r.github_id)
+          await this.github.remove(r.repo_name, Number(r.github_id));
+        else {
+          const remote = (await this.github.runners(r.repo_name)).find(
+            (x) => x.name === r.name,
+          );
+          if (remote) await this.github.remove(r.repo_name, remote.id);
+        }
         await transaction(this.db, async (c) => {
           await c.query(
             "UPDATE runner_instances SET state='destroyed',completed_at=coalesce(completed_at,now()),updated_at=now() WHERE name=$1",

@@ -356,11 +356,41 @@ export function RunDetail({ id }: { id: string }) {
     </>
   );
 }
+export const queueStages: Record<string, string> = {
+  webhook: "Webhook delivery",
+  discovery: "Job discovery",
+  scheduler: "Scheduling",
+  registration: "JIT registration",
+  commandDelivery: "Command delivery",
+  containerCreation: "Container creation",
+  provisioning: "Runner provisioning",
+  githubAssignment: "GitHub assignment",
+  queueToStart: "Queue to start",
+  cleanup: "Cleanup",
+};
+
+export function queueDuration(seconds: number | null) {
+  return seconds !== null && seconds < 1
+    ? `${Math.round(seconds * 1000)} ms`
+    : duration(seconds);
+}
+
 export function JobDetail({ id }: { id: string }) {
   const q = useQuery({
     queryKey: ["entity", "jobs", id],
     queryFn: () => request(`entities/jobs/${id}`),
     refetchInterval: 10000,
+  });
+  const timing = useQuery({
+    queryKey: ["job-timing", id],
+    queryFn: () =>
+      request<{
+        stage: string;
+        reason: string | null;
+        times: Record<string, string | null>;
+        seconds: Record<string, number | null>;
+      }>(`jobs/${id}/timing`),
+    refetchInterval: 5000,
   });
   if (q.isLoading) return <Loading />;
   if (q.error && !q.data)
@@ -416,7 +446,7 @@ export function JobDetail({ id }: { id: string }) {
       <KeyValues
         entries={[
           ["Labels", <code key="l">{JSON.stringify(j.labels)}</code>],
-          ["Waiting reason", row?.waiting_reason],
+          ["Waiting reason", timing.data?.reason ?? row?.waiting_reason],
           ["Assigned server", row?.server_name],
           [
             "Runner",
@@ -442,6 +472,33 @@ export function JobDetail({ id }: { id: string }) {
           ["Attempt", j.attempt],
         ]}
       />
+      {timing.data && (
+        <section className="panel" aria-label="Job timing">
+          <h3>Job timing</h3>
+          <p>
+            <Badge value={timing.data.stage} />
+          </p>
+          <KeyValues
+            entries={Object.entries(timing.data.seconds)
+              .filter(([, seconds]) => seconds !== null)
+              .map(([key, seconds]) => [
+                queueStages[key] ?? key,
+                queueDuration(seconds),
+              ])}
+          />
+          <details>
+            <summary>Stage timestamps</summary>
+            <KeyValues
+              entries={Object.entries(timing.data.times)
+                .filter(([, at]) => at)
+                .map(([key, at]) => [
+                  key.replace(/([a-z])([A-Z])/g, "$1 $2"),
+                  new Date(at!).toLocaleString(),
+                ])}
+            />
+          </details>
+        </section>
+      )}
       <h3>Status history</h3>
       <ul className="list">
         {q.data.history.map((h: any) => (

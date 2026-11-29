@@ -4,6 +4,8 @@ import {
   reconcileRepositoryRouting,
   saveRoutingReport,
 } from "./runner-routing.js";
+import { jobStage } from "./github-hints.js";
+import { notifyQueue } from "./queue-signals.js";
 import { GitHub } from "@self-hosted-ci/engine/github/github.client";
 /** Reasons a discovered repository may not execute on self-hosted infrastructure. */
 export function eligibilityReasons(
@@ -38,11 +40,245 @@ export function eligibilityReasons(
     );
   return reasons;
 }
+type GithubRun = Awaited<
+  ReturnType<GitHub["api"]["rest"]["actions"]["getWorkflowRun"]>
+>["data"];
+type WorkflowRun = Pick<
+  GithubRun,
+  | "run_attempt"
+  | "status"
+  | "conclusion"
+  | "head_branch"
+  | "event"
+  | "html_url"
+  | "name"
+  | "created_at"
+  | "updated_at"
+> & {
+  id: number | bigint;
+  workflow_id: number | bigint;
+  head_repository?: { id: number | bigint } | null;
+};
+type GithubJob = Awaited<
+  ReturnType<GitHub["api"]["rest"]["actions"]["getJobForWorkflowRun"]>
+>["data"];
+type WorkflowJob = Pick<
+  GithubJob,
+  | "name"
+  | "html_url"
+  | "created_at"
+  | "started_at"
+  | "completed_at"
+  | "run_attempt"
+  | "status"
+  | "conclusion"
+  | "labels"
+> & {
+  id: number | bigint;
+  runner_id?: number | bigint | null;
+};
+const statusStage = (
+  column: typeof schema.jobs.status | typeof schema.workflowRuns.status,
+) =>
+  sql`CASE ${column} WHEN 'completed' THEN 3 WHEN 'in_progress' THEN 2 WHEN 'queued' THEN 1 ELSE 0 END`;
+
 export class GitHubSync {
   constructor(
     readonly db: DB,
     readonly github: GitHub,
+    readonly options = { activeSeconds: 30, idleSeconds: 300, hintBatch: 8 },
   ) {}
+  async persistRun(repoId: number, run: WorkflowRun) {
+    const table = schema.workflowRuns;
+    const values = {
+      attempt: run.run_attempt ?? 1,
+      status: run.status ?? "unknown",
+      conclusion: run.conclusion,
+      branch: run.head_branch,
+      event: run.event,
+      headRepoId:
+        run.head_repository?.id == null ? null : Number(run.head_repository.id),
+      metadata: {
+        html_url: run.html_url,
+        name: run.name,
+        created_at: run.created_at,
+        updated_at: run.updated_at,
+      },
+    };
+    await this.db.orm
+      .insert(table)
+      .values({
+        id: Number(run.id),
+        repoId,
+        workflowId: Number(run.workflow_id),
+        ...values,
+      })
+      .onConflictDoUpdate({
+        target: table.id,
+        set: { ...values, updatedAt: sql`now()` },
+        setWhere: sql`${table.repoId}=${repoId} AND
+        (${table.attempt}<${values.attempt} OR (${table.attempt}=${values.attempt}
+          AND ${statusStage(table.status)}<=${jobStage(values.status)}))`,
+      });
+  }
+
+  async persistJob(
+    repoId: number,
+    runId: number,
+    runAttempt: number,
+    job: WorkflowJob,
+    webhookAt?: Date | null,
+  ) {
+    const table = schema.jobs;
+    const metadata = {
+      name: job.name,
+      html_url: job.html_url,
+      queued_at: job.created_at ?? null,
+      started_at: jobStage(job.status) >= 2 ? job.started_at : null,
+      completed_at: job.completed_at,
+      ...(webhookAt ? { queued_webhook_at: webhookAt.toISOString() } : {}),
+    };
+    const values = {
+      attempt: job.run_attempt ?? runAttempt,
+      status: job.status,
+      conclusion: job.conclusion,
+      labels: job.labels,
+      runnerId: job.runner_id ? Number(job.runner_id) : null,
+    };
+    const save = (orm: Pick<DB["orm"], "insert">) =>
+      orm
+        .insert(table)
+        .values({
+          id: Number(job.id),
+          repoId,
+          runId,
+          ...values,
+          metadata: { ...metadata, discovered_at: new Date().toISOString() },
+        })
+        .onConflictDoUpdate({
+          target: table.id,
+          set: {
+            ...values,
+            metadata: sql`${table.metadata} || jsonb_strip_nulls(${JSON.stringify(metadata)}::jsonb)`,
+            updatedAt: sql`now()`,
+          },
+          setWhere: sql`${table.repoId}=${repoId} AND ${table.runId}=${runId} AND
+          (${table.attempt}<${values.attempt} OR (${table.attempt}=${values.attempt}
+            AND ${statusStage(table.status)}<=${jobStage(values.status)}))`,
+        })
+        .returning({ id: table.id });
+    if (webhookAt === undefined) {
+      await save(this.db.orm);
+    } else {
+      await transaction(this.db, async (c, tx) => {
+        if ((await save(tx)).length) await notifyQueue(c, "scheduler");
+      });
+    }
+  }
+
+  /** Pull authenticated job/run details without scanning workflows or changing repository routing. */
+  async syncHints() {
+    if (Date.now() < this.github.blockedUntil) return;
+    const lease = await this.db.pool.connect();
+    let leader = false;
+    try {
+      leader = (
+        await lease.query("SELECT pg_try_advisory_lock(192734,6) AS locked")
+      ).rows[0].locked;
+      if (!leader) return;
+      const rows = (
+        await lease.query<{
+          job_id: string;
+          repo_id: string;
+          run_id: string;
+          delivery_id: string;
+          stage: number;
+          attempts: number;
+          name: string;
+          eligible: boolean;
+          queued_webhook_at: Date | null;
+        }>(
+          `SELECT h.*,r.name,r.eligible FROM github_job_hints h
+         JOIN repositories r ON r.id=h.repo_id
+         WHERE h.next_attempt_at<=now()
+         ORDER BY h.next_attempt_at,h.job_id LIMIT $1`,
+          [this.options.hintBatch],
+        )
+      ).rows;
+      for (const hint of rows) {
+        if (Date.now() < this.github.blockedUntil) break;
+        const done = () =>
+          lease.query(
+            "DELETE FROM github_job_hints WHERE job_id=$1 AND delivery_id=$2",
+            [hint.job_id, hint.delivery_id],
+          );
+        if (!hint.eligible) {
+          await done();
+          continue;
+        }
+        try {
+          const base = { owner: this.github.c.github.owner, repo: hint.name };
+          const [jobResult, runResult] = await Promise.all([
+            this.github.api.request(
+              "GET /repos/{owner}/{repo}/actions/jobs/{job_id}",
+              { ...base, job_id: Number(hint.job_id) },
+            ),
+            this.github.api.request(
+              "GET /repos/{owner}/{repo}/actions/runs/{run_id}",
+              { ...base, run_id: Number(hint.run_id) },
+            ),
+          ]);
+          const job = jobResult.data,
+            run = runResult.data;
+          if (
+            job.id !== Number(hint.job_id) ||
+            job.run_id !== Number(hint.run_id) ||
+            run.id !== Number(hint.run_id) ||
+            run.repository.id !== Number(hint.repo_id) ||
+            eligibilityReasons(run.repository, base.owner).length
+          ) {
+            await done();
+            continue;
+          }
+          if (jobStage(job.status) < hint.stage)
+            throw new Error("GitHub state has not caught up");
+          await this.persistRun(Number(hint.repo_id), run);
+          await this.persistJob(
+            Number(hint.repo_id),
+            run.id,
+            run.run_attempt ?? 1,
+            job,
+            hint.queued_webhook_at,
+          );
+          await done();
+        } catch {
+          if (hint.attempts >= 5) {
+            // Ordinary reconciliation can still discover this job.
+            await done();
+          } else {
+            await lease.query(
+              `UPDATE github_job_hints SET attempts=attempts+1,
+                next_attempt_at=greatest(now()+$3::int*interval '1 second',to_timestamp($4::double precision/1000))
+                WHERE job_id=$1 AND delivery_id=$2`,
+              [
+                hint.job_id,
+                hint.delivery_id,
+                2 ** hint.attempts,
+                this.github.blockedUntil || 0,
+              ],
+            );
+          }
+        }
+      }
+    } finally {
+      if (leader)
+        await lease
+          .query("SELECT pg_advisory_unlock(192734,6)")
+          .catch(() => {});
+      lease.release();
+    }
+  }
+
   async sync(force = false) {
     const lease = await this.db.pool.connect();
     const orm = ormFor(lease);
@@ -254,36 +490,7 @@ export class GitHubSync {
           }
         for (const run of runs.values()) {
           const runId = Number(run.id);
-          const values = {
-            attempt: run.run_attempt ?? 1,
-            status: run.status ?? "unknown",
-            conclusion: run.conclusion,
-            branch: run.head_branch,
-            event: run.event,
-            headRepoId:
-              run.head_repository?.id == null
-                ? null
-                : Number(run.head_repository.id),
-            metadata: {
-              html_url: run.html_url,
-              name: run.name,
-              created_at: run.created_at,
-              updated_at: run.updated_at,
-            },
-          };
-          // The run_attempt_history trigger records each attempt as it changes.
-          await this.db.orm
-            .insert(runsTable)
-            .values({
-              id: runId,
-              repoId: r.id,
-              workflowId: run.workflow_id,
-              ...values,
-            })
-            .onConflictDoUpdate({
-              target: runsTable.id,
-              set: { ...values, updatedAt: sql`now()` },
-            });
+          await this.persistRun(r.id, run);
           const attempts = schema.workflowRunAttempts;
           const known = new Set(
             (
@@ -332,33 +539,17 @@ export class GitHubSync {
               filter: "all" as const,
             },
           );
-          for (const job of jobs) {
-            const values = {
-              attempt: job.run_attempt ?? run.run_attempt ?? 1,
-              status: job.status,
-              conclusion: job.conclusion,
-              labels: job.labels,
-              runnerId: job.runner_id || null,
-              metadata: {
-                name: job.name,
-                html_url: job.html_url,
-                started_at: job.started_at,
-                completed_at: job.completed_at,
-              },
-            };
-            await this.db.orm
-              .insert(schema.jobs)
-              .values({ id: job.id, repoId: r.id, runId, ...values })
-              .onConflictDoUpdate({
-                target: schema.jobs.id,
-                set: { ...values, updatedAt: sql`now()` },
-              });
-          }
+          for (const job of jobs)
+            await this.persistJob(r.id, runId, run.run_attempt ?? 1, job);
         }
         const active = [...runs.values()].some(
           (run) => run.status !== "completed",
         );
-        await pollIn(r.id, active ? 30 : 300, true);
+        await pollIn(
+          r.id,
+          active ? this.options.activeSeconds : this.options.idleSeconds,
+          true,
+        );
       }
       const [count] = await orm
         .select({ n: sql<number>`count(*)::int` })

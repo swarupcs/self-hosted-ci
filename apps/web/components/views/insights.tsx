@@ -1,4 +1,5 @@
 "use client";
+import { queueDuration, queueStages } from "./actions";
 import Link from "next/link";
 import dynamic from "next/dynamic";
 import { useState } from "react";
@@ -124,6 +125,43 @@ function AnalyticsBody({ d }: { d: any }) {
           {s.githubApiFailures}
         </Stat>
       </div>
+      {d.latency?.length > 0 && (
+        <section className="panel">
+          <h2>Self-hosted job latency</h2>
+          <div className="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Stage</th>
+                  <th>Samples</th>
+                  <th>p50</th>
+                  <th>p95</th>
+                  <th>p99</th>
+                </tr>
+              </thead>
+              <tbody>
+                {d.latency.map(
+                  (row: {
+                    stage: string;
+                    samples: number;
+                    p50: number;
+                    p95: number | null;
+                    p99: number | null;
+                  }) => (
+                    <tr key={row.stage}>
+                      <td>{queueStages[row.stage] ?? row.stage}</td>
+                      <td>{row.samples}</td>
+                      <td>{queueDuration(row.p50)}</td>
+                      <td>{queueDuration(row.p95)}</td>
+                      <td>{queueDuration(row.p99)}</td>
+                    </tr>
+                  ),
+                )}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
       <div className="grid">
         <article className="panel">
           <h2>Outcomes</h2>
