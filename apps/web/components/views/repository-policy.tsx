@@ -2,7 +2,7 @@
 
 import { useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import type { RepositorySettings } from "@self-hosted-ci/shared";
+import type { RepositorySettings } from "@self-hosted-ci/shared/repository-settings";
 import { request } from "../../lib/api";
 import { Confirm, Editor, Failure, KeyValues, Loading } from "../ui";
 
