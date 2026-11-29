@@ -8,6 +8,7 @@ import { database } from "../../packages/database/src/index.js";
 import { createApp } from "../../apps/api/src/app.js";
 import { passwordHash, hash, cipher } from "../../apps/api/src/crypto.js";
 import { Scheduler } from "../../apps/api/src/scheduler.js";
+import { saveRoutingReport } from "../../apps/api/src/runner-routing.js";
 import {
   advanceWorkerRollout,
   approveWorkerRollout,
@@ -428,6 +429,23 @@ describe.skipIf(!url)(
         "DELETE FROM repository_trust_history WHERE repo_id=55",
       );
       await db.pool.query("DELETE FROM repositories WHERE id=55");
+    });
+    it("records workflow and default-branch drift once after a known revision changes", async () => {
+      const report = (day: number, defaultBranch: string, digit: string) => ({
+        checkedAt: new Date(Date.UTC(2026, 0, day)).toISOString(),
+        defaultBranch,
+        workflows: [{ id: 42, sourceSha: digit.repeat(40) }],
+      });
+      await saveRoutingReport(db, 1, report(1, "main", "a"));
+      await saveRoutingReport(db, 1, report(2, "trunk", "b"));
+      await saveRoutingReport(db, 1, report(1, "main", "a"));
+      await saveRoutingReport(db, 1, report(3, "trunk", "b"));
+      const events = await db.pool.query(
+        "SELECT detail FROM operational_events WHERE type='repository.workflow-drift'",
+      );
+      expect(events.rows).toEqual([
+        { detail: { target: "1", defaultBranch: true, workflowIds: [42] } },
+      ]);
     });
     it("does not terminate an unrelated actual job when the intended job completes", async () => {
       const fake = {

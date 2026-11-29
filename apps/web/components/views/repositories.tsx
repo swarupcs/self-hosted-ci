@@ -782,6 +782,32 @@ function Onboarding({ id }: { id: string }) {
               <p className="muted">
                 Triggers: {w.triggers.join(", ") || "none"}
               </p>
+              {w.sourceDrift && (
+                <p className="notice">
+                  Workflow source changed since routing was last checked.
+                </p>
+              )}
+              {w.reusableWorkflows?.length > 0 && (
+                <ul className="list">
+                  {w.reusableWorkflows.map(
+                    (item: {
+                      job: string;
+                      reference: string;
+                      revision: string | null;
+                      pinned: boolean;
+                    }) => (
+                      <li key={item.job}>
+                        {item.job} · <code>{item.reference}</code> ·{" "}
+                        {item.pinned
+                          ? "pinned commit"
+                          : item.revision
+                            ? "mutable reference"
+                            : "local workflow"}
+                      </li>
+                    ),
+                  )}
+                </ul>
+              )}
               {w.warnings.map((x: string) => (
                 <p className="notice" key={x}>
                   {x}

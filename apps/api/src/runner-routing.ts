@@ -12,6 +12,7 @@ import {
   effectiveRepositoryPolicy,
 } from "./repository-policy.js";
 import { inspectRunnerRouting, routingMigration } from "./inventory.js";
+import { z } from "zod";
 
 export const routingStateKey = (id: number) => "runner-routing:" + id;
 export const routingRequestKey = (id: number) => "runner-routing-request:" + id;
@@ -104,6 +105,7 @@ export async function reconcileRepositoryRouting(
   const reports = await Promise.all(
     workflows.slice(0, 30).map(async (workflow) => {
       let inspection: Report | undefined;
+      let sourceSha: string | undefined;
       let error: string | undefined;
       try {
         if (!workflowPath.test(workflow.path))
@@ -126,6 +128,7 @@ export async function reconcileRepositoryRouting(
           Buffer.from(data.content, "base64").toString("utf8"),
           instance,
         );
+        sourceSha = data.sha;
       } catch {
         error =
           "Workflow could not be inspected. Check the workflow path and Contents read permission.";
@@ -133,6 +136,7 @@ export async function reconcileRepositoryRouting(
       const effective = effectiveRepositoryPolicy(repo, settings, workflow.id);
       return {
         ...workflow,
+        sourceSha,
         effective,
         inspection: inspection && {
           ...inspection,
@@ -350,6 +354,7 @@ export async function reconcileRepositoryRouting(
   }
   const value = {
     checkedAt: new Date().toISOString(),
+    defaultBranch: repo.metadata.default_branch,
     desired: effective.desiredRunner,
     effective,
     workflows: reports,
@@ -366,11 +371,71 @@ export async function reconcileRepositoryRouting(
 }
 
 export async function saveRoutingReport(db: DB, id: number, value: unknown) {
-  await db.orm
-    .insert(schema.githubSyncState)
-    .values({ key: routingStateKey(id), value })
-    .onConflictDoUpdate({
-      target: schema.githubSyncState.key,
-      set: { value, updatedAt: sql`now()` },
-    });
+  await transaction(db, async (c, tx) => {
+    const key = routingStateKey(id);
+    const [existing] = await tx
+      .select({ value: schema.githubSyncState.value })
+      .from(schema.githubSyncState)
+      .where(eq(schema.githubSyncState.key, key))
+      .for("update");
+    const from = revisionReport.safeParse(existing?.value).data;
+    const to = revisionReport.safeParse(value).data;
+    if (from?.checkedAt && to?.checkedAt && from.checkedAt > to.checkedAt)
+      return;
+    const drift = workflowRevisionChanges(from, to);
+    if (drift.defaultBranch || drift.workflowIds.length)
+      await audit(
+        c,
+        "inventory",
+        "repository.workflow-drift",
+        String(id),
+        drift,
+      );
+    await tx
+      .insert(schema.githubSyncState)
+      .values({ key, value })
+      .onConflictDoUpdate({
+        target: schema.githubSyncState.key,
+        set: { value, updatedAt: sql`now()` },
+      });
+  });
+}
+
+const revisionReport = z.object({
+  checkedAt: z.iso.datetime().optional(),
+  defaultBranch: z.string().optional(),
+  workflows: z
+    .array(
+      z.object({
+        id: z.number(),
+        sourceSha: z
+          .string()
+          .regex(/^[a-f0-9]{40}$/)
+          .optional(),
+      }),
+    )
+    .default([]),
+});
+
+function workflowRevisionChanges(
+  from?: z.infer<typeof revisionReport>,
+  to?: z.infer<typeof revisionReport>,
+) {
+  const workflowIds: number[] = [];
+  if (from && to) {
+    const earlier = new Map(
+      from.workflows.map((item) => [item.id, item.sourceSha]),
+    );
+    for (const { id, sourceSha } of to.workflows)
+      if (sourceSha && earlier.get(id) && earlier.get(id) !== sourceSha)
+        workflowIds.push(id);
+  }
+  return {
+    workflowIds,
+    defaultBranch: Boolean(
+      from?.defaultBranch &&
+      to?.defaultBranch &&
+      from.defaultBranch !== to.defaultBranch,
+    ),
+  };
 }

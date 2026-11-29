@@ -164,6 +164,27 @@ export function inspectWorkflowFile(source: string, instance = "personal-ci") {
     triggers,
     warnings,
     jobs,
+    reusableWorkflows: entries.flatMap(([job, value]) => {
+      const reference = value?.uses;
+      if (typeof reference !== "string" || reference.length > 255) return [];
+      const remote =
+        /^[\w.-]+\/[\w.-]+\/\.github\/workflows\/[\w.-]+\.ya?ml@([\w./-]+)$/.exec(
+          reference,
+        );
+      if (
+        !remote &&
+        !/^\.\/\.github\/workflows\/[\w.-]+\.ya?ml$/.test(reference)
+      )
+        return [];
+      return [
+        {
+          job,
+          reference,
+          revision: remote?.[1] ?? null,
+          pinned: /^[a-f0-9]{40}$/i.test(remote?.[1] ?? ""),
+        },
+      ];
+    }),
     workflowPermissions: doc.has("permissions"),
   };
 }

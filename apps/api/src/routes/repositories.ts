@@ -712,6 +712,7 @@ export function repositories(
           workflows: z.array(
             z.object({
               id: z.union([z.string(), z.number()]),
+              sourceSha: z.string().optional(),
               routes: z
                 .array(
                   z.object({
@@ -799,6 +800,7 @@ export function repositories(
           Buffer.from(result.data.content, "base64").toString("utf8"),
           instance,
         );
+        const sourceSha = result.data.sha;
         const routing = routes.find((item) => String(item.id) === String(w.id));
         const selfHosted =
           desiredRouting(
@@ -857,6 +859,7 @@ export function repositories(
             !inspection.warnings.length;
           const synchronized =
             guarded &&
+            routing?.sourceSha === sourceSha &&
             routing?.routes.some(
               (route) =>
                 route.variable === guarded.variable &&
@@ -878,6 +881,7 @@ export function repositories(
           state: w.state,
           editUrl: `${repo.metadata?.html_url ?? ""}/edit/${repo.metadata?.default_branch ?? "main"}/${w.path}`,
           workflowId: Number(w.id),
+          sourceDrift: !!routing?.sourceSha && routing.sourceSha !== sourceSha,
           ...inspection,
           jobs,
         });

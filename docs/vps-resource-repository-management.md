@@ -8,7 +8,7 @@ This checklist tracks phased delivery. The first commit records the starting poi
 - [x] Phase 3. Enforce worker-specific infrastructure floors and CI ceilings, with opt-in adaptive admission and capacity wait reasons. Additional placement scoring and recommendations remain open.
 - [ ] Phase 4 partial. Host alerts, reboot observation, and managed runner maintenance preview are published. Runtime disk accounting, cleanup policy, and live reboot validation remain open.
 - [x] Phase 5. Inspect bounded repository metadata and workflows, report stack evidence, recommend profiles, and show self-hosted readiness. Dependency traversal and deep technology detection remain open.
-- [ ] Phase 6 partial. Private policy templates and one-selector draft workflow migration are published. Full drift history, workflow revision guidance, and broader adoption proposals remain open.
+- [ ] Phase 6 partial. Private policy templates and one-selector draft workflow migration are published. Workflow source and default-branch drift are recorded, and referenced revisions are displayed. Full configuration drift coverage, a reviewed revision catalog, and broader adoption proposals remain open.
 - [ ] Phase 7 in progress. Verify migrations, mixed-version compatibility, security, dashboard behavior, and deployment instructions.
 
 ## Starting point
@@ -64,3 +64,12 @@ The **Onboarding** tab can preview standard Node.js, monorepo, browser, and ligh
 The **Reviewed runner migration** panel previews a one-line diff for a supported literal GitHub-hosted Linux job. It preserves existing triggers, permissions, test commands and dependencies. The new selector falls back to the original hosted runner unless the event is a push to the protected default branch and the recognized routing flag is set. Unsupported events, anchored or architecture-specific selections, and additional infrastructure require independent review. The preview can be copied without GitHub write permissions.
 
 Opening a draft requires recent administrator authentication, explicit confirmation, an unchanged base and preview, and the installed GitHub App's **Contents: write**, **Workflows: write**, and **Pull requests: write**. The API verifies immutable repository identity and branch protection before proposing a change. The branch name derives from the reviewed change, and a retry verifies the existing commit before opening or returning its pull request. A mocked GitHub test covers an interrupted branch, duplicate drafts, and unrelated file changes. A real migration draft on a disposable repository and broader workflow adoption remain pending.
+
+A successful routing scan stores the observed workflow blob revision. A later scan records known file or default-branch changes in the existing audit and operational event streams. Pending inspection changes are shown in **Onboarding**. Guarded routing readiness uses the same blob the reconciler inspected. Reusable workflow references display the declared revision and whether it uses a full commit SHA. This checkpoint provides no revision upgrade catalog and does not resolve third-party workflow contents.
+
+## Deployment and verification
+
+1. Deploy the API and Vercel dashboard from the same reviewed commit. Keep the existing `NEXT_PUBLIC_API_URL`. This branch adds no migration. If the installation is behind, run `node packages/database/dist/migrate.js` from the reviewed API container with the existing migration-role URL. Use [Dokploy deployment](dokploy-deployment.md) for the role and readiness checks.
+2. Roll out the signed agent using [worker upgrades](upgrades.md). Review host metrics on a drained worker before opting into adaptive admission. Keep fixed mode for an older worker until its telemetry is available.
+3. Verify the five metric ranges, the maintenance preview, and durable reservations using a staging worker. On a disposable private repository, confirm that a source preview matches its protected default branch and an opened draft only changes the reviewed selector. Review the GitHub App grants before exercising the optional draft write path.
+4. Record remaining acceptance results in this checklist and the draft PR. Production AMD64/ARM64 timing, runtime filesystem and cache storage accounting, and cleanup/reboot exercises still require live infrastructure.
