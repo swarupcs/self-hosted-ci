@@ -375,9 +375,12 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
       "INSERT INTO jobs(id,repo_id,run_id,attempt,status,labels,metadata) VALUES(82,8,80,1,'queued','[]','{}')",
     );
     // Lists refresh every 15 seconds and after live events.
-    await expect(repository.getByText("2 queued")).toBeVisible({
-      timeout: 25000,
-    });
+    await expect(page.locator("tr", { hasText: "dialog-app" })).toContainText(
+      "2 queued",
+      {
+        timeout: 25000,
+      },
+    );
     await expect(dialog).toBeVisible();
     await expect(branches).toHaveValue("main, release");
     await page.mouse.click(5, 5);
