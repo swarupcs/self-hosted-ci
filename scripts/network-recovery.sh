@@ -43,7 +43,7 @@ quarantine() {
     return 0
   fi
   if [[ "$action" == enable ]]; then
-    printf 'table inet self_hosted_ci_quarantine { chain output { type filter hook output priority -20; policy accept; meta skuid %s drop; } }\n' "$uid"
+    printf 'table inet self_hosted_ci_quarantine {\n chain output { type filter hook output priority -20; policy accept; meta skuid %s drop; }\n}\n' "$uid"
   else
     printf 'delete table inet self_hosted_ci_quarantine\n'
   fi
