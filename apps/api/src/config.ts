@@ -91,6 +91,18 @@ export const envSchema = z.object({
     .min(100)
     .max(1000)
     .default(100),
+  BUILD_CACHE_DIRECTORY: z.string().startsWith("/").optional(),
+  BUILD_CACHE_TOKEN_KEY: z
+    .string()
+    .regex(/^[a-f\d]{64}$/i)
+    .optional(),
+  BUILD_CACHE_QUOTA_MB: z.coerce
+    .number()
+    .int()
+    .min(16)
+    .max(65_536)
+    .default(4096),
+  BUILD_CACHE_ARTIFACT_MB: z.coerce.number().int().min(1).max(256).default(64),
   APP_URL: optionalUrl,
   API_URL: optionalUrl,
   WORKER_RELEASE_PUBLIC_KEY_FILE: z.string().startsWith("/").optional(),

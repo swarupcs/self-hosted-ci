@@ -1,3 +1,4 @@
+import { configuredBuildCache } from "./build-cache.js";
 import { database } from "@self-hosted-ci/database";
 import { loadConfig } from "@self-hosted-ci/engine/config/config.loader";
 import { GitHub } from "@self-hosted-ci/engine/github/github.client";
@@ -59,7 +60,8 @@ const sync = github
     })
   : undefined;
 const signals = new QueueSignals();
-const server = createApp(db, env, scheduler, sync, signals).listen(
+const buildCache = configuredBuildCache(db, env);
+const server = createApp(db, env, scheduler, sync, signals, buildCache).listen(
   env.PORT,
   () =>
     log.info(
@@ -176,6 +178,14 @@ const failureIndex = coalescedTask(
 );
 const failureTimer = setInterval(() => failureIndex.wake(), 30_000);
 failureIndex.wake();
+const cacheCleanup = coalescedTask(
+  async () => {
+    if (!stopping) await buildCache?.clean();
+  },
+  () => log.warn("Build cache cleanup deferred"),
+);
+const cacheTimer = setInterval(() => cacheCleanup.wake(), 60_000);
+if (buildCache) cacheCleanup.wake();
 const retention = setInterval(() => {
   void maintain(db).catch(() => log.error("Retention failed"));
 }, 3600000);
@@ -186,6 +196,7 @@ async function shutdown() {
   clearInterval(inventoryTimer);
   stopSignals?.();
   clearInterval(retention);
+  clearInterval(cacheTimer);
   clearInterval(failureTimer);
   clearInterval(taskTimer);
   server.close();
@@ -199,7 +210,8 @@ async function shutdown() {
     tasksBusy ||
     schedulingTask.busy ||
     hintTask.busy ||
-    failureIndex.busy
+    failureIndex.busy ||
+    cacheCleanup.busy
   )
     await new Promise((r) => setTimeout(r, 100));
   await db.pool.end();
