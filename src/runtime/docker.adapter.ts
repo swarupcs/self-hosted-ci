@@ -138,7 +138,13 @@ export class Docker {
       this.invalidateImages();
       throw new RuntimeError("ROOTLESS_DOCKER_UNSUPPORTED");
     }
-    const disk = statfsSync(info.DockerRootDir);
+    const disk = statfsSync(info.DockerRootDir, { bigint: true });
+    const storage = {
+      totalBytes: Number(disk.blocks * disk.bsize),
+      availableBytes: Number(disk.bavail * disk.bsize),
+      freeInodes: Number(disk.ffree),
+      totalInodes: Number(disk.files),
+    };
     return {
       rootless: true,
       cgroupV2: true,
@@ -146,7 +152,8 @@ export class Docker {
       runnerDns,
       verifiedAt,
       checkedAt,
-      diskGb: (Number(disk.bavail) * Number(disk.bsize)) / 1073741824,
+      diskGb: storage.availableBytes / 1073741824,
+      storage,
     };
   }
   async list(
@@ -407,12 +414,17 @@ export class Docker {
     }
   }
 
-  async remove(name: string) {
+  async remove(name: string, stoppedOnly = false) {
     const row = (await this.list()).find(
       (container) => container.name === name,
     );
-    if (!row) return;
-    await this.command(["rm", "--force", "--volumes", row.id]);
+    if (!row || (stoppedOnly && row.running)) return;
+    await this.command([
+      "rm",
+      ...(stoppedOnly ? [] : ["--force"]),
+      "--volumes",
+      row.id,
+    ]);
     if ((await this.list()).some((c) => c.name === name))
       throw new Error("Removal not confirmed");
   }

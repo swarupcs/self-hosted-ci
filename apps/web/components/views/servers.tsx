@@ -25,12 +25,265 @@ const Chart = dynamic(() => import("../chart"), {
   ssr: false,
   loading: () => <p className="muted">Loading chart…</p>,
 });
+
+const gib = (bytes: number) => `${(bytes / 1024 ** 3).toFixed(2)} GiB`;
+const pressurePercent = (n?: number) => (n == null ? null : `${n.toFixed(2)}%`);
+
+function HostResourceSummary({
+  current,
+}: {
+  current?: {
+    stale: boolean;
+    sample: {
+      sampledAt: number;
+      bootTime?: number;
+      logicalCpus: number;
+      load: number[];
+      ioWaitPercent?: number;
+      memory: {
+        total: number;
+        available: number;
+        cached: number;
+        buffers: number;
+        reclaimable: number;
+      };
+      swap: {
+        total: number;
+        free: number;
+        inPagesPerSecond?: number;
+        outPagesPerSecond?: number;
+      };
+      disk?: {
+        total: number;
+        available: number;
+        inodes: number;
+        freeInodes: number;
+      };
+      pressure: { cpu?: number; memory?: number; io?: number };
+      network?: { receiveBytesPerSecond?: number; sendBytesPerSecond?: number };
+      oomKills?: number;
+    };
+  };
+}) {
+  if (!current)
+    return (
+      <p className="muted">
+        Host measurements are unavailable for this worker.
+      </p>
+    );
+  const { sample, stale } = current;
+  const { memory, swap, disk, network } = sample;
+  const swapActivity =
+    swap.inPagesPerSecond !== undefined && swap.outPagesPerSecond !== undefined
+      ? `${swap.inPagesPerSecond.toFixed(1)} in / ${swap.outPagesPerSecond.toFixed(1)} out pages/s`
+      : null;
+  const net =
+    network?.receiveBytesPerSecond !== undefined &&
+    network.sendBytesPerSecond !== undefined
+      ? `${Math.round(network.receiveBytesPerSecond / 1024)} received / ${Math.round(network.sendBytesPerSecond / 1024)} sent KiB/s`
+      : null;
+  return (
+    <section>
+      <h3>Host resources</h3>
+      <p className="muted">
+        {stale ? "Stale measurement" : "Last measured"} ·{" "}
+        {new Date(sample.sampledAt).toLocaleString()}
+      </p>
+      <KeyValues
+        entries={[
+          ["Logical CPUs", sample.logicalCpus],
+          [
+            "Load averages (1, 5, 15 minutes)",
+            sample.load.map((n) => n.toFixed(2)).join(" / "),
+          ],
+          ["CPU I/O wait", pressurePercent(sample.ioWaitPercent)],
+          ["CPU pressure (10 seconds)", pressurePercent(sample.pressure.cpu)],
+          [
+            "Available physical memory",
+            `${gib(memory.available)} of ${gib(memory.total)}`,
+          ],
+          [
+            "Cached / buffers / reclaimable",
+            [memory.cached, memory.buffers, memory.reclaimable]
+              .map(gib)
+              .join(" / "),
+          ],
+          [
+            "Memory pressure (10 seconds)",
+            pressurePercent(sample.pressure.memory),
+          ],
+          ["Swap used", `${gib(swap.total - swap.free)} of ${gib(swap.total)}`],
+          ["Swap activity", swapActivity],
+          [
+            "Available on agent state filesystem",
+            disk ? `${gib(disk.available)} of ${gib(disk.total)}` : null,
+          ],
+          [
+            "Free inodes on agent state filesystem",
+            disk?.inodes ? disk.freeInodes.toLocaleString() : null,
+          ],
+          ["I/O pressure (10 seconds)", pressurePercent(sample.pressure.io)],
+          ["Network activity (excludes loopback)", net],
+          ["OOM kills since boot", sample.oomKills],
+          [
+            "Last boot",
+            sample.bootTime ? new Date(sample.bootTime).toLocaleString() : null,
+          ],
+        ]}
+      />
+    </section>
+  );
+}
 const networkInputLabels = {
   firewall: "Firewall rules",
   routes: "Routes",
   addresses: "Addresses",
   dns: "DNS",
 };
+
+const hostEventNames = {
+  "worker.host-reboot": "Worker reboot observed",
+  "worker.host-oom": "Host OOM kill observed",
+  "worker.host-disk-low": "Low space or inodes on the agent state filesystem",
+  "worker.host-disk-recovered": "Agent state filesystem recovered",
+};
+
+function MaintenancePreview({ id }: { id: string }) {
+  const [open, setOpen] = useState(false);
+  const preview = useQuery({
+    queryKey: ["server-maintenance-preview", id],
+    queryFn: () =>
+      request<{
+        diskConstrained: boolean | null;
+        runtimeStorage?: {
+          totalBytes: number;
+          availableBytes: number;
+          totalInodes: number;
+          freeInodes: number;
+          observedAt: number;
+        } | null;
+        managedRunners: {
+          name: string;
+          state: string;
+          reserved: boolean;
+          disk_gb: number;
+        }[];
+        hostEvents: {
+          id: string;
+          type: keyof typeof hostEventNames;
+          created_at: string;
+        }[];
+      }>(`servers/${id}/maintenance-preview`),
+    enabled: open,
+    refetchInterval: open ? 30_000 : false,
+  });
+  const storage = useQuery({
+    queryKey: ["build-cache-storage"],
+    queryFn: () =>
+      request<{
+        configured: boolean;
+        storedBytes: string;
+        reservedBytes: string;
+        quotaBytes: number;
+        expiredEntries: string;
+        filesystem: { availableBytes: string } | null;
+      }>("build-cache/storage"),
+    enabled: open,
+  });
+  const runtimeStorage = preview.data?.runtimeStorage;
+  return (
+    <details onToggle={(e) => setOpen(e.currentTarget.open)}>
+      <summary>Maintenance preview</summary>
+      {preview.isLoading && <Loading />}
+      {preview.error && (
+        <Failure error={preview.error} retry={() => preview.refetch()} />
+      )}
+      {preview.data && (
+        <>
+          <h3>Rootless runtime filesystem</h3>
+          {runtimeStorage ? (
+            <p>
+              {gib(runtimeStorage.availableBytes)} of{" "}
+              {gib(runtimeStorage.totalBytes)} available ·{" "}
+              {runtimeStorage.freeInodes.toLocaleString()} free inodes ·
+              observed{" "}
+              {timeAgo(new Date(runtimeStorage.observedAt).toISOString())}
+            </p>
+          ) : (
+            <p>Runtime filesystem measurements are unavailable.</p>
+          )}
+          {storage.data?.configured && (
+            <>
+              <h3>Control plane build cache</h3>
+              <p>
+                {gib(Number(storage.data.storedBytes))} stored ·{" "}
+                {gib(Number(storage.data.reservedBytes))} reserved ·{" "}
+                {gib(storage.data.quotaBytes)} quota
+              </p>
+              {storage.data.filesystem && (
+                <p>
+                  {gib(Number(storage.data.filesystem.availableBytes))}{" "}
+                  available on the cache filesystem
+                </p>
+              )}
+              <p>
+                {storage.data.expiredEntries} expired entries without active
+                transfers
+              </p>
+              <Confirm
+                label="Trim expired build cache"
+                detail="Evict up to 32 expired cache entries across repositories. Active transfers are preserved."
+                run={async () => {
+                  await request("build-cache/storage/trim", "POST", {
+                    confirmed: true,
+                  });
+                  await storage.refetch();
+                }}
+              />
+            </>
+          )}
+          <h3>Managed runner records</h3>
+          <p className="muted">
+            Reservations stay held until cleanup is confirmed locally and on
+            GitHub. Disk values are requested allocations.
+          </p>
+          {preview.data.managedRunners.length ? (
+            <ul className="list">
+              {preview.data.managedRunners.map((runner) => (
+                <li key={runner.name}>
+                  <Link href={`/runners/${encodeURIComponent(runner.name)}`}>
+                    {runner.name}
+                  </Link>{" "}
+                  <Badge value={runner.state} />
+                  {" · "}
+                  {runner.disk_gb} GiB requested
+                  {runner.reserved ? " · reserved" : ""}
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p>No unresolved managed runner records.</p>
+          )}
+          <h3>Host health history</h3>
+          {preview.data.diskConstrained && (
+            <p>The last reported state filesystem is constrained.</p>
+          )}
+          {preview.data.hostEvents.length ? (
+            <ul className="list">
+              {preview.data.hostEvents.map((event) => (
+                <li key={event.id}>
+                  {hostEventNames[event.type]} · {timeAgo(event.created_at)}
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p>No health transitions recorded.</p>
+          )}
+        </>
+      )}
+    </details>
+  );
+}
 
 function networkInputNames(inputs: string[]) {
   return Object.entries(networkInputLabels)
@@ -934,6 +1187,10 @@ export function ServerDetail({ id }: { id: string }) {
     refetchInterval: 10000,
   });
   const [hours, setHours] = useState(24);
+  const resourcePolicy = useQuery({
+    queryKey: ["server-resource-policy", id],
+    queryFn: () => request(`servers/${id}/resource-policy`),
+  });
   const metrics = useQuery({
     queryKey: ["metric-history", id, hours],
     queryFn: () => request(`servers/${id}/metrics?hours=${hours}`),
@@ -1063,15 +1320,35 @@ export function ServerDetail({ id }: { id: string }) {
           [
             "Metrics",
             <section key="m">
+              <HostResourceSummary current={s.hostResources} />
+              {resourcePolicy.data && (
+                <Editor
+                  title="Resource admission policy"
+                  label="Edit resource policy"
+                  description="Fixed mode retains configured concurrency. Adaptive mode also checks recent host pressure. Active jobs continue when available capacity drops."
+                  initial={resourcePolicy.data}
+                  submit={async (value) => {
+                    const result = await request(
+                      `servers/${id}/resource-policy`,
+                      "PUT",
+                      value,
+                    );
+                    await resourcePolicy.refetch();
+                    return result;
+                  }}
+                />
+              )}
               <label>
                 Range
                 <select
                   value={hours}
                   onChange={(e) => setHours(Number(e.target.value))}
                 >
+                  <option value={0.25}>Last 15 minutes</option>
                   <option value={1}>Last hour</option>
                   <option value={24}>Last 24 hours</option>
                   <option value={168}>Last 7 days</option>
+                  <option value={720}>Last 30 days</option>
                 </select>
               </label>
               {metrics.data?.items?.length ? (
@@ -1113,6 +1390,7 @@ export function ServerDetail({ id }: { id: string }) {
           [
             "Health",
             <section key="h">
+              <MaintenancePreview id={id} />
               {s.readiness && (
                 <WorkerReadiness id={id} readiness={s.readiness} />
               )}

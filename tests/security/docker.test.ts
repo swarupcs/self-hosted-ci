@@ -80,6 +80,29 @@ it("never destroys containers outside the instance ownership label", async () =>
   );
 });
 
+it("uses a non-forced deletion for stopped orphan reconciliation", async () => {
+  const docker = new Docker(config());
+  const row = {
+    name: `personal-ci-1-personal-ci-${architecture()}-abcdef123456`,
+    id: "fixture",
+    running: true,
+    exitCode: 0,
+    oom: false,
+    created: 0,
+  };
+  const list = vi
+    .spyOn(docker, "list")
+    .mockResolvedValueOnce([row])
+    .mockResolvedValueOnce([{ ...row, running: false }])
+    .mockResolvedValueOnce([]);
+  const command = vi.spyOn(docker, "command").mockResolvedValue("");
+  await docker.remove(row.name, true);
+  expect(command).not.toHaveBeenCalled();
+  await docker.remove(row.name, true);
+  expect(list).toHaveBeenCalledTimes(3);
+  expect(command).toHaveBeenCalledWith(["rm", "--volumes", "fixture"]);
+});
+
 it("rejects approved image references with anonymous Docker volumes", async () => {
   const docker = new Docker(config());
   vi.spyOn(docker, "command").mockResolvedValue(

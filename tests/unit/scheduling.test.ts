@@ -48,6 +48,49 @@ describe("scheduling candidate selection", () => {
     server(b, { architecture: "arm64", priority: 10 }),
     server(c, { priority: 50, load: 0.5 }),
   ];
+  it("uses configured ranking only inside the eligible repository placement", () => {
+    const workers = [
+      server(a, { priority: 1, load: 0.9, headroom: 0.1 }),
+      server(b, { priority: 20, load: 0.2, headroom: 0.4 }),
+      server(c, { priority: 30, load: 0.5, headroom: 0.7 }),
+    ];
+    expect(
+      ids(
+        selectCandidates(
+          settings({ mode: "automatic", placementStrategy: "least-loaded" }),
+          policy(),
+          workers,
+        ),
+      ),
+    ).toEqual([b, c, a]);
+    expect(
+      ids(
+        selectCandidates(
+          settings({ mode: "automatic", placementStrategy: "headroom" }),
+          policy(),
+          workers,
+        ),
+      ),
+    ).toEqual([c, b, a]);
+    expect(
+      ids(
+        selectCandidates(
+          settings({ mode: "automatic", placementStrategy: "headroom" }),
+          policy({ assignment: "pool", serverIds: [a, b] }),
+          workers,
+        ),
+      ),
+    ).toEqual([b, a]);
+    expect(
+      ids(
+        selectCandidates(
+          settings({ placementStrategy: "headroom" }),
+          policy(),
+          workers,
+        ),
+      ),
+    ).toEqual([a]);
+  });
   it("uses only the active server in single-active mode", () => {
     expect(ids(selectCandidates(settings(), policy(), fleet))).toEqual([a]);
   });

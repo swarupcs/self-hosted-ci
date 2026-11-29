@@ -8,6 +8,7 @@ import { database } from "../../packages/database/src/index.js";
 import { createApp } from "../../apps/api/src/app.js";
 import { passwordHash, hash, cipher } from "../../apps/api/src/crypto.js";
 import { Scheduler } from "../../apps/api/src/scheduler.js";
+import { saveRoutingReport } from "../../apps/api/src/runner-routing.js";
 import {
   advanceWorkerRollout,
   approveWorkerRollout,
@@ -174,6 +175,120 @@ describe.skipIf(!url)(
         });
       expect(r.status).toBe(403);
     });
+    it("accepts bounded host telemetry while keeping old heartbeats compatible", async () => {
+      const capabilities = {
+        architecture: "amd64",
+        cpu: 6,
+        memoryMb: 16384,
+        availableMemoryMb: 14000,
+        diskGb: 100,
+        cpuPercent: 1,
+        memoryPercent: 15,
+        pressure: false,
+        linux: true,
+        cgroupV2: true,
+        verified: true,
+        images: [],
+      };
+      const beat = (hostResources?: object, runtimeStorage?: object) =>
+        request(app)
+          .post("/api/v1/agent/heartbeat")
+          .set("Authorization", "Bearer " + credential)
+          .send({
+            version: 1,
+            capabilities,
+            runners: [],
+            events: [],
+            hostResources,
+            runtimeStorage,
+          });
+      const sample = {
+        sampledAt: Date.now(),
+        bootTime: Date.now() - 86_400_000,
+        logicalCpus: 6,
+        load: [0.1, 0.2, 0.3],
+        memory: {
+          total: 16384,
+          available: 14000,
+          cached: 150,
+          buffers: 0,
+          reclaimable: 10,
+        },
+        swap: { total: 100, free: 0, inPagesPerSecond: 0 },
+        pressure: {},
+      };
+      expect(
+        (
+          await beat({
+            ...sample,
+            memory: { ...sample.memory, available: 20000 },
+          })
+        ).status,
+      ).toBe(400);
+      const runtimeStorage = {
+        totalBytes: 5000,
+        availableBytes: 1200,
+        totalInodes: 100,
+        freeInodes: 30,
+      };
+      expect(
+        (await beat(sample, { ...runtimeStorage, availableBytes: 6000 }))
+          .status,
+      ).toBe(400);
+      const reply = await beat(sample, runtimeStorage);
+      expect(reply.status).toBe(200);
+      expect(reply.body.hostResourceIntervalSeconds).toBe(15);
+      expect(reply.body.runtimeStorageSupported).toBe(true);
+      const storagePreview = await request(app)
+        .get(`/api/v1/servers/${serverId}/maintenance-preview`)
+        .set("Cookie", cookie);
+      expect(storagePreview.body.runtimeStorage).toEqual({
+        ...runtimeStorage,
+        observedAt: expect.any(Number),
+      });
+      expect(
+        (await beat({ ...sample, sampledAt: sample.sampledAt - 100 })).status,
+      ).toBe(200);
+      expect(
+        (await beat({ ...sample, sampledAt: sample.sampledAt + 120_000 }))
+          .status,
+      ).toBe(200);
+      expect((await beat()).status).toBe(200);
+      const read = await request(app)
+        .get(`/api/v1/servers/${serverId}`)
+        .set("Cookie", cookie);
+      expect(read.body.hostResources).toEqual({ sample, stale: false });
+      expect(read.body.capabilities.hostResources).toBeUndefined();
+      expect(
+        (
+          await db.pool.query(
+            "SELECT data->'hostResources' AS host FROM server_metrics WHERE server_id=$1",
+            [serverId],
+          )
+        ).rows,
+      ).toEqual([{ host: sample }]);
+      for (const hours of [0.25, 720]) {
+        const history = await request(app)
+          .get(`/api/v1/servers/${serverId}/metrics?hours=${hours}`)
+          .set("Cookie", cookie);
+        expect(history.status).toBe(200);
+        expect(history.body.items[0]).toMatchObject({ cpu: 1, memory: 15 });
+      }
+      const reboot = {
+        ...sample,
+        sampledAt: sample.sampledAt + 1000,
+        bootTime: sample.bootTime + 3600_000,
+      };
+      expect((await beat(reboot)).status).toBe(200);
+      expect((await beat(reboot)).status).toBe(200);
+      const preview = await request(app)
+        .get(`/api/v1/servers/${serverId}/maintenance-preview`)
+        .set("Cookie", cookie);
+      expect(preview.status).toBe(200);
+      expect(
+        preview.body.hostEvents.map((event: { type: string }) => event.type),
+      ).toEqual(["worker.host-reboot"]);
+    });
     it("persists one reservation under concurrent scheduler ticks and delivers an authenticated command", async () => {
       const image = "ghcr.io/example/runner@sha256:" + "a".repeat(64),
         profile = randomUUID();
@@ -242,6 +357,24 @@ describe.skipIf(!url)(
       } as unknown as GitHub;
       const a = new Scheduler(db, fake, cipher(key)),
         b = new Scheduler(db, fake, cipher(key));
+      const updatePolicy = (policy: object) =>
+        request(app)
+          .put(`/api/v1/servers/${serverId}/resource-policy`)
+          .set("Cookie", cookie)
+          .set("Origin", env.WEB_ORIGINS)
+          .set("X-CSRF-Token", csrf)
+          .send(policy);
+      expect((await updatePolicy({ maxCiCpu: 1 })).status).toBe(200);
+      await a.tick();
+      expect(calls).toBe(0);
+      expect(
+        (
+          await db.pool.query(
+            "SELECT reason FROM job_scheduling_decisions WHERE job_id=20",
+          )
+        ).rows[0].reason,
+      ).toMatch(/CI CPU limit/);
+      expect((await updatePolicy({})).status).toBe(200);
       await Promise.all([a.tick(), b.tick()]);
       expect(calls).toBe(1);
       expect(
@@ -260,6 +393,98 @@ describe.skipIf(!url)(
       // A backend restart cannot schedule a second runner for this reserved job.
       await new Scheduler(db, fake, cipher(key)).tick();
       expect(calls).toBe(1);
+    });
+    it("previews private policy templates and preserves approval semantics", async () => {
+      await db.pool.query(
+        "INSERT INTO repositories(id,name,eligible,policy,metadata) VALUES(55,'template-repo',true,$1,$2)",
+        [
+          {
+            trusted: false,
+            enabled: false,
+            branches: ["main"],
+            events: ["push"],
+          },
+          { private: true, installed: true, default_branch: "main" },
+        ],
+      );
+      const apply = (path: string, data: object) =>
+        request(app)
+          .post(`/api/v1/repositories/55/policy-template${path}`)
+          .set("Cookie", cookie)
+          .set("Origin", env.WEB_ORIGINS)
+          .set("X-CSRF-Token", csrf)
+          .send(data);
+      const preview = await apply("/preview", { template: "light" });
+      expect(preview.status).toBe(200);
+      expect(preview.body.after).toMatchObject({
+        trusted: false,
+        enabled: false,
+        profile: "light",
+        runnerRouting: "self-hosted",
+        priority: "low",
+      });
+      expect(
+        (await apply("", { template: "light", fingerprint: "a".repeat(64) }))
+          .status,
+      ).toBe(409);
+      expect(
+        (
+          await apply("", {
+            template: "light",
+            fingerprint: preview.body.fingerprint,
+          })
+        ).status,
+      ).toBe(200);
+      const {
+        rows: [{ policy }],
+      } = await db.pool.query("SELECT policy FROM repositories WHERE id=55");
+      expect(policy).toMatchObject({
+        profile: "light",
+        trusted: false,
+        enabled: false,
+        runnerRouting: "self-hosted",
+      });
+      await db.pool.query(
+        "DELETE FROM repository_trust_history WHERE repo_id=55",
+      );
+      await db.pool.query("DELETE FROM repositories WHERE id=55");
+    });
+    it("records workflow and default-branch drift once after a known revision changes", async () => {
+      const report = (day: number, defaultBranch: string, digit: string) => ({
+        checkedAt: new Date(Date.UTC(2026, 0, day)).toISOString(),
+        defaultBranch,
+        workflows: [
+          {
+            id: 42,
+            sourceSha: digit.repeat(40),
+            inspection: {
+              signatures: {
+                triggers: digit.repeat(64),
+                permissions: "stable",
+                labels: "stable",
+                dependencies: "stable",
+              },
+            },
+          },
+        ],
+      });
+      await saveRoutingReport(db, 1, report(1, "main", "a"));
+      await saveRoutingReport(db, 1, report(2, "trunk", "b"));
+      await saveRoutingReport(db, 1, report(1, "main", "a"));
+      await saveRoutingReport(db, 1, report(3, "trunk", "b"));
+      const events = await db.pool.query(
+        "SELECT detail FROM operational_events WHERE type='repository.workflow-drift'",
+      );
+      expect(events.rows).toEqual([
+        {
+          detail: {
+            target: "1",
+            defaultBranch: true,
+            workflowIds: [42],
+            categories: [{ workflowId: 42, changed: ["triggers"] }],
+          },
+        },
+      ]);
     });
     it("does not terminate an unrelated actual job when the intended job completes", async () => {
       const fake = {

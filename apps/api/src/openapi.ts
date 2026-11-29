@@ -50,6 +50,18 @@ const routes: [method: string, path: string, auth: Auth, summary: string][] = [
     "Execution analytics (?hours= or ?from=&to=)",
   ],
   ["get", "/api/v1/security", "session", "Security and isolation health"],
+  [
+    "get",
+    "/api/v1/build-cache/storage",
+    "session",
+    "Control plane cache storage and expiration inventory",
+  ],
+  [
+    "post",
+    "/api/v1/build-cache/storage/trim",
+    "session+recent",
+    "Trim expired cache entries without active transfers",
+  ],
   ["get", "/api/v1/search", "session", "Global entity search"],
   [
     "get",
@@ -63,6 +75,30 @@ const routes: [method: string, path: string, auth: Auth, summary: string][] = [
     "/api/v1/repositories/{id}/onboarding",
     "session",
     "Workflow onboarding report",
+  ],
+  [
+    "post",
+    "/api/v1/repositories/{id}/policy-template/preview",
+    "session",
+    "Preview a repository policy template",
+  ],
+  [
+    "post",
+    "/api/v1/repositories/{id}/policy-template",
+    "session+recent",
+    "Apply a reviewed repository policy template",
+  ],
+  [
+    "post",
+    "/api/v1/repositories/{id}/workflow-migration/preview",
+    "session",
+    "Preview a guarded workflow selector",
+  ],
+  [
+    "post",
+    "/api/v1/repositories/{id}/workflow-migration/draft",
+    "session+recent",
+    "Open a draft with the reviewed workflow change",
   ],
   [
     "patch",
@@ -284,6 +320,24 @@ const routes: [method: string, path: string, auth: Auth, summary: string][] = [
     "Stage a signed agent release",
   ],
   ["get", "/api/v1/servers/{id}/metrics", "session", "Utilization history"],
+  [
+    "get",
+    "/api/v1/servers/{id}/maintenance-preview",
+    "session",
+    "Managed runner inventory and host health events",
+  ],
+  [
+    "get",
+    "/api/v1/servers/{id}/resource-policy",
+    "session",
+    "Stored resource admission policy",
+  ],
+  [
+    "put",
+    "/api/v1/servers/{id}/resource-policy",
+    "session",
+    "Set resource admission policy",
+  ],
   [
     "get",
     "/api/v1/servers/{id}/switch-preview",

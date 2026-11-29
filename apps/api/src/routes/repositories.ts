@@ -1,24 +1,31 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import express from "express";
 import { z } from "zod";
 import { and, eq, inArray, notInArray, sql } from "drizzle-orm";
 import { ormFor, schema, transaction, type DB } from "@self-hosted-ci/database";
 import {
   policySchema,
+  compatible,
+  selectCandidates,
   repositoryEligibilityOverride,
   runnerRoutingOverride,
   type RepositoryPolicy,
 } from "@self-hosted-ci/shared";
 import type { PoolClient } from "pg";
 import type { GitHubSync } from "../github.js";
-import { inspectWorkflowFile, onboardingSnippet } from "../inventory.js";
+import { inspectRunnerRouting, onboardingSnippet } from "../inventory.js";
 import { audit } from "../queue.js";
 import { conflict, notFound } from "../errors.js";
 import type { Environment } from "../config.js";
-import { routingRequestKey, routingStateKey } from "../runner-routing.js";
+import {
+  desiredRouting,
+  routingRequestKey,
+  routingStateKey,
+} from "../runner-routing.js";
 import { notifyQueue } from "../queue-signals.js";
 import {
   effectiveRepositoryPolicy,
+  observedVisibility,
   invalidateRepositoryExecution,
   lockRepositoryPolicy,
   materializePolicy,
@@ -26,6 +33,62 @@ import {
   repositorySecurityInvalidated,
 } from "../repository-policy.js";
 import { recentAuth } from "./auth.js";
+import { inspectRepositoryStack } from "../repository-stack.js";
+import {
+  inspectWorkflowDependencies,
+  reviewedWorkflowCatalog,
+} from "../workflow-dependencies.js";
+import { readSettings, workerHealth } from "../scheduler.js";
+import {
+  migrationPreview,
+  publishMigrationDraft,
+} from "../workflow-migration.js";
+
+const templateId = z.enum(["node", "monorepo", "playwright", "light"]);
+const policyTemplates = {
+  node: { maximum: 1, priority: "normal", provisionRetries: 2 },
+  monorepo: { maximum: 1, priority: "normal", provisionRetries: 2 },
+  playwright: { maximum: 1, priority: "normal", provisionRetries: 2 },
+  light: { maximum: 1, priority: "low", provisionRetries: 1 },
+} as const;
+const templateInput = z.strictObject({ template: templateId });
+const migrationInput = z.strictObject({
+  workflowId: z.number().int().positive(),
+  job: z.string().regex(/^[a-zA-Z_][a-zA-Z0-9_-]{0,99}$/),
+  profile: z
+    .string()
+    .regex(/^[a-z][a-z0-9-]{0,23}$/)
+    .optional(),
+  catalogUpgrade: z.literal(true).optional(),
+});
+
+function templateProposal(
+  repo: {
+    id: number;
+    eligible: boolean;
+    metadata: Record<string, unknown>;
+    policy: unknown;
+  },
+  template: z.infer<typeof templateId>,
+) {
+  if (!repo.eligible || observedVisibility(repo) !== "private")
+    throw conflict("Templates apply to eligible private repositories");
+  const before = policySchema.safeParse(repo.policy);
+  if (!before.success)
+    throw conflict(
+      "Review the existing repository policy before applying a template",
+    );
+  const after = policySchema.parse({
+    ...before.data,
+    ...policyTemplates[template],
+    profile: template,
+    runnerRouting: "self-hosted",
+  });
+  const fingerprint = createHash("sha256")
+    .update(JSON.stringify([before.data, after]))
+    .digest("hex");
+  return { before: before.data, after, fingerprint };
+}
 
 async function applyPolicy(
   c: PoolClient,
@@ -161,6 +224,172 @@ export function repositories(
 ): express.Router {
   const router = express.Router();
   const recent = recentAuth(env);
+  router.post("/repositories/:id/policy-template/preview", async (req, res) => {
+    const id = z.coerce.number().int().positive().parse(req.params.id);
+    const { template } = templateInput.parse(req.body);
+    const {
+      rows: [repo],
+    } = await db.pool.query(
+      "SELECT id,eligible,metadata,policy FROM repositories WHERE id=$1",
+      [id],
+    );
+    if (!repo) throw notFound("Unknown repository");
+    res.json(templateProposal(repo, template));
+  });
+  router.post("/repositories/:id/policy-template", recent, async (req, res) => {
+    const id = z.coerce.number().int().positive().parse(req.params.id);
+    const input = templateInput
+      .extend({ fingerprint: z.string().regex(/^[a-f0-9]{64}$/) })
+      .parse(req.body);
+    await transaction(db, async (c) => {
+      await lockRepositoryPolicy(c);
+      const {
+        rows: [repo],
+      } = await c.query(
+        "SELECT id,eligible,metadata,policy FROM repositories WHERE id=$1 FOR UPDATE",
+        [id],
+      );
+      if (!repo) throw notFound("Unknown repository");
+      const proposal = templateProposal(repo, input.template);
+      if (proposal.fingerprint !== input.fingerprint)
+        throw conflict(
+          "Repository policy changed. Refresh the template preview.",
+        );
+      await applyPolicy(c, id, proposal.after, res.locals.session.userId, {
+        runnerRouting: proposal.after.runnerRouting,
+      });
+    });
+    res.json({ ok: true });
+  });
+
+  async function migrationTarget(
+    access: Pick<PoolClient, "query">,
+    id: number,
+    input: z.infer<typeof migrationInput>,
+    lock = false,
+  ) {
+    if (!sync) throw conflict("GitHub App is not configured");
+    const {
+      rows: [row],
+    } = await access.query(
+      `SELECT r.*,w.path,w.state AS workflow_state FROM repositories r
+      JOIN workflows w ON w.repo_id=r.id WHERE r.id=$1 AND w.id=$2${lock ? " FOR SHARE OF r,w" : ""}`,
+      [id, input.workflowId],
+    );
+    if (!row) throw notFound("Unknown repository workflow");
+    const policy = policySchema.safeParse(row.policy).data;
+    const branch = row.metadata?.default_branch;
+    if (
+      !row.eligible ||
+      row.metadata?.installed !== true ||
+      row.metadata?.visibilityPending ||
+      observedVisibility(row) !== "private" ||
+      !policy?.trusted ||
+      !policy.branches.includes(branch) ||
+      !policy.events.includes("push") ||
+      row.workflow_state !== "active"
+    )
+      throw conflict(
+        "An eligible, trusted private repository with an active workflow and approved default-branch pushes is required",
+      );
+    const catalogCommit = input.catalogUpgrade
+      ? env.REVIEWED_WORKFLOW_CATALOG_SHA
+      : undefined;
+    if (input.catalogUpgrade && !catalogCommit)
+      throw conflict("The reviewed workflow catalog is not configured");
+    if (!catalogCommit && !input.profile)
+      throw conflict("Select an approved runner profile");
+    const profile = catalogCommit
+      ? []
+      : (
+          await access.query(
+            "SELECT architecture FROM runner_profiles WHERE name=$1 AND approved",
+            [input.profile],
+          )
+        ).rows;
+    if (
+      !catalogCommit &&
+      ((policy.profile && policy.profile !== input.profile) ||
+        !profile.some((item) =>
+          policy.architectures.includes(item.architecture),
+        ))
+    )
+      throw conflict(
+        "An approved profile matching repository architecture and policy is required",
+      );
+    return {
+      ...input,
+      profile: input.profile ?? "node",
+      catalogCommit,
+      branch,
+      instance: sync.github.c.instance?.name ?? "personal-ci",
+      repoId: id,
+      repo: row.name,
+      path: row.path,
+    };
+  }
+  router.post(
+    "/repositories/:id/workflow-migration/preview",
+    async (req, res) => {
+      const input = migrationInput.parse(req.body);
+      const id = z.coerce.number().int().positive().parse(req.params.id);
+      const target = await migrationTarget(db.pool, id, input);
+      const { fingerprint, baseSha, before, after, line, variable } =
+        await migrationPreview(sync!.github, target);
+      res.json({
+        fingerprint,
+        baseSha,
+        path: target.path,
+        before,
+        after,
+        line,
+        variable,
+      });
+    },
+  );
+  router.post(
+    "/repositories/:id/workflow-migration/draft",
+    recent,
+    async (req, res) => {
+      const { fingerprint, confirmed, ...input } = migrationInput
+        .extend({
+          fingerprint: z.string().regex(/^[a-f0-9]{64}$/),
+          confirmed: z.literal(true),
+        })
+        .parse(req.body);
+      const id = z.coerce.number().int().positive().parse(req.params.id);
+      const result = await transaction(db, async (c) => {
+        await c.query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))", [
+          "workflow-routing-draft:" + id + ":" + input.workflowId,
+        ]);
+        const target = await migrationTarget(c, id, input, true);
+        const preview = await migrationPreview(sync!.github, target);
+        if (preview.fingerprint !== fingerprint || !confirmed)
+          throw conflict(
+            "The workflow or default-branch head changed. Refresh the migration preview.",
+          );
+        const draft = await publishMigrationDraft(
+          sync!.github,
+          target,
+          preview,
+        );
+        await audit(
+          c,
+          res.locals.session.userId,
+          "repository.workflow-migration.draft",
+          String(id),
+          {
+            workflowId: input.workflowId,
+            job: input.job,
+            number: draft.number,
+            existing: draft.existing,
+          },
+        );
+        return draft;
+      });
+      res.json(result);
+    },
+  );
   router.patch("/repositories/:id/policy", recent, async (req, res) => {
     const id = z.coerce.number().int().positive().parse(req.params.id),
       p = policySchema.parse(req.body);
@@ -461,59 +690,296 @@ export function repositories(
       await db.pool.query("SELECT * FROM repositories WHERE id=$1", [id])
     ).rows[0];
     if (!repo) throw notFound("Unknown repository");
-    const workflows = (
-      await db.pool.query(
-        "SELECT * FROM workflows WHERE repo_id=$1 ORDER BY name LIMIT 20",
+    const branch =
+      typeof repo.metadata?.default_branch === "string"
+        ? repo.metadata.default_branch
+        : undefined;
+    const access =
+      repo.metadata?.installed !== false && !repo.metadata?.visibilityPending;
+    const [
+      workflowRows,
+      profiles,
+      workers,
+      savedRouting,
+      schedulingSettings,
+      stack,
+    ] = await Promise.all([
+      db.pool.query(
+        "SELECT * FROM workflows WHERE repo_id=$1 ORDER BY (state='active') DESC,name LIMIT 21",
         [id],
-      )
-    ).rows;
-    const profile =
-      (
-        await db.pool.query(
-          "SELECT value->>'defaultProfile' AS p FROM system_settings WHERE key='scheduler'",
-        )
-      ).rows[0]?.p ?? "node";
+      ),
+      db.pool.query(
+        "SELECT name,architecture,image,cpu,memory_mb FROM runner_profiles WHERE approved ORDER BY name,architecture",
+      ),
+      db.pool.query(
+        "SELECT id,name,state,priority,capabilities,heartbeat_at,credential_expires_at,agent_state FROM servers WHERE state IN ('active','standby') ORDER BY priority,id LIMIT 100",
+      ),
+      db.orm.query.githubSyncState.findFirst({
+        where: eq(schema.githubSyncState.key, routingStateKey(id)),
+      }),
+      db.orm.query.systemSettings.findFirst({
+        where: eq(schema.systemSettings.key, "scheduler"),
+      }),
+      access && Date.now() >= (sync.github.blockedUntil ?? 0)
+        ? inspectRepositoryStack(sync.github, repo.name, branch).catch(() => ({
+            evidence: [],
+            complete: false,
+          }))
+        : { evidence: [], complete: false },
+    ]);
+    const workflows = workflowRows.rows.slice(0, 20);
+    const routes =
+      z
+        .object({
+          workflows: z.array(
+            z.object({
+              id: z.union([z.string(), z.number()]),
+              sourceSha: z.string().optional(),
+              routes: z
+                .array(
+                  z.object({
+                    variable: z.string(),
+                    status: z.string(),
+                    actual: z.string(),
+                  }),
+                )
+                .default([]),
+            }),
+          ),
+        })
+        .safeParse(savedRouting?.value).data?.workflows ?? [];
+    const policy = policySchema.safeParse(repo.policy).data;
     const instance = sync.github.c.instance?.name ?? "personal-ci";
+    const technologies = new Set(
+      stack.evidence.map((entry) => entry.technology),
+    );
+    const monorepo = [
+      "Turborepo",
+      "JavaScript workspaces",
+      "pnpm workspaces",
+    ].some((tech) => technologies.has(tech));
+    const profile = policy?.profile ?? (monorepo ? "monorepo" : "node");
+    const candidates = workers.rows.flatMap((worker) => {
+      const { capabilities, issues } = workerHealth(
+        worker,
+        env.AGENT_OFFLINE_THRESHOLD_SECONDS,
+      );
+      return capabilities &&
+        !issues.length &&
+        !capabilities.pressure &&
+        !["paused", "draining"].includes(worker.agent_state?.scheduling)
+        ? [
+            {
+              id: worker.id,
+              name: worker.name,
+              state: worker.state,
+              priority: worker.priority,
+              healthy: true,
+              architecture: capabilities.architecture,
+              load: 0,
+              capabilities,
+            },
+          ]
+        : [];
+    });
+    const settings = readSettings(schedulingSettings?.value);
+    const selectable = new Set(
+      policy && !settings.paused
+        ? selectCandidates(settings, policy, candidates).servers.map(
+            (server) => server.id,
+          )
+        : [],
+    );
+    const healthy = candidates.filter(({ id }) => selectable.has(id));
     const reports = [];
+    const references: (ReturnType<
+      typeof inspectRunnerRouting
+    >["reusableWorkflows"][number] & { workflowId: number })[] = [];
     for (const w of workflows) {
       if (!/^\.github\/workflows\/[a-zA-Z0-9_.-]+\.ya?ml$/.test(w.path)) {
         reports.push({
           workflow: w.name,
           path: w.path,
+          state: w.state,
           error: "Unsupported workflow path",
         });
         continue;
       }
       try {
+        if (!access || Date.now() < (sync.github.blockedUntil ?? 0))
+          throw new Error("unavailable");
         const result = await sync.github.api.rest.repos.getContent({
           owner: sync.github.c.github.owner,
           repo: repo.name,
           path: w.path,
+          ref: branch,
         });
-        if (Array.isArray(result.data) || !("content" in result.data))
+        if (
+          Array.isArray(result.data) ||
+          !("content" in result.data) ||
+          result.data.encoding !== "base64" ||
+          result.data.size > 1024 ** 2
+        )
           throw new Error("unavailable");
+        const inspection = inspectRunnerRouting(
+          Buffer.from(result.data.content, "base64").toString("utf8"),
+          instance,
+        );
+        const sourceSha = result.data.sha;
+        references.push(
+          ...inspection.reusableWorkflows.map((reference) => ({
+            ...reference,
+            workflowId: Number(w.id),
+          })),
+        );
+        const routing = routes.find((item) => String(item.id) === String(w.id));
+        const selfHosted =
+          desiredRouting(
+            repo.policy,
+            repo.eligible,
+            Number(w.id),
+            repo.metadata,
+          ) === "self-hosted";
+        const jobs = inspection.jobs.map((job) => {
+          const guarded =
+            !inspection.warnings.some((warning) =>
+              warning.includes("never route"),
+            ) && !inspection.dynamicReference
+              ? inspection.guardedJobs.find(
+                  (route) => route.name === job.name && route.branch === branch,
+                )
+              : undefined;
+          const routedLabels = guarded?.labels ?? job.labels;
+          const labelled = profiles.rows.find((p) =>
+            compatible(routedLabels, p.name, p.architecture, instance),
+          );
+          const profileName =
+            job.features.services ||
+            job.features.container ||
+            job.features.imageBuild
+              ? null
+              : job.features.browser
+                ? "playwright"
+                : labelled
+                  ? labelled.name
+                  : profile;
+          const matching = profiles.rows.filter(
+            (p) =>
+              p.name === profileName &&
+              (job.architecture === "portable" ||
+                job.architecture === p.architecture) &&
+              (!policy || policy.architectures.includes(p.architecture)) &&
+              (!policy?.profile || policy.profile === p.name),
+          );
+          const verified = matching.map((p) => ({
+            name: p.name,
+            architecture: p.architecture,
+            cpu: p.cpu,
+            memoryMb: p.memory_mb,
+            workers: healthy.filter(
+              ({ capabilities }) =>
+                capabilities.architecture === p.architecture &&
+                capabilities.images.some(
+                  (i) => i.verified && i.image === p.image,
+                ),
+            ).length,
+          }));
+          const platform =
+            job.runner === "platform" &&
+            job.status === "labels-compatible" &&
+            !inspection.warnings.length;
+          const synchronized =
+            guarded &&
+            routing?.sourceSha === sourceSha &&
+            routing?.routes.some(
+              (route) =>
+                route.variable === guarded.variable &&
+                route.status === "configured" &&
+                route.actual === "self-hosted",
+            );
+          const supportedRoute = Boolean(
+            selfHosted &&
+            (platform || synchronized) &&
+            matching.some((p) =>
+              compatible(routedLabels, p.name, p.architecture, instance),
+            ),
+          );
+          return { ...job, profileName, profiles: verified, supportedRoute };
+        });
         reports.push({
           workflow: w.name,
           path: w.path,
           state: w.state,
           editUrl: `${repo.metadata?.html_url ?? ""}/edit/${repo.metadata?.default_branch ?? "main"}/${w.path}`,
-          ...inspectWorkflowFile(
-            Buffer.from(result.data.content, "base64").toString("utf8"),
-            instance,
-          ),
+          workflowId: Number(w.id),
+          sourceDrift: !!routing?.sourceSha && routing.sourceSha !== sourceSha,
+          ...inspection,
+          jobs,
         });
       } catch {
         reports.push({
           workflow: w.name,
           path: w.path,
+          state: w.state,
           error:
             "Workflow content unavailable; Contents read permission may be missing",
         });
       }
     }
-    const jobs = reports.flatMap((r) =>
-      "jobs" in r ? (r.jobs as { status: string }[]) : [],
+    const active = reports.filter((report) => report.state === "active");
+    const jobs = active.flatMap((r) => ("jobs" in r ? (r.jobs ?? []) : []));
+    const coverage =
+      active.length > 0 &&
+      active.every((r) => "jobs" in r && r.jobs?.length) &&
+      workflowRows.rows.length <= 20;
+    const routingReady = Boolean(
+      coverage && jobs.length && jobs.every((j) => j.supportedRoute),
     );
+    const infrastructureReady = Boolean(
+      jobs.length && jobs.every((j) => j.profiles.some((p) => p.workers > 0)),
+    );
+    const trusted = policy?.trusted === true;
+    const admittedVisibility = observedVisibility(repo) === "private";
+    const allowed = Boolean(
+      branch &&
+      policy?.branches.includes(branch) &&
+      policy.events.includes("push"),
+    );
+    const dependencyReport =
+      access && branch
+        ? await inspectWorkflowDependencies(
+            { owner: sync.github.c.github.owner, repo: repo.name, ref: branch },
+            references,
+            async (target) => {
+              if (Date.now() < (sync.github.blockedUntil ?? 0))
+                throw new Error("GitHub budget unavailable");
+              const { data } =
+                await sync.github.api.rest.repos.getContent(target);
+              if (
+                Array.isArray(data) ||
+                !("content" in data) ||
+                data.type !== "file" ||
+                data.encoding !== "base64" ||
+                data.size > 256 * 1024
+              )
+                throw new Error("Dependency source unavailable");
+              return Buffer.from(data.content, "base64").toString("utf8");
+            },
+            instance,
+          )
+        : null;
+    const catalog = reviewedWorkflowCatalog(env.REVIEWED_WORKFLOW_CATALOG_SHA);
+    const adoption = references
+      .slice(0, 32)
+      .flatMap(({ reference, job, workflowId }) => {
+        const candidate = catalog.find(
+          ({ reference: reviewed }) =>
+            reviewed.split("@")[0] === reference.split("@")[0],
+        );
+        return candidate && reference !== candidate.reference
+          ? [{ job, workflowId, before: reference, after: candidate.reference }]
+          : [];
+      });
     res.json({
       repository: repo.name,
       eligible: repo.eligible,
@@ -521,11 +987,51 @@ export function repositories(
       trusted: !!repo.policy?.trusted,
       actionsEnabled: workflows.length > 0,
       workflows: reports,
+      canUsePrivateTools: repo.eligible && access && admittedVisibility,
+      stack,
+      dependencyReport,
+      workflowCatalog: catalog,
+      adoption,
+      readiness: [
+        {
+          label: "Installation and verified repository identity",
+          ready: access && !!branch && stack.complete,
+        },
+        {
+          label: "Repository eligible for isolated self-hosted execution",
+          ready: repo.eligible && admittedVisibility,
+        },
+        { label: "Repository trusted", ready: trusted },
+        {
+          label: "CI enabled and default-branch push allowed",
+          ready: !!policy?.enabled && !policy.paused && allowed,
+        },
+        {
+          label: "Active workflows have reviewed self-hosted routes",
+          ready: routingReady,
+        },
+        {
+          label:
+            "Recommended profiles have a healthy worker with a verified image",
+          ready: infrastructureReady,
+        },
+      ],
       status: !workflows.length
         ? "no-workflows"
-        : jobs.length && jobs.every((j) => j.status === "labels-compatible")
-          ? "onboarded"
-          : "requires-onboarding",
+        : !repo.eligible || !access || !admittedVisibility
+          ? "blocked-by-policy"
+          : !trusted
+            ? "trust-approval-required"
+            : !routingReady
+              ? "workflow-review-required"
+              : !infrastructureReady
+                ? "infrastructure-required"
+                : !stack.complete ||
+                    !policy?.enabled ||
+                    policy.paused ||
+                    !allowed
+                  ? "configuration-required"
+                  : "onboarded",
       snippet: onboardingSnippet(profile, instance),
       notice:
         "The platform never edits external repositories automatically. Apply the snippet in a reviewed commit.",

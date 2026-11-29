@@ -10,6 +10,7 @@ import {
   selectCandidates,
   compatible,
   fits,
+  hostResourcesSchema,
   pendingSwitchStates,
   cancellableSwitchStates,
   type CandidateServer,
@@ -27,6 +28,12 @@ import { switchPreview } from "./switching.js";
 import { enqueue, audit } from "./queue.js";
 import { conflict } from "./errors.js";
 import { priorityScore, queueAge } from "./job-priority.js";
+import {
+  priorHostResources,
+  resourceAdmission,
+  resourcePolicy,
+  resourcePolicyKey,
+} from "./resource-policy.js";
 
 type Row = Record<string, any>;
 const pending = pendingSwitchStates.map((s) => `'${s}'`).join(",");
@@ -168,6 +175,9 @@ export class Scheduler {
     ).rows;
     const candidates: CandidateServer[] = servers.map((s) => {
       const cfg = serverConfigSchema.safeParse(s.configuration);
+      const cap = capabilitiesSchema.safeParse(s.capabilities).data;
+      const limits = cfg.data;
+      const load = s.reserved / (limits?.maximum ?? 1);
       return {
         id: s.id,
         name: s.name,
@@ -178,7 +188,21 @@ export class Scheduler {
           (!s.agent_state?.scheduling ||
             s.agent_state.scheduling === "enabled"),
         architecture: s.capabilities?.architecture ?? null,
-        load: s.reserved / (cfg.success ? cfg.data.maximum : 1),
+        load,
+        headroom:
+          cap && limits
+            ? Math.max(
+                0,
+                Math.min(
+                  1 - load,
+                  1 - cap.cpuPercent / 100,
+                  (cap.availableMemoryMb - limits.reserveMemoryMb) /
+                    cap.memoryMb,
+                  (cap.diskGb - limits.minimumFreeDiskGb) /
+                    limits.minimumFreeDiskGb,
+                ),
+              )
+            : undefined,
       };
     });
     const served = new Set<string>();
@@ -294,7 +318,13 @@ export class Scheduler {
           );
           if (await this.register(job, server, cap, p, outcome, timeout)) {
             served.add(String(job.repo_id));
-            candidate.load += 1;
+            const cfg = serverConfigSchema.safeParse(server.configuration).data;
+            candidate.load += 1 / (cfg?.maximum ?? 1);
+            if (candidate.headroom !== undefined)
+              candidate.headroom = Math.max(
+                0,
+                Math.min(candidate.headroom, 1 - candidate.load),
+              );
             await this.decide(
               job.id,
               `Runner provisioning on ${server.name}`,
@@ -340,6 +370,7 @@ export class Scheduler {
           server.id,
         ])
       ).rows[0];
+      if (!s) return "Worker no longer exists";
       const current = (
         await c.query(
           `SELECT (${privateAdmission} AND ${runAfterRepositoryReview}) AS eligible,r.policy,r.metadata AS repo_metadata,wr.workflow_id,wr.branch,wr.event,
@@ -404,6 +435,20 @@ export class Scheduler {
           latest.failover.enabled && latest.failover.fallbackServerId === s.id;
         if (!fallback) return "Server is not the active execution server";
       }
+      if (
+        !selectCandidates(latest, policy.data, [
+          {
+            id: s.id,
+            name: s.name,
+            state: s.state,
+            priority: s.priority,
+            healthy: true,
+            architecture: cap.architecture,
+            load: 0,
+          },
+        ]).servers.length
+      )
+        return "Repository worker placement changed before reservation";
       const name = `personal-ci-${job.repo_id}-${this.instance}-${cap.architecture}-${randomBytes(6).toString("hex")}`;
       const request = {
         cpu: cap.cpu <= 2 ? Math.min(p.cpu, 1.5) : p.cpu,
@@ -436,10 +481,41 @@ export class Scheduler {
         memoryMb: rows.reduce((n, r) => n + r.memory_mb, 0),
         diskGb: rows.reduce((n, r) => n + r.disk_gb, 0),
       };
-      if (!fits(cap, serverConfigSchema.parse(s.configuration), used, request))
+      const configuration = serverConfigSchema.parse(s.configuration);
+      if (!fits(cap, configuration, used, request))
         return cap.pressure
           ? "Resource pressure reported; scheduling suspended"
           : "Insufficient verified capacity or server concurrency limit reached";
+      const setting = (
+        await c.query("SELECT value FROM system_settings WHERE key=$1", [
+          resourcePolicyKey(s.id),
+        ])
+      ).rows[0];
+      if (setting) {
+        const resource = resourcePolicy(setting.value);
+        if (!resource) return "Worker resource policy is invalid";
+        const now = Date.now();
+        const current = hostResourcesSchema.safeParse(
+          s.agent_state?.hostResources,
+        ).data;
+        const prior =
+          resource.mode === "adaptive" &&
+          current &&
+          now - current.sampledAt <= 90_000
+            ? await priorHostResources(c, s.id, current)
+            : undefined;
+        const denied = resourceAdmission({
+          policy: resource,
+          current,
+          prior,
+          now,
+          used,
+          request,
+          availableMemoryMb: cap.availableMemoryMb,
+          limit: Math.min(configuration.maximum, cap.cpu <= 2 ? 1 : 16),
+        });
+        if (denied) return denied;
+      }
       await c.query(
         `INSERT INTO runner_instances(name,server_id,repo_id,job_id,profile_id,state,cpu,memory_mb,disk_gb) VALUES($1,$2,$3,$4,$5,'registration_pending',$6,$7,$8)`,
         [

@@ -539,6 +539,173 @@ export function RepositoryRouting({
   );
 }
 
+type TemplatePreview = {
+  before: Record<string, unknown>;
+  after: Record<string, unknown>;
+  fingerprint: string;
+};
+
+function PolicyTemplate({ id }: { id: string }) {
+  const [template, setTemplate] = useState("node");
+  const [preview, setPreview] = useState<TemplatePreview | null>(null);
+  const [busy, setBusy] = useState(false);
+  const path = `repositories/${id}/policy-template`;
+  const load = async () => {
+    setBusy(true);
+    try {
+      setPreview(await request(`${path}/preview`, "POST", { template }));
+    } catch (error) {
+      toast.error(
+        error instanceof Error ? error.message : "Template preview failed",
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <details className="panel">
+      <summary>Repository policy templates</summary>
+      <label>
+        Template{" "}
+        <select
+          value={template}
+          onChange={(e) => {
+            setTemplate(e.target.value);
+            setPreview(null);
+          }}
+          disabled={busy}
+        >
+          <option value="node">Standard Node.js</option>
+          <option value="monorepo">Monorepo</option>
+          <option value="playwright">Browser tests</option>
+          <option value="light">Lightweight</option>
+        </select>
+      </label>
+      <button onClick={() => void load()} disabled={busy}>
+        Preview policy
+      </button>
+      {preview && (
+        <>
+          <KeyValues
+            entries={Object.keys(preview.after)
+              .filter(
+                (key) =>
+                  JSON.stringify(preview.before[key]) !==
+                  JSON.stringify(preview.after[key]),
+              )
+              .map((key) => [
+                key,
+                `${preview.before[key] ?? "Default"} → ${preview.after[key]}`,
+              ])}
+          />
+          <Confirm
+            label="Apply reviewed policy"
+            detail="Apply the displayed profile, scheduling, and routing preferences. Existing trust and enablement are preserved."
+            run={async () => {
+              await request(path, "POST", {
+                template,
+                fingerprint: preview.fingerprint,
+              });
+              setPreview(null);
+            }}
+          />
+        </>
+      )}
+    </details>
+  );
+}
+
+type MigrationPreview = {
+  path: string;
+  line: number;
+  before: string;
+  after: string;
+  fingerprint: string;
+};
+
+function WorkflowMigration({
+  id,
+  workflowId,
+  job,
+  profile,
+  catalogUpgrade,
+}: {
+  id: string;
+  workflowId: number;
+  job: string;
+  profile?: string;
+  catalogUpgrade?: true;
+}) {
+  const [preview, setPreview] = useState<MigrationPreview | null>(null);
+  const [draft, setDraft] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const input = { workflowId, job, profile, catalogUpgrade };
+  const path = `repositories/${id}/workflow-migration`;
+  const load = async () => {
+    setBusy(true);
+    setPreview(null);
+    setDraft(null);
+    try {
+      setPreview(await request(`${path}/preview`, "POST", input));
+    } catch (error) {
+      toast.error(
+        error instanceof Error ? error.message : "Migration preview failed",
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+  const diff = preview
+    ? `--- a/${preview.path}\n+++ b/${preview.path}\n@@ -${preview.line},1 +${preview.line},1 @@\n-${preview.before}\n+${preview.after}\n`
+    : "";
+  return (
+    <details>
+      <summary>
+        {catalogUpgrade
+          ? "Review pinned revision upgrade"
+          : "Reviewed runner migration"}
+      </summary>
+      <button disabled={busy} onClick={() => void load()}>
+        Preview workflow change
+      </button>
+      {preview && (
+        <>
+          <pre>{diff}</pre>
+          <button
+            onClick={() =>
+              void navigator.clipboard.writeText(diff).then(
+                () => toast.success("Diff copied"),
+                () => toast.error("Clipboard access unavailable"),
+              )
+            }
+          >
+            Copy diff
+          </button>
+          <Confirm
+            label="Open draft migration PR"
+            detail="Open a draft on a dedicated branch using the reviewed workflow change."
+            run={async () => {
+              const result = await request(`${path}/draft`, "POST", {
+                ...input,
+                confirmed: true,
+                fingerprint: preview.fingerprint,
+              });
+              setDraft(result.url);
+            }}
+          />
+        </>
+      )}
+      {draft && (
+        <p>
+          <a href={draft} target="_blank" rel="noreferrer">
+            Open migration PR on GitHub
+          </a>
+        </p>
+      )}
+    </details>
+  );
+}
+
 function Onboarding({ id }: { id: string }) {
   const q = useQuery({
     queryKey: ["onboarding", id],
@@ -554,6 +721,131 @@ function Onboarding({ id }: { id: string }) {
       <p>
         <Badge value={d.status} /> {d.notice}
       </p>
+      {d.canUsePrivateTools && <PolicyTemplate id={id} />}
+      {d.readiness && (
+        <>
+          <h3>Self-hosted readiness</h3>
+          <ul className="list">
+            {d.readiness.map((item: { label: string; ready: boolean }) => (
+              <li key={item.label}>
+                <Badge value={item.ready ? "ready" : "review required"} />{" "}
+                {item.label}
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+      {d.stack && (
+        <>
+          <h3>Detected technology</h3>
+          {!d.stack.complete && (
+            <p className="muted">Repository file inspection was incomplete.</p>
+          )}
+          {!d.stack.evidence.length && (
+            <p>No technology evidence was found in the inspected files.</p>
+          )}
+          <ul className="list">
+            {d.stack.evidence.map(
+              (item: {
+                technology: string;
+                source: string;
+                confidence: string;
+              }) => (
+                <li key={item.technology}>
+                  {item.technology} · {item.source} · {item.confidence}{" "}
+                  confidence
+                </li>
+              ),
+            )}
+          </ul>
+        </>
+      )}
+      {!!d.dependencyReport?.dependencies.length && (
+        <details>
+          <summary>Reusable workflow dependencies</summary>
+          {!d.dependencyReport.complete && (
+            <p>
+              Some references could not be inspected within the trust or scan
+              limits.
+            </p>
+          )}
+          <ul className="list">
+            {d.dependencyReport.dependencies.map(
+              (dependency: {
+                owner: string;
+                repo: string;
+                path: string;
+                ref: string;
+                status: string;
+                warnings?: string[];
+              }) => {
+                const reference = `${dependency.owner}/${dependency.repo}/${dependency.path}@${dependency.ref}`;
+                return (
+                  <li key={reference}>
+                    <code>{reference}</code> <Badge value={dependency.status} />
+                    {!!dependency.warnings?.length && (
+                      <ul>
+                        {dependency.warnings.map((warning) => (
+                          <li key={warning}>{warning}</li>
+                        ))}
+                      </ul>
+                    )}
+                  </li>
+                );
+              },
+            )}
+          </ul>
+        </details>
+      )}
+      {!!d.workflowCatalog?.length && (
+        <details>
+          <summary>Reviewed workflow catalog</summary>
+          <p>
+            Review inputs, secrets, job dependencies, and required checks before
+            adopting a pinned workflow.
+          </p>
+          <ul className="list">
+            {d.workflowCatalog.map((recipe: { reference: string }) => (
+              <li key={recipe.reference}>
+                <code>uses: {recipe.reference}</code>
+              </li>
+            ))}
+          </ul>
+          {d.adoption?.map(
+            (proposal: {
+              job: string;
+              workflowId: number;
+              before: string;
+              after: string;
+            }) => (
+              <div key={`${proposal.workflowId}:${proposal.job}`}>
+                <strong>{proposal.job}</strong>
+                <pre>{`- uses: ${proposal.before}\n+ uses: ${proposal.after}`}</pre>
+                <button
+                  onClick={() =>
+                    void navigator.clipboard
+                      .writeText(`uses: ${proposal.after}`)
+                      .then(
+                        () => toast.success("Pinned workflow copied"),
+                        () => toast.error("Clipboard access unavailable"),
+                      )
+                  }
+                >
+                  Copy reviewed revision
+                </button>
+                {d.canUsePrivateTools && d.trusted && (
+                  <WorkflowMigration
+                    id={id}
+                    workflowId={proposal.workflowId}
+                    job={proposal.job}
+                    catalogUpgrade
+                  />
+                )}
+              </div>
+            ),
+          )}
+        </details>
+      )}
       <h3>Portable runner labels</h3>
       <pre>{d.snippet}</pre>
       <button
@@ -582,6 +874,32 @@ function Onboarding({ id }: { id: string }) {
               <p className="muted">
                 Triggers: {w.triggers.join(", ") || "none"}
               </p>
+              {w.sourceDrift && (
+                <p className="notice">
+                  Workflow source changed since routing was last checked.
+                </p>
+              )}
+              {w.reusableWorkflows?.length > 0 && (
+                <ul className="list">
+                  {w.reusableWorkflows.map(
+                    (item: {
+                      job: string;
+                      reference: string;
+                      revision: string | null;
+                      pinned: boolean;
+                    }) => (
+                      <li key={item.job}>
+                        {item.job} · <code>{item.reference}</code> ·{" "}
+                        {item.pinned
+                          ? "pinned commit"
+                          : item.revision
+                            ? "mutable reference"
+                            : "local workflow"}
+                      </li>
+                    ),
+                  )}
+                </ul>
+              )}
               {w.warnings.map((x: string) => (
                 <p className="notice" key={x}>
                   {x}
@@ -591,10 +909,57 @@ function Onboarding({ id }: { id: string }) {
                 {w.jobs.map((j: any) => (
                   <li key={j.name}>
                     <strong>{j.name}</strong> <Badge value={j.status} />{" "}
+                    {j.line && <span className="muted">Line {j.line} · </span>}
                     <code>{JSON.stringify(j.labels)}</code>{" "}
                     <span className="muted">
                       {j.runner} · {j.architecture}
                     </span>
+                    {j.features?.services && (
+                      <p>
+                        Review an isolated service setup or keep this job on
+                        GitHub-hosted runners.
+                      </p>
+                    )}
+                    {j.features?.imageBuild && (
+                      <p>
+                        Review the isolated BuildKit workflow and its dedicated
+                        builder requirements.
+                      </p>
+                    )}
+                    {j.profileName && (
+                      <p>Profile to review · {j.profileName}</p>
+                    )}
+                    {d.canUsePrivateTools &&
+                      d.trusted &&
+                      w.state === "active" &&
+                      j.migrationFallback &&
+                      j.profiles?.length > 0 && (
+                        <WorkflowMigration
+                          id={id}
+                          workflowId={w.workflowId}
+                          job={j.name}
+                          profile={j.profileName}
+                        />
+                      )}
+                    {!!j.profiles?.length && (
+                      <ul>
+                        {j.profiles.map(
+                          (p: {
+                            name: string;
+                            architecture: string;
+                            cpu: number;
+                            memoryMb: number;
+                            workers: number;
+                          }) => (
+                            <li key={p.architecture}>
+                              {p.architecture} · {p.cpu} CPU · {p.memoryMb} MiB
+                              · {p.workers} verified worker
+                              {p.workers === 1 ? "" : "s"}
+                            </li>
+                          ),
+                        )}
+                      </ul>
+                    )}
                     {j.reasons.length > 0 && (
                       <ul>
                         {j.reasons.map((x: string) => (

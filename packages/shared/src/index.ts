@@ -175,9 +175,90 @@ export const runnerResourceSample = z.strictObject({
     })
     .optional(),
 });
+const resourceCount = z
+  .number()
+  .int()
+  .nonnegative()
+  .max(Number.MAX_SAFE_INTEGER);
+const pressurePercent = z.number().min(0).max(100);
+const resourceTimestamp = z.number().int().positive().max(4102444800000);
+export const hostResourcesSchema = z
+  .strictObject({
+    sampledAt: resourceTimestamp,
+    bootTime: resourceTimestamp.optional(),
+    logicalCpus: z.number().int().min(1).max(4096),
+    load: z.tuple([
+      z.number().min(0).max(1e6),
+      z.number().min(0).max(1e6),
+      z.number().min(0).max(1e6),
+    ]),
+    ioWaitPercent: pressurePercent.optional(),
+    memory: z.strictObject({
+      total: resourceCount,
+      available: resourceCount,
+      cached: resourceCount,
+      buffers: resourceCount,
+      reclaimable: resourceCount,
+    }),
+    swap: z.strictObject({
+      total: resourceCount,
+      free: resourceCount,
+      inPagesPerSecond: z.number().min(0).max(1e9).optional(),
+      outPagesPerSecond: z.number().min(0).max(1e9).optional(),
+    }),
+    disk: z
+      .strictObject({
+        total: resourceCount,
+        free: resourceCount,
+        available: resourceCount,
+        inodes: resourceCount,
+        freeInodes: resourceCount,
+      })
+      .optional(),
+    pressure: z.strictObject({
+      cpu: pressurePercent.optional(),
+      memory: pressurePercent.optional(),
+      io: pressurePercent.optional(),
+    }),
+    network: z
+      .strictObject({
+        receivedBytes: resourceCount,
+        sentBytes: resourceCount,
+        receiveBytesPerSecond: z.number().min(0).max(1e13).optional(),
+        sendBytesPerSecond: z.number().min(0).max(1e13).optional(),
+      })
+      .optional(),
+    oomKills: resourceCount.optional(),
+  })
+  .refine(
+    ({ memory, swap, disk }) =>
+      memory.total > 0 &&
+      memory.available <= memory.total &&
+      swap.free <= swap.total &&
+      (!disk ||
+        (disk.available <= disk.free &&
+          disk.free <= disk.total &&
+          disk.freeInodes <= disk.inodes)),
+  );
+export type HostResources = z.infer<typeof hostResourcesSchema>;
+export const runtimeStorageSchema = z
+  .strictObject({
+    totalBytes: resourceCount,
+    availableBytes: resourceCount,
+    totalInodes: resourceCount,
+    freeInodes: resourceCount,
+  })
+  .refine(
+    (disk) =>
+      disk.availableBytes <= disk.totalBytes &&
+      disk.freeInodes <= disk.totalInodes,
+  );
+export type RuntimeStorage = z.infer<typeof runtimeStorageSchema>;
 export const heartbeatSchema = z.strictObject({
   version: z.literal(1),
   capabilities: capabilitiesSchema,
+  hostResources: hostResourcesSchema.optional(),
+  runtimeStorage: runtimeStorageSchema.optional(),
   runnerResources: z.array(runnerResourceSample).max(32).optional(),
   events: z.array(eventSchema).max(100),
   runners: z
@@ -288,6 +369,9 @@ export type RepositoryPolicy = z.infer<typeof policySchema>;
 export const schedulerSettingsSchema = z.strictObject({
   paused: z.boolean(),
   mode: z.enum(["single", "automatic", "repository"]),
+  placementStrategy: z
+    .enum(["priority", "least-loaded", "headroom"])
+    .optional(),
   activeServerId: z.uuid().nullable().default(null),
   maximum: z.number().int().min(1).max(64),
   failover: z
@@ -340,6 +424,7 @@ export interface CandidateServer {
   healthy: boolean;
   architecture: string | null;
   load: number;
+  headroom?: number;
 }
 /**
  * Orders the servers that may receive work for one repository, or explains why none may.
@@ -361,7 +446,15 @@ export function selectCandidates(
   const byId = (id: string | null) =>
     id ? usable.find((s) => s.id === id) : undefined;
   const ordered = (list: CandidateServer[]) =>
-    [...list].sort((a, b) => a.priority - b.priority || a.load - b.load);
+    [...list].sort((a, b) => {
+      const priority = a.priority - b.priority;
+      const load = a.load - b.load;
+      if (settings.placementStrategy === "least-loaded")
+        return load || priority;
+      if (settings.placementStrategy === "headroom")
+        return (b.headroom ?? 0) - (a.headroom ?? 0) || load || priority;
+      return priority || load;
+    });
   const assignment =
     policy.assignment === "global" && policy.serverId
       ? "dedicated"

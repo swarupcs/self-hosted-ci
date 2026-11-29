@@ -59,6 +59,12 @@ export const envSchema = z.object({
     .min(15)
     .max(3600)
     .default(45),
+  AGENT_HOST_RESOURCE_INTERVAL_SECONDS: z.coerce
+    .number()
+    .int()
+    .min(10)
+    .max(60)
+    .default(15),
   /** Sensitive operations require a password or GitHub sign-in within this window. */
   RECENT_AUTH_SECONDS: z.coerce.number().int().min(60).max(86400).default(600),
   EVENT_DRIVEN_QUEUE: z
@@ -102,6 +108,10 @@ export const envSchema = z.object({
   CI_OBSERVATION_REPOS: z
     .string()
     .regex(/^\d{1,18}(,\d{1,18})*$/)
+    .optional(),
+  REVIEWED_WORKFLOW_CATALOG_SHA: z
+    .string()
+    .regex(/^[a-f0-9]{40}$/)
     .optional(),
   BUILD_CACHE_DIRECTORY: z.string().startsWith("/").optional(),
   BUILD_CACHE_TOKEN_KEY: z

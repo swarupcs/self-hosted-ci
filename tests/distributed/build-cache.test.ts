@@ -97,6 +97,13 @@ it.skipIf(!url)(
         "INSERT INTO build_cache_namespaces(repo_id,enabled,writable,quota_bytes,retention_days) VALUES(11,true,true,32,7),(12,true,true,40,7)",
       );
       const cache = new BuildCache(db, root, 64, 20, credentials);
+      expect(await cache.storageReport()).toMatchObject({
+        quotaBytes: 64,
+        storedBytes: "0",
+        reservedBytes: "0",
+        expiredEntries: "0",
+        filesystem: { availableBytes: expect.stringMatching(/^\d+$/) },
+      });
       const app = createApp(
         db,
         {

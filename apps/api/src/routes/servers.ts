@@ -5,6 +5,7 @@ import { and, desc, eq, isNull, sql } from "drizzle-orm";
 import { schema, transaction, type DB } from "@self-hosted-ci/database";
 import {
   serverConfigSchema,
+  hostResourcesSchema,
   connectionState,
   pendingSwitchStates,
   type CommandPayload,
@@ -17,6 +18,7 @@ import type { Environment } from "../config.js";
 import { readSettings, workerHealth, type Scheduler } from "../scheduler.js";
 import { classifySeedProfiles } from "../profile-seed.js";
 import { recentAuth } from "./auth.js";
+import { resourcePolicyKey, resourcePolicySchema } from "../resource-policy.js";
 
 const pending = pendingSwitchStates.map((s) => `'${s}'`).join(",");
 /** Conservative presets; the worker re-validates every limit locally. */
@@ -197,9 +199,16 @@ export function servers(
     const cfg = serverConfigSchema.safeParse(s.configuration);
     const cap = s.capabilities as { cpu?: number; memoryMb?: number };
     const r = reserved[0] ?? { count: 0, cpu: 0, memory_mb: 0, disk_gb: 0 };
+    const host = hostResourcesSchema.safeParse(s.agent_state?.hostResources);
     res.json({
       ...serverView(s, env.AGENT_OFFLINE_THRESHOLD_SECONDS),
       active: activeServerId === id,
+      hostResources: host.success
+        ? {
+            sample: host.data,
+            stale: Date.now() - host.data.sampledAt > 90_000,
+          }
+        : null,
       readiness: {
         workerIssues,
         scheduling: { paused, mode, activeServerId },
@@ -223,6 +232,70 @@ export function servers(
       events,
       switches,
     });
+  });
+  router.get("/servers/:id/resource-policy", async (req, res) => {
+    const id = z.uuid().parse(req.params.id);
+    const { rows } = await db.pool.query(
+      `SELECT v.value FROM servers s LEFT JOIN system_settings v ON v.key=$2 WHERE s.id=$1`,
+      [id, resourcePolicyKey(id)],
+    );
+    if (!rows[0]) throw notFound("Unknown server");
+    res.json(resourcePolicySchema.parse(rows[0].value ?? {}));
+  });
+  router.get("/servers/:id/maintenance-preview", async (req, res) => {
+    const id = z.uuid().parse(req.params.id);
+    const {
+      rows: [worker],
+    } = await db.pool.query(
+      "SELECT state,heartbeat_at,agent_state FROM servers WHERE id=$1",
+      [id],
+    );
+    if (!worker) throw notFound("Unknown server");
+    const [managed, history] = await Promise.all([
+      db.pool.query(
+        `SELECT ri.name,ri.state,ri.actual_job_id,ri.disk_gb,(jr.runner_name IS NOT NULL) AS reserved
+        FROM runner_instances ri LEFT JOIN job_reservations jr ON jr.runner_name=ri.name
+        WHERE ri.server_id=$1 AND ri.state NOT IN ('destroyed','failed') ORDER BY ri.created_at LIMIT 100`,
+        [id],
+      ),
+      db.pool.query(
+        `SELECT id,type,created_at FROM operational_events WHERE detail->>'target'=$1
+        AND type IN ('worker.host-reboot','worker.host-oom','worker.host-disk-low','worker.host-disk-recovered')
+        AND created_at>=now()-interval '30 days' ORDER BY created_at DESC LIMIT 50`,
+        [id],
+      ),
+    ]);
+    res.json({
+      state: worker.state,
+      heartbeatAt: worker.heartbeat_at,
+      diskConstrained: worker.agent_state?.hostHealth?.diskConstrained ?? null,
+      runtimeStorage: worker.agent_state?.runtimeStorage ?? null,
+      managedRunners: managed.rows,
+      hostEvents: history.rows,
+    });
+  });
+  router.put("/servers/:id/resource-policy", async (req, res) => {
+    const id = z.uuid().parse(req.params.id);
+    const policy = resourcePolicySchema.parse(req.body);
+    await transaction(db, async (c) => {
+      if (
+        !(await c.query("SELECT id FROM servers WHERE id=$1 FOR UPDATE", [id]))
+          .rowCount
+      )
+        throw notFound("Unknown server");
+      await c.query(
+        "INSERT INTO system_settings(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        [resourcePolicyKey(id), JSON.stringify(policy)],
+      );
+      await audit(
+        c,
+        res.locals.session.userId,
+        "server.resource-policy",
+        id,
+        policy,
+      );
+    });
+    res.json(policy);
   });
   router.post("/servers", async (req, res) => {
     const input = z

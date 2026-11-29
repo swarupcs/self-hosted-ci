@@ -162,6 +162,37 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
       "UPDATE system_settings SET value=value||$1::jsonb WHERE key='scheduler'",
       [JSON.stringify({ activeServerId: active })],
     );
+    await db.pool.query("UPDATE servers SET agent_state=$2 WHERE id=$1", [
+      active,
+      {
+        runtimeStorage: {
+          totalBytes: 80 * 1024 ** 3,
+          availableBytes: 30 * 1024 ** 3,
+          totalInodes: 100,
+          freeInodes: 65,
+          observedAt: Date.now(),
+        },
+        hostResources: {
+          sampledAt: Date.now(),
+          logicalCpus: 4,
+          load: [0.2, 0.5, 0.7],
+          memory: {
+            total: 8 * 1024 ** 3,
+            available: 6 * 1024 ** 3,
+            cached: 0,
+            buffers: 0,
+            reclaimable: 0,
+          },
+          swap: {
+            total: 1024 ** 3,
+            free: 0,
+            inPagesPerSecond: 0,
+            outPagesPerSecond: 0,
+          },
+          pressure: {},
+        },
+      },
+    ]);
     await db.pool.query(
       "INSERT INTO runner_profiles(id,name,architecture,image,cpu,memory_mb,disk_gb,timeout_minutes,approved) VALUES($1,'node','amd64',$2,1.5,2048,4,30,true)",
       [profile, image],
@@ -246,7 +277,23 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
     await page.getByRole("button", { name: "Cancel" }).click();
     // Draining asks for confirmation and is accepted by the API.
     await page.goto("/servers/" + active);
+    await page.getByRole("tab", { name: "Metrics" }).click();
+    await expect(
+      page.getByRole("heading", { name: "Host resources" }),
+    ).toBeVisible();
+    await expect(page.getByText("6.00 GiB of 8.00 GiB")).toBeVisible();
+    await expect(page.getByText("0.0 in / 0.0 out pages/s")).toBeVisible();
+    await expect(
+      page.getByRole("button", { name: "Edit resource policy" }),
+    ).toBeVisible();
     await page.getByRole("tab", { name: "Health" }).click();
+    await page.getByText("Maintenance preview", { exact: true }).click();
+    await expect(
+      page.getByText("30.00 GiB of 80.00 GiB available"),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("heading", { name: "Managed runner records" }),
+    ).toBeVisible();
     await expect(
       readiness.getByText("This worker · single mode"),
     ).toBeVisible();
