@@ -184,9 +184,9 @@ export class Docker {
         .replace(/-(amd64|arm64)-[a-f0-9]{12}$/, "") === this.c.instance.name
     );
   }
-  async resources(names: string[]) {
+  async resources(names: string[], includeIO = false) {
     const requested = new Set(names);
-    const running = (await this.list(true)).filter(
+    const running = (await this.list(includeIO)).filter(
       (container) => container.running && requested.has(container.name),
     );
     if (!running.length) return [];
@@ -219,13 +219,17 @@ export class Docker {
         };
         const cpuPercent = Number.parseFloat(row.CPUPerc);
         if (!memory || !Number.isFinite(cpuPercent)) return null;
+        const sample = {
+          name: container.name,
+          memoryMb: Number(memory[1]) * 1024 ** (powers[memory[2]!]! - 2),
+          cpuPercent,
+        };
+        if (!includeIO) return sample;
         const network = dockerBytePair(row.NetIO);
         const disk = dockerBytePair(row.BlockIO);
         const throttling = await readThrottle(container);
         return {
-          name: container.name,
-          memoryMb: Number(memory[1]) * 1024 ** (powers[memory[2]!]! - 2),
-          cpuPercent,
+          ...sample,
           io: {
             receivedBytes: network?.[0],
             sentBytes: network?.[1],

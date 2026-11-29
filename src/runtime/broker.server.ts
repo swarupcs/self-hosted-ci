@@ -59,7 +59,7 @@ export async function serveBroker(c: Config) {
               value = await docker.logs(r.name, r.tail);
               break;
             case "resources":
-              value = await docker.resources(r.names);
+              value = await docker.resources(r.names, r.io === true);
               break;
             case "doctor":
               value = await docker.doctor();

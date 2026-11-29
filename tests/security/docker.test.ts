@@ -135,3 +135,43 @@ it("rejects starting a provisioned container after invalidation", async () => {
     ),
   ).rejects.toThrow("VERIFICATION_RECORD_MISSING");
 });
+
+it("returns extra runner counters only when requested by the agent", async () => {
+  const docker = new Docker(config());
+  const name = "personal-ci-1-personal-ci-amd64-abcdef123456";
+  vi.spyOn(docker, "list").mockResolvedValue([
+    {
+      name,
+      id: "secure-id",
+      running: true,
+      exitCode: 0,
+      oom: false,
+      created: 0,
+    },
+  ]);
+  vi.spyOn(docker, "command").mockResolvedValue(
+    JSON.stringify({
+      Name: name,
+      MemUsage: "10MiB / 2GiB",
+      CPUPerc: "5.25%",
+      NetIO: "1kB / 25B",
+      BlockIO: "20MB / 3MB",
+    }),
+  );
+  expect(await docker.resources([name])).toEqual([
+    { name, cpuPercent: 5.25, memoryMb: 10 },
+  ]);
+  expect(await docker.resources([name], true)).toEqual([
+    {
+      name,
+      cpuPercent: 5.25,
+      memoryMb: 10,
+      io: {
+        receivedBytes: 1000,
+        sentBytes: 25,
+        diskReadBytes: 20000000,
+        diskWrittenBytes: 3000000,
+      },
+    },
+  ]);
+});

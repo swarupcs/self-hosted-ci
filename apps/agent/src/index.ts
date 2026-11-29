@@ -256,8 +256,14 @@ cli
             if (names.length) {
               sampledAt = Date.now();
               sampling = true;
-              void worker.broker
-                .call({ op: "resources", names }, 6000)
+              const legacySample = () =>
+                worker.broker.call({ op: "resources", names }, 6000);
+              const requestSample = ioProtocol
+                ? worker.broker
+                    .call({ op: "resources", names, io: true }, 6000)
+                    .catch(legacySample)
+                : legacySample();
+              void requestSample
                 .then((data) => {
                   samples = z.array(runnerResourceSample).max(32).parse(data);
                 })
