@@ -1,0 +1,45 @@
+# Live CI observations and failure automation
+
+Apply `0007_ci_observations` after the build-cache migration and deploy the API and dashboard together. Install the updated worker and broker to add runner I/O telemetry. The agent negotiates this payload separately so mixed versions continue reporting CPU and memory.
+
+## Selected step output and JUnit
+
+The run view uses a workflow action for live output. GitHub’s job log REST endpoint supplies the separate job archive download. [GitHub Actions job logs](https://docs.github.com/en/rest/actions/workflow-jobs#download-job-logs-for-a-workflow-run) The **Streamed step output and JUnit results** section in the run view follows output from selected workflow steps that adopt the observation action. GitHub retains those steps’ ordinary output as usual.
+
+Set `CI_OBSERVATION_REPOS` to comma-separated GitHub repository IDs and `API_URL` to the public HTTPS API origin. Enable the repository’s CI policy and protect the relevant branch in GitHub. The API checks the signed repository ID, run ID, run attempt, branch and event before accepting observations. POST requests use GitHub OIDC with the exact API endpoint as the audience. The API reads observations using the existing administrator session.
+
+After checkout and the frozen dependency installation, add a reviewed step to the repository’s protected workflow.
+
+```yaml
+permissions:
+  contents: read
+  id-token: write
+steps:
+  - uses: swarupcs/self-hosted-ci/.github/actions/publish-ci-observations@REVIEWED_COMMIT
+    with:
+      api: https://ci.api.swarupdas.dev
+      source: unit-tests
+      script: pnpm test --reporter=junit --outputFile=reports/junit.xml
+      junit: reports/junit.xml
+```
+
+Use the actual test runner’s JUnit options. Supply `junit` without `script` to publish a report from an earlier step. For matrix jobs, choose distinct stable source values for each shard. The action preserves the test command exit status. Streamed output is sampled and bounded. Wrap commands whose output is appropriate for the CI dashboard. The API sanitizes common secret formats, although arbitrary secret strings printed by a command cannot be reliably identified.
+
+JUnit accepts at most 350 KB of XML and 2,500 unique tests per report. The parser rejects external declarations and stores names, statuses and durations. Test output and XML failure bodies are discarded. The dashboard flags a failed test as suspected flaky when a distinct attempt of the same commit and source recorded that test as passing. A single failed observation is insufficient. Logs expire after seven days and reports after 90 days.
+
+## Runner measurements
+
+The broker reads Docker receive/transmit and block read/write counters for managed running containers. It reads CPU throttling counters when the kernel exposes the container’s exact cgroup v2 membership. Job details show the latest observed cumulative counters, while the existing CPU and memory statistics continue to show sampled values. Missing controllers leave the corresponding values unreported. Docker block counters describe storage I/O rather than the number of bytes currently occupied by a workspace.
+
+## Automatic failure handling
+
+Both allowlists default to empty. Use separate protected API settings to opt in a repository.
+
+- `CI_AUTO_AI_REPOS` runs bounded deterministic-context analysis on recent classified job failures. It sends the same allowlisted diagnostic fields as manual analysis. `CI_FAILURE_AI_FALLBACK` accepts the same JSON as `CI_FAILURE_AI`, with a distinct provider name. Fallback is tried once after a provider error. The same per-provider budget, global concurrency limit and HTTPS egress checks apply.
+- `CI_AUTO_RERUN_REPOS` enables one automatic rerun per workflow run after a self-hosted job records an approved transient infrastructure error. The run and its job must be completed, the worker must have recovered, reservations for that run must be clear, and the GitHub App must have **Actions: write**. A durable GitHub operation and audit entry are written before the API call. An ambiguous response stays pending for confirmation without a second automatic request.
+
+Automatic actions require an eligible, trusted, enabled repository and a permitted branch and event. Existing manual retry and analysis actions remain available. Exercise the opt-in policies on a trusted staging repository before enabling them for a production repository.
+
+## Rollout verification
+
+Run a trusted test that streams output and creates a real JUnit report, then rerun the same commit and examine test-level evidence. Check the worker’s sampled I/O fields on its actual CPU and cgroup configuration. Verify the build-cache deployment and dedicated BuildKit smoke test separately. Warm registration remains optional. The existing scheduler continues using pre-pulled images and creating a fresh isolated container for each job.

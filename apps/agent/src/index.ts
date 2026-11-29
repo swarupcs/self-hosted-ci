@@ -161,6 +161,7 @@ cli
     let commandWait = 0;
     let sampling = false;
     let sampledAt = 0;
+    let ioProtocol = false;
     let samples: z.infer<typeof runnerResourceSample>[] | undefined;
     try {
       while (!stopping) {
@@ -217,7 +218,13 @@ cli
                 ? { ...capabilities, runtimeStatus }
                 : capabilities,
               events: state.events(),
-              runnerResources: submittedSamples,
+              runnerResources: ioProtocol
+                ? submittedSamples
+                : submittedSamples?.map(({ name, memoryMb, cpuPercent }) => ({
+                    name,
+                    memoryMb,
+                    cpuPercent,
+                  })),
               runners: state
                 .runners()
                 .map((r) => ({ name: r.name, running: r.state === "running" })),
@@ -234,6 +241,7 @@ cli
             },
             identity.credential,
           );
+          ioProtocol = ack.runnerIOResourceSupport === true;
           if (samples === submittedSamples) samples = undefined;
           if (
             ack.runnerResourceSupport === true &&
@@ -248,8 +256,14 @@ cli
             if (names.length) {
               sampledAt = Date.now();
               sampling = true;
-              void worker.broker
-                .call({ op: "resources", names }, 6000)
+              const legacySample = () =>
+                worker.broker.call({ op: "resources", names }, 6000);
+              const requestSample = ioProtocol
+                ? worker.broker
+                    .call({ op: "resources", names, io: true }, 6000)
+                    .catch(legacySample)
+                : legacySample();
+              void requestSample
                 .then((data) => {
                   samples = z.array(runnerResourceSample).max(32).parse(data);
                 })
@@ -312,6 +326,7 @@ cli
             continue;
         } catch (error) {
           if (error instanceof ControlPlaneError && error.status === 400) {
+            ioProtocol = false;
             samples = undefined;
             recoveryProtocol = false;
             upgradeProtocol = false;

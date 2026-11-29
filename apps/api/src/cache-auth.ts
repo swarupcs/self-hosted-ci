@@ -13,6 +13,11 @@ const repoId = z.string().regex(/^[1-9][0-9]{0,17}$/);
 const claims = z.object({
   iss: z.literal(issuer),
   aud: z.string(),
+  run_id: repoId.optional(),
+  run_attempt: z
+    .string()
+    .regex(/^[1-9]\d{0,3}$/)
+    .optional(),
   repository_id: repoId,
   repository: z.string().max(200),
   repository_visibility: z.literal("private"),

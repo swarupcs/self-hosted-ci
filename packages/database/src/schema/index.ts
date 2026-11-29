@@ -16,3 +16,4 @@ export * from "./operations.js";
 export * from "./relations.js";
 export * from "./failures.js";
 export * from "./build-cache.js";
+export * from "./ci-observations.js";

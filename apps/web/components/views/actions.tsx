@@ -17,6 +17,7 @@ import {
   timeAgo,
 } from "../ui";
 
+import { CiObservations } from "./ci-observations";
 import { JobIntelligence } from "./failures";
 import { RepositoryRouting } from "./repositories";
 
@@ -269,6 +270,12 @@ export function RunDetail({ id }: { id: string }) {
       <RunActions row={r} />
       <OperationStates target={String(id)} />
       {m.head_sha && <AffectedProjects id={id} />}
+      <CiObservations
+        key={`${id}-${r.attempt}`}
+        id={id}
+        attempt={r.attempt}
+        active={r.status !== "completed"}
+      />
       <Tabs
         tabs={[
           [

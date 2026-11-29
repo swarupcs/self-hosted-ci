@@ -1,3 +1,4 @@
+import { observationIngress, observationViews } from "./ci-observations.js";
 import { configuredBuildCache, type BuildCache } from "./build-cache.js";
 import { cacheAdministration, cacheTransfers } from "./build-cache-routes.js";
 import { constants } from "node:fs";
@@ -320,6 +321,7 @@ export function createApp(
   const buildCache = cache ?? configuredBuildCache(db, env);
   if (buildCache) app.use(cacheTransfers(buildCache));
   app.use(express.json({ limit: "512kb" }));
+  app.use(observationIngress(db, env));
   app.use(cookieParser());
   app.get("/health", (_req, res) => res.json({ ok: true }));
   app.get("/health/live", (_req, res) => res.json({ ok: true }));
@@ -444,10 +446,16 @@ export function createApp(
             'cpuSum',coalesce((resource_usage->>'cpuSum')::real,0)+$3::real,
             'peakCpuPercent',greatest(coalesce((resource_usage->>'peakCpuPercent')::real,0),$3::real),
             'peakMemoryMb',greatest(coalesce((resource_usage->>'peakMemoryMb')::real,0),$4::real),
-            'sampledAt',now())
+            'sampledAt',now()) || jsonb_build_object('io',coalesce(resource_usage->'io','{}'::jsonb)||coalesce($5::jsonb,'{}'::jsonb))
           WHERE name=$1 AND server_id=$2 AND state IN ('online','busy')
           AND coalesce((resource_usage->>'sampledAt')::timestamptz,'-infinity')<=now()-interval '55 seconds'`,
-          [sample.name, s.id, sample.cpuPercent, sample.memoryMb],
+          [
+            sample.name,
+            s.id,
+            sample.cpuPercent,
+            sample.memoryMb,
+            sample.io ? JSON.stringify(sample.io) : null,
+          ],
         );
       }
       const acknowledged: string[] = [];
@@ -570,6 +578,7 @@ export function createApp(
       rotate: !!s.rotation_requested,
       runtimeRecoverySupported: true,
       runnerResourceSupport: true,
+      runnerIOResourceSupport: true,
       workerUpgradeSupported: true,
       workerRollbackSupported: true,
       commandWaitSeconds:
@@ -1168,6 +1177,7 @@ export function createApp(
   admin.use(insights(db, env));
   admin.use(cacheAdministration(db, buildCache, recentAuth(env)));
   admin.use(failureRoutes(db, sync));
+  admin.use(observationViews(db));
   admin.use(performanceRoutes(db, sync));
   admin.use(scheduling(db, env));
   admin.use(servers(db, env, crypt, scheduler));

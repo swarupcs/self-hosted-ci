@@ -117,6 +117,7 @@ function context(row: Context) {
     usage: row.resource_usage?.samples
       ? {
           samples: row.resource_usage.samples,
+          io: row.resource_usage.io ?? null,
           averageCpuPercent:
             row.resource_usage.cpuSum / row.resource_usage.samples,
           peakCpuPercent: row.resource_usage.peakCpuPercent,

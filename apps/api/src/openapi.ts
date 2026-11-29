@@ -219,6 +219,12 @@ const routes: [method: string, path: string, auth: Auth, summary: string][] = [
     "session+recent",
     "Evict idle repository build-cache entries",
   ],
+  [
+    "get",
+    "/api/v1/runs/{id}/observations",
+    "session",
+    "Read cursor-based step output and JUnit history for a run attempt",
+  ],
   ["get", "/api/v1/jobs", "session", "Paginated jobs with waiting reasons"],
   ["post", "/api/v1/jobs/{id}/rerun", "session", "Rerun one job"],
   [

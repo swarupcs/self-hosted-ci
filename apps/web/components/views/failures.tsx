@@ -270,6 +270,27 @@ export function JobIntelligence({
             {Math.round(q.data.context.usage.peakMemoryMb)} MB · average CPU{" "}
             {Math.round(q.data.context.usage.averageCpuPercent)}%
           </p>
+          {q.data.context.usage.io && (
+            <ul className="list">
+              {Object.entries(
+                q.data.context.usage.io as Record<string, number>,
+              ).map(([name, count]) => (
+                <li key={name}>
+                  {(
+                    {
+                      receivedBytes: "Network received (bytes)",
+                      sentBytes: "Network sent (bytes)",
+                      diskReadBytes: "Disk read (bytes)",
+                      diskWrittenBytes: "Disk written (bytes)",
+                      throttledPeriods: "CPU throttled periods",
+                      throttledMicros: "CPU throttled time (µs)",
+                    } as Record<string, string>
+                  )[name] ?? name}{" "}
+                  · {Intl.NumberFormat().format(count)}
+                </li>
+              ))}
+            </ul>
+          )}
           {q.data.context.usage.memoryConcern && (
             <p>
               Sampled memory approached this runner profile’s limit. Review peak

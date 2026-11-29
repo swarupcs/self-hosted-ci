@@ -1,0 +1,26 @@
+name: Publish CI observations
+description: Publish selected step output and JUnit test results to Self-Hosted CI
+inputs:
+  api:
+    description: HTTPS origin of the Self-Hosted CI API
+    required: true
+  script:
+    description: Optional Bash script to run and stream from this step
+    required: false
+  junit:
+    description: Optional JUnit XML path relative to the workspace
+    required: false
+  source:
+    description: Stable source name for a step or matrix shard
+    required: false
+runs:
+  using: composite
+  steps:
+    - name: Run and publish CI observations
+      shell: bash
+      env:
+        OBSERVATION_API: ${{ inputs.api }}
+        OBSERVATION_SCRIPT: ${{ inputs.script }}
+        OBSERVATION_JUNIT: ${{ inputs.junit }}
+        OBSERVATION_SOURCE: ${{ inputs.source }}
+      run: node "$GITHUB_ACTION_PATH/publish.mjs"

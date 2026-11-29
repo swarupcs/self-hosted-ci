@@ -1,3 +1,4 @@
+import { failureAutomation } from "./failure-automation.js";
 import { configuredBuildCache } from "./build-cache.js";
 import { database } from "@self-hosted-ci/database";
 import { loadConfig } from "@self-hosted-ci/engine/config/config.loader";
@@ -186,6 +187,13 @@ const cacheCleanup = coalescedTask(
 );
 const cacheTimer = setInterval(() => cacheCleanup.wake(), 60_000);
 if (buildCache) cacheCleanup.wake();
+const automation = coalescedTask(
+  async () => {
+    if (!stopping) await failureAutomation(db, env, sync);
+  },
+  () => log.warn("Failure automation deferred"),
+);
+const automationTimer = setInterval(() => automation.wake(), 60_000);
 const retention = setInterval(() => {
   void maintain(db).catch(() => log.error("Retention failed"));
 }, 3600000);
@@ -196,6 +204,7 @@ async function shutdown() {
   clearInterval(inventoryTimer);
   stopSignals?.();
   clearInterval(retention);
+  clearInterval(automationTimer);
   clearInterval(cacheTimer);
   clearInterval(failureTimer);
   clearInterval(taskTimer);
@@ -211,7 +220,8 @@ async function shutdown() {
     schedulingTask.busy ||
     hintTask.busy ||
     failureIndex.busy ||
-    cacheCleanup.busy
+    cacheCleanup.busy ||
+    automation.busy
   )
     await new Promise((r) => setTimeout(r, 100));
   await db.pool.end();
