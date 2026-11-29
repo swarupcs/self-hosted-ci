@@ -8,6 +8,13 @@ import {
 } from "@self-hosted-ci/shared";
 import { readSettings } from "../scheduler.js";
 import { audit } from "../queue.js";
+import { notifyQueue } from "../queue-signals.js";
+import {
+  priorityLabel,
+  priorityScore,
+  queueAge,
+  queuePriority,
+} from "../job-priority.js";
 import { conflict } from "../errors.js";
 import type { Environment } from "../config.js";
 
@@ -26,7 +33,7 @@ export function scheduling(db: DB, env: Environment): express.Router {
         "SELECT s.id,s.name,s.state,s.priority,s.heartbeat_at,s.credential_expires_at,s.capabilities,s.configuration,count(jr.job_id)::int AS reserved,coalesce(sum(ri.cpu),0)::real AS reserved_cpu,coalesce(sum(ri.memory_mb),0)::int AS reserved_memory_mb FROM servers s LEFT JOIN job_reservations jr ON jr.server_id=s.id LEFT JOIN runner_instances ri ON ri.name=jr.runner_name WHERE s.state NOT IN ('revoked','decommissioned') GROUP BY s.id ORDER BY s.priority,s.created_at",
       ),
       db.pool.query(
-        "SELECT d.job_id,d.reason,d.unschedulable,d.updated_at,d.server_id,j.labels,j.metadata->>'name' AS job_name,r.name AS repository FROM job_scheduling_decisions d JOIN jobs j ON j.id=d.job_id JOIN repositories r ON r.id=j.repo_id WHERE j.status='queued' ORDER BY d.unschedulable DESC,d.updated_at DESC LIMIT 200",
+        `SELECT d.job_id,d.reason,d.unschedulable,d.updated_at,d.server_id,j.labels,j.metadata->>'name' AS job_name,r.name AS repository,(${priorityLabel}) AS priority,(${priorityScore})::int AS priority_score,floor((${queueAge})/60)::int AS waiting_minutes FROM job_scheduling_decisions d JOIN jobs j ON j.id=d.job_id JOIN repositories r ON r.id=j.repo_id JOIN workflow_runs wr ON wr.id=j.run_id WHERE j.status='queued' ORDER BY d.unschedulable DESC,priority_score DESC,d.updated_at DESC LIMIT 200`,
       ),
       db.pool.query(
         "SELECT jr.job_id,jr.runner_name,jr.server_id,s.name AS server_name,ri.state,ri.repo_id,ri.cpu,ri.memory_mb,ri.created_at FROM job_reservations jr JOIN runner_instances ri ON ri.name=jr.runner_name JOIN servers s ON s.id=jr.server_id ORDER BY ri.created_at DESC LIMIT 200",
@@ -81,6 +88,60 @@ export function scheduling(db: DB, env: Environment): express.Router {
         "The worker independently re-verifies local capacity before starting a runner",
       ],
     });
+  });
+  router.patch("/jobs/:id/priority", async (req, res) => {
+    const id = z
+      .string()
+      .regex(/^\d{1,18}$/)
+      .parse(req.params.id);
+    const { priority } = z
+      .strictObject({ priority: queuePriority.nullable() })
+      .parse(req.body);
+    await transaction(db, async (c) => {
+      const changed = await c.query(
+        `UPDATE jobs SET metadata=CASE WHEN $2::text IS NULL THEN metadata-'priority_override'
+          ELSE jsonb_set(metadata,'{priority_override}',to_jsonb($2::text)) END
+          WHERE id=$1 AND status='queued' AND NOT EXISTS (SELECT 1 FROM job_reservations WHERE job_id=$1)`,
+        [id, priority],
+      );
+      if (!changed.rowCount)
+        throw conflict(
+          "Only queued jobs without a reservation can change priority",
+        );
+      await audit(c, res.locals.session.userId, "job.priority", id, {
+        priority,
+      });
+      await notifyQueue(c, "scheduler");
+    });
+    res.sendStatus(204);
+  });
+  router.post("/jobs/:id/provision-retries/stop", async (req, res) => {
+    const id = z
+      .string()
+      .regex(/^\d{1,18}$/)
+      .parse(req.params.id);
+    await transaction(db, async (c) => {
+      const queued = await c.query(
+        "SELECT id FROM jobs WHERE id=$1 AND status='queued' FOR UPDATE",
+        [id],
+      );
+      if (!queued.rowCount)
+        throw conflict("Only queued provisioning retries can be stopped");
+      if (
+        (await c.query("SELECT 1 FROM job_reservations WHERE job_id=$1", [id]))
+          .rowCount
+      )
+        throw conflict("Wait for the active reservation to finish");
+      await c.query(
+        `INSERT INTO registration_failures(job_id,attempts,retry_after,last_error)
+        VALUES($1,3,now(),'Automatic provisioning retries stopped by administrator')
+        ON CONFLICT(job_id) DO UPDATE SET attempts=greatest(registration_failures.attempts,3),last_error=excluded.last_error`,
+        [id],
+      );
+      await audit(c, res.locals.session.userId, "job.retry_stopped", id);
+      await notifyQueue(c, "scheduler");
+    });
+    res.sendStatus(204);
   });
   router.patch("/scheduling", async (req, res) => {
     const input = schedulerSettingsSchema

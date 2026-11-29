@@ -1,4 +1,5 @@
 "use client";
+import { useState } from "react";
 import Link from "next/link";
 import { useQuery } from "@tanstack/react-query";
 import { toast } from "sonner";
@@ -60,6 +61,7 @@ export function policyDefaults(p: any) {
     fallbackServerId: p?.fallbackServerId ?? null,
     architectures: p?.architectures ?? ["amd64", "arm64"],
     maximum: p?.maximum ?? 1,
+    priority: p?.priority ?? "normal",
     profile: p?.profile ?? null,
     timeoutMinutes: p?.timeoutMinutes ?? null,
   };
@@ -217,6 +219,7 @@ export function RepositoryDetail({ id }: { id: string }) {
             />,
           ],
           ["Runner routing", <RepositoryRouting key="routing" id={id} />],
+          ["Caches", <RepositoryCache key="cache" id={id} />],
           ["Onboarding", <Onboarding key="b" id={id} />],
           [
             "Workflows",
@@ -516,6 +519,44 @@ function Onboarding({ id }: { id: string }) {
           )}
         </article>
       ))}
+    </section>
+  );
+}
+
+function RepositoryCache({ id }: { id: string }) {
+  const [page, setPage] = useState(1);
+  const q = useQuery({
+    queryKey: ["repository-cache", id, page],
+    queryFn: () => request(`repositories/${id}/cache?page=${page}`),
+    staleTime: 60_000,
+    retry: false,
+  });
+  if (q.isLoading) return <Loading />;
+  if (q.isError) return <Failure error={q.error} retry={() => q.refetch()} />;
+  return (
+    <section className="panel">
+      <h3>GitHub Actions cache</h3>
+      <p>{q.data.total} entries · size and expiration are managed by GitHub.</p>
+      <ul className="list">
+        {q.data.entries.map((entry: any) => (
+          <li key={entry.id}>
+            <code>{entry.key}</code> ·{" "}
+            {Math.round(entry.size_in_bytes / 1048576)} MiB · {entry.ref} · Last
+            used {timeAgo(entry.last_accessed_at)}
+          </li>
+        ))}
+      </ul>
+      <div className="actions">
+        <button disabled={page === 1} onClick={() => setPage(page - 1)}>
+          Previous
+        </button>
+        <button
+          disabled={page === 20 || page * 25 >= q.data.total}
+          onClick={() => setPage(page + 1)}
+        >
+          Next
+        </button>
+      </div>
     </section>
   );
 }

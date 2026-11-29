@@ -1,0 +1,50 @@
+name: CI dependency download cache
+description: Restore and save immutable Linux dependency download caches on the default branch
+inputs:
+  ecosystem:
+    description: npm, yarn, pnpm, bun, pip, uv, cargo, go, maven, or gradle
+    required: true
+  toolchain:
+    description: Pinned compiler, runtime and package manager versions, including native ABI where relevant
+    required: true
+  lockfiles:
+    description: GitHub hashFiles pattern for dependency lockfiles
+    required: true
+outputs:
+  cache-hit:
+    description: Whether GitHub restored the exact key
+    value: ${{ steps.store.outputs.cache-hit }}
+  path:
+    description: Directory to use for dependency downloads in the current runner
+    value: ${{ steps.identity.outputs.path }}
+runs:
+  using: composite
+  steps:
+    - name: Identify dependency cache
+      id: identity
+      shell: bash
+      env:
+        ECOSYSTEM: ${{ inputs.ecosystem }}
+        TOOLCHAIN: ${{ inputs.toolchain }}
+        LOCK_DIGEST: ${{ hashFiles(inputs.lockfiles) }}
+      run: |
+        set -euo pipefail
+        case "$ECOSYSTEM" in
+          npm|yarn|pnpm|bun|pip|uv|cargo|go|maven|gradle) ;;
+          *) printf 'Unsupported package manager\n' >&2; exit 1 ;;
+        esac
+        if [[ ${RUNNER_OS:-} != Linux || ! "$TOOLCHAIN" =~ ^[A-Za-z0-9._+-]{1,128}$ || ! "$LOCK_DIGEST" =~ ^[a-f0-9]{64}$ ]]; then
+          printf 'Specify a Linux runner, a pinned toolchain and matching lockfiles\n' >&2
+          exit 1
+        fi
+        base_dir="$HOME/.cache/self-hosted-ci/downloads/$ECOSYSTEM"
+        libc=$(getconf GNU_LIBC_VERSION 2>/dev/null || printf 'other-libc')
+        libc=$(printf '%s' "$libc" | sha256sum | cut -c1-12)
+        printf 'path=%s\nkey=ci-downloads-v1-%s-%s-%s-%s-%s-%s\n' \
+          "$base_dir" "$GITHUB_REPOSITORY_ID" "$ECOSYSTEM" "$RUNNER_ARCH" "$libc" "$TOOLCHAIN" "$LOCK_DIGEST" >> "$GITHUB_OUTPUT"
+    - id: store
+      if: github.event.repository.private && github.ref_name == github.event.repository.default_branch && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.identity.outputs.path }}
+        key: ${{ steps.identity.outputs.key }}

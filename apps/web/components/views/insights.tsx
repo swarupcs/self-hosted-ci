@@ -73,7 +73,10 @@ export function Analytics() {
       ) : q.error && !q.data ? (
         <Failure error={q.error} retry={() => q.refetch()} />
       ) : (
-        <AnalyticsBody d={q.data} />
+        <>
+          <AnalyticsBody d={q.data} />
+          <StepPerformance hours={hours} from={custom?.from} to={custom?.to} />
+        </>
       )}
     </>
   );
@@ -577,5 +580,95 @@ export function Metrics() {
         <p className="empty">No telemetry recorded for this server.</p>
       )}
     </article>
+  );
+}
+
+function StepPerformance({
+  hours,
+  from,
+  to,
+}: {
+  hours: number;
+  from?: string;
+  to?: string;
+}) {
+  const params = new URLSearchParams({ hours: String(hours) });
+  if (from && to) {
+    params.set("from", new Date(from).toISOString());
+    params.set("to", new Date(to).toISOString());
+  }
+  const [architecture, setArchitecture] = useState("");
+  const [repository, setRepository] = useState("");
+  if (architecture) params.set("architecture", architecture);
+  if (/^\d{1,18}$/.test(repository)) params.set("repo", repository);
+  const query = params.toString();
+  const q = useQuery({
+    queryKey: ["step-performance", query],
+    queryFn: () => request(`analytics/steps?${query}`),
+  });
+  return (
+    <section className="panel">
+      <h2>Workflow step performance</h2>
+      <div className="actions">
+        <label>
+          Architecture{" "}
+          <select
+            value={architecture}
+            onChange={(event) => setArchitecture(event.target.value)}
+          >
+            <option value="">All</option>
+            <option value="amd64">amd64</option>
+            <option value="arm64">arm64</option>
+          </select>
+        </label>
+        <label>
+          Repository ID{" "}
+          <input
+            value={repository}
+            inputMode="numeric"
+            maxLength={18}
+            onChange={(event) => setRepository(event.target.value)}
+          />
+        </label>
+      </div>
+      {q.isLoading ? (
+        <Loading />
+      ) : q.isError ? (
+        <Failure error={q.error} retry={() => q.refetch()} />
+      ) : q.data?.stages.length ? (
+        <>
+          <p>
+            {q.data.jobs} jobs with observed step timestamps
+            {q.data.limited ? " · latest 1,000 only" : ""}.
+          </p>
+          <div className="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Stage</th>
+                  <th>Samples</th>
+                  <th>p50</th>
+                  <th>p95</th>
+                  <th>p99</th>
+                </tr>
+              </thead>
+              <tbody>
+                {q.data.stages.map((item: any) => (
+                  <tr key={item.stage}>
+                    <td>{item.stage}</td>
+                    <td>{item.samples}</td>
+                    <td>{queueDuration(item.p50)}</td>
+                    <td>{queueDuration(item.p95)}</td>
+                    <td>{queueDuration(item.p99)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </>
+      ) : (
+        <Empty title="No observed step durations" />
+      )}
+    </section>
   );
 }

@@ -53,12 +53,17 @@ jobs:
           LOCKFILE_HASH: ${{ hashFiles(inputs.lockfile-path) }}
         run: |
           [[ -n "$LOCKFILE_HASH" ]]
-          printf 'manager=%s\nnode=%s\n' "$(pnpm --version)" "$(node --version)" >> "$GITHUB_OUTPUT"
+          printf 'manager=%s\nnode=%s\nabi=%s\nlibc=%s\n' "$(pnpm --version)" "$(node --version)" \
+            "$(node -p 'process.versions.modules')" \
+            "$(node -p 'process.report.getReport().header.glibcVersionRuntime ?? "other"')" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: pnpm-store
+        if: github.ref_name == github.event.repository.default_branch
         with:
           path: ~/.cache/self-hosted-ci-pnpm
-          key: ci-pnpm-v1-${{ github.repository }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.dependency-cache.outputs.manager }}-${{ steps.dependency-cache.outputs.node }}-${{ hashFiles(inputs.lockfile-path) }}
-      - run: pnpm install --frozen-lockfile --store-dir "$HOME/.cache/self-hosted-ci-pnpm"
+          key: ci-pnpm-v2-${{ github.repository }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.dependency-cache.outputs.manager }}-${{ steps.dependency-cache.outputs.node }}-${{ steps.dependency-cache.outputs.abi }}-${{ steps.dependency-cache.outputs.libc }}-${{ hashFiles(inputs.lockfile-path) }}
+      - name: Install dependencies (frozen lockfile)
+        run: pnpm install --frozen-lockfile --prefer-offline --store-dir "$HOME/.cache/self-hosted-ci-pnpm"
       - if: inputs.run-lint
         run: pnpm lint
       - if: inputs.run-typecheck

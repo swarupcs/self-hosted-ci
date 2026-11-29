@@ -21,6 +21,7 @@ import { desiredRouting } from "./runner-routing.js";
 import { switchPreview } from "./switching.js";
 import { enqueue, audit } from "./queue.js";
 import { conflict } from "./errors.js";
+import { priorityScore, queueAge } from "./job-priority.js";
 
 type Row = Record<string, any>;
 const pending = pendingSwitchStates.map((s) => `'${s}'`).join(",");
@@ -148,7 +149,7 @@ export class Scheduler {
     }
     const jobs = (
       await this.db.pool.query(
-        `SELECT j.*,r.name AS repo_name,r.policy,r.eligible,wr.workflow_id,wr.branch,wr.event,wr.head_repo_id,wr.metadata AS run_metadata,f.retry_after,f.attempts AS failures FROM jobs j JOIN repositories r ON r.id=j.repo_id JOIN workflow_runs wr ON wr.id=j.run_id LEFT JOIN registration_failures f ON f.job_id=j.id WHERE j.status='queued' AND j.attempt=wr.attempt AND NOT EXISTS(SELECT 1 FROM job_reservations x WHERE x.job_id=j.id) ORDER BY r.last_served_at NULLS FIRST,j.updated_at LIMIT 100`,
+        `SELECT j.*,r.name AS repo_name,r.policy,r.eligible,wr.workflow_id,wr.branch,wr.event,wr.head_repo_id,wr.metadata AS run_metadata,f.retry_after,f.attempts AS failures FROM jobs j JOIN repositories r ON r.id=j.repo_id JOIN workflow_runs wr ON wr.id=j.run_id LEFT JOIN registration_failures f ON f.job_id=j.id WHERE j.status='queued' AND j.attempt=wr.attempt AND NOT EXISTS(SELECT 1 FROM job_reservations x WHERE x.job_id=j.id) ORDER BY (${priorityScore}) DESC,r.last_served_at NULLS FIRST,(${queueAge}) DESC,j.id LIMIT 100`,
       )
     ).rows;
     if (!jobs.length) return;
@@ -206,8 +207,9 @@ export class Scheduler {
                       ? `Event ${job.event} is not allowed by policy`
                       : String(job.head_repo_id) !== String(job.repo_id)
                         ? "Run originates from a fork and is never provisioned"
-                        : job.failures >= 3
-                          ? "Runner registration failed repeatedly; retry provisioning manually after review"
+                        : job.failures != null &&
+                            job.failures >= (policy.provisionRetries ?? 3)
+                          ? "Automatic provisioning retries exhausted or blocked; review diagnostics before retrying"
                           : job.retry_after &&
                               new Date(job.retry_after).getTime() > Date.now()
                             ? "Waiting for registration retry backoff"
@@ -267,6 +269,10 @@ export class Scheduler {
               cap.images.some((i) => i.verified && i.image === p.image),
           );
           if (!p) continue;
+          if (Date.now() < this.github.blockedUntil) {
+            last = "Waiting for GitHub API rate limit or connectivity recovery";
+            break;
+          }
           const outcome = await this.reserve(job, server, p);
           if (typeof outcome === "string") {
             last = `${server.name}: ${outcome}`;
@@ -288,7 +294,7 @@ export class Scheduler {
           } else
             await this.decide(
               job.id,
-              "GitHub runner registration failed; retrying with backoff",
+              "GitHub runner registration did not complete; review provisioning diagnostics",
             );
           scheduled = true;
           break;
@@ -351,6 +357,18 @@ export class Scheduler {
         String(current.head_repo_id) !== String(job.repo_id)
       )
         return "Repository trust or runner routing changed before reservation";
+      const retry = (
+        await c.query(
+          "SELECT attempts,retry_after FROM registration_failures WHERE job_id=$1",
+          [job.id],
+        )
+      ).rows[0];
+      if (
+        retry &&
+        (retry.attempts >= (policy.data.provisionRetries ?? 3) ||
+          new Date(retry.retry_after).getTime() > Date.now())
+      )
+        return "Automatic provisioning retries are blocked or cooling down";
       if (latest.paused) return "Global scheduling was paused";
       const health = workerHealth(s, this.offlineSeconds);
       const cap = health.capabilities;
@@ -455,9 +473,30 @@ export class Scheduler {
         p.name,
         cap.architecture === "amd64" ? "x64" : "arm64",
       ]);
-    } catch {
-      await this.recordFailure(job.id, "GitHub JIT registration failed");
+    } catch (error) {
+      const status =
+        typeof error === "object" && error && "status" in error
+          ? Number(error.status)
+          : undefined;
+      const rejected =
+        status !== undefined &&
+        status >= 400 &&
+        status < 500 &&
+        status !== 408 &&
+        status !== 429 &&
+        Date.now() >= this.github.blockedUntil;
+      if (!rejected) {
+        // GitHub may have registered the runner before a network response was lost.
+        // Leave the intent reserved for the stale-intent reconciliation path.
+        return false;
+      }
       await transaction(this.db, async (c) => {
+        await this.recordFailure(
+          c,
+          job.id,
+          "GitHub JIT registration rejected",
+          false,
+        );
         await c.query(
           "UPDATE runner_instances SET state='failed',failure_reason='GitHub JIT registration failed',updated_at=now() WHERE name=$1",
           [r.name],
@@ -527,11 +566,12 @@ export class Scheduler {
           (x) => x.name === r.name,
         );
         if (remote) await this.github.remove(r.repo_name, remote.id);
-        await this.recordFailure(
-          r.job_id,
-          "Runner registration was interrupted",
-        );
         await transaction(this.db, async (c) => {
+          await this.recordFailure(
+            c,
+            r.job_id,
+            "Runner registration was interrupted",
+          );
           await c.query(
             "UPDATE runner_instances SET state='failed',failure_reason='Registration interrupted',updated_at=now() WHERE name=$1",
             [r.name],
@@ -545,11 +585,6 @@ export class Scheduler {
           );
         });
       } else if (r.state === "cleanup_pending") {
-        if (!r.actual_job_id)
-          await this.recordFailure(
-            r.job_id,
-            "Runner exited without an assigned job",
-          );
         // A locally confirmed cleanup can delete the known registration
         // directly. GitHub returns 404 when an ephemeral runner already left.
         if (r.github_id)
@@ -561,6 +596,13 @@ export class Scheduler {
           if (remote) await this.github.remove(r.repo_name, remote.id);
         }
         await transaction(this.db, async (c) => {
+          if (!r.actual_job_id)
+            await this.recordFailure(
+              c,
+              r.job_id,
+              r.failure_reason || "Runner exited without an assigned job",
+              !r.failure_reason,
+            );
           await c.query(
             "UPDATE runner_instances SET state='destroyed',completed_at=coalesce(completed_at,now()),updated_at=now() WHERE name=$1",
             [r.name],
@@ -849,14 +891,27 @@ export class Scheduler {
         return op;
     }
   }
-  async recordFailure(
+  private async recordFailure(
+    c: PoolClient,
     jobId: string,
-    error = "Provisioning or unassigned runner failed",
+    error: string,
+    retryable = true,
   ) {
-    await this.db.pool.query(
-      "INSERT INTO registration_failures(job_id,attempts,retry_after,last_error) SELECT id,1,now()+interval '1 minute',$2 FROM jobs WHERE id=$1 AND status='queued' ON CONFLICT(job_id) DO UPDATE SET attempts=registration_failures.attempts+1,last_error=$2,retry_after=now()+least(600,power(2,least(registration_failures.attempts,8))*60)*interval '1 second'",
-      [jobId, error],
+    const saved = await c.query(
+      `INSERT INTO registration_failures(job_id,attempts,retry_after,last_error)
+          SELECT id,CASE WHEN $3::boolean THEN 1 ELSE 3 END,now()+interval '1 minute'+random()*interval '15 seconds',$2
+          FROM jobs WHERE id=$1 AND status='queued'
+          ON CONFLICT(job_id) DO UPDATE SET attempts=CASE WHEN $3 THEN registration_failures.attempts+1 ELSE 3 END,
+          last_error=$2,retry_after=now()+(least(600,power(2,least(registration_failures.attempts,8))*60)+random()*15)*interval '1 second'
+          RETURNING attempts,retry_after`,
+      [jobId, error, retryable],
     );
+    if (saved.rowCount)
+      await audit(c, "scheduler", "job.provisioning_retry", jobId, {
+        retryable,
+        attempts: saved.rows[0].attempts,
+        retryAfter: saved.rows[0].retry_after,
+      });
   }
   async preview(targetId: string) {
     return switchPreview(this.db, targetId, this.instance, this.offlineSeconds);

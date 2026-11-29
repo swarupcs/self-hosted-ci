@@ -19,6 +19,7 @@ import {
   reconcileWorkerApproval,
 } from "./worker-rollout.js";
 import { QueueSignals, coalescedTask } from "./queue-signals.js";
+import { indexFailures } from "./failure-routes.js";
 import { autoMigrate } from "./auto-migrate.js";
 const env = envSchema.parse(process.env),
   db = database(env.DATABASE_URL),
@@ -167,6 +168,14 @@ const taskTimer = setInterval(() => {
       tasksBusy = false;
     });
 }, 5000);
+const failureIndex = coalescedTask(
+  async () => {
+    if (!stopping) await indexFailures(db, sync);
+  },
+  () => log.warn("Failure indexing deferred"),
+);
+const failureTimer = setInterval(() => failureIndex.wake(), 30_000);
+failureIndex.wake();
 const retention = setInterval(() => {
   void maintain(db).catch(() => log.error("Retention failed"));
 }, 3600000);
@@ -177,6 +186,7 @@ async function shutdown() {
   clearInterval(inventoryTimer);
   stopSignals?.();
   clearInterval(retention);
+  clearInterval(failureTimer);
   clearInterval(taskTimer);
   server.close();
   server.closeAllConnections?.();
@@ -184,7 +194,13 @@ async function shutdown() {
   timeout.unref();
   // Durable state is already in PostgreSQL; waiting lets in-flight transactions finish and
   // releases advisory scheduler leadership with the session.
-  while (busy || tasksBusy || schedulingTask.busy || hintTask.busy)
+  while (
+    busy ||
+    tasksBusy ||
+    schedulingTask.busy ||
+    hintTask.busy ||
+    failureIndex.busy
+  )
     await new Promise((r) => setTimeout(r, 100));
   await db.pool.end();
   clearTimeout(timeout);

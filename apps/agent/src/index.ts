@@ -1,3 +1,4 @@
+import { runnerResourceSample } from "@self-hosted-ci/shared";
 import {
   readFileSync,
   writeFileSync,
@@ -158,6 +159,9 @@ cli
     let upgradeProtocol = false;
     let rollbackProtocol = false;
     let commandWait = 0;
+    let sampling = false;
+    let sampledAt = 0;
+    let samples: z.infer<typeof runnerResourceSample>[] | undefined;
     try {
       while (!stopping) {
         const start = Date.now();
@@ -203,6 +207,7 @@ cli
               // An existing installation may have no signed release metadata yet.
             }
           }
+          const submittedSamples = samples;
           const ack = await request(
             base,
             "/heartbeat",
@@ -212,6 +217,7 @@ cli
                 ? { ...capabilities, runtimeStatus }
                 : capabilities,
               events: state.events(),
+              runnerResources: submittedSamples,
               runners: state
                 .runners()
                 .map((r) => ({ name: r.name, running: r.state === "running" })),
@@ -228,6 +234,31 @@ cli
             },
             identity.credential,
           );
+          if (samples === submittedSamples) samples = undefined;
+          if (
+            ack.runnerResourceSupport === true &&
+            !sampling &&
+            Date.now() - sampledAt >= 60_000
+          ) {
+            const names = state
+              .runners()
+              .filter((runner) => runner.state === "running")
+              .slice(0, 32)
+              .map(({ name }) => name);
+            if (names.length) {
+              sampledAt = Date.now();
+              sampling = true;
+              void worker.broker
+                .call({ op: "resources", names }, 6000)
+                .then((data) => {
+                  samples = z.array(runnerResourceSample).max(32).parse(data);
+                })
+                .catch(() => {}) // Mixed agent/broker releases can leave measurements unavailable.
+                .finally(() => {
+                  sampling = false;
+                });
+            }
+          }
           recoveryProtocol = ack.runtimeRecoverySupported === true;
           upgradeProtocol = ack.workerUpgradeSupported === true;
           rollbackProtocol = ack.workerRollbackSupported === true;
@@ -281,6 +312,7 @@ cli
             continue;
         } catch (error) {
           if (error instanceof ControlPlaneError && error.status === 400) {
+            samples = undefined;
             recoveryProtocol = false;
             upgradeProtocol = false;
             rollbackProtocol = false;

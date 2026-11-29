@@ -156,9 +156,15 @@ export const eventSchema = z.strictObject({
   ]),
   detail: z.string().max(2000).default(""),
 });
+export const runnerResourceSample = z.strictObject({
+  name: runnerName,
+  memoryMb: z.number().min(0).max(1048576),
+  cpuPercent: z.number().min(0).max(102400),
+});
 export const heartbeatSchema = z.strictObject({
   version: z.literal(1),
   capabilities: capabilitiesSchema,
+  runnerResources: z.array(runnerResourceSample).max(32).optional(),
   events: z.array(eventSchema).max(100),
   runners: z
     .array(z.strictObject({ name: runnerName, running: z.boolean() }))
@@ -200,8 +206,17 @@ export const runnerRoutingOverride = z.enum([
   "self-hosted",
   "github-hosted",
 ]);
+const priority = z.enum(["low", "normal", "high", "critical"]);
+const priorityRules = z
+  .record(z.string().min(1).max(255), priority)
+  .refine((rules) => Object.keys(rules).length <= 50);
 export const policySchema = z
   .strictObject({
+    priority: priority.optional(),
+    provisionRetries: z.number().int().min(0).max(3).optional(),
+    branchPriorities: priorityRules.optional(),
+    workflowPriorities: priorityRules.optional(),
+    jobPriorities: priorityRules.optional(),
     runnerRouting: runnerRoutingOverride.optional(),
     workflowRouting: z
       .record(z.string().regex(/^\d+$/), runnerRoutingOverride)

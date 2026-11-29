@@ -79,6 +79,7 @@ import {
 } from "./views/actions";
 import { RunnerActions, RunnerDetail } from "./views/runners";
 import { Scheduling } from "./views/scheduling";
+import { FailureIntelligence } from "./views/failures";
 import { Analytics, Metrics, Security } from "./views/insights";
 import { Backups, Settings } from "./views/settings";
 
@@ -109,6 +110,7 @@ const groups: { label: string; items: [string, string, LucideIcon][] }[] = [
       ["activity", "Live activity", Activity],
       ["metrics", "Metrics", Gauge],
       ["logs", "Logs", ScrollText],
+      ["failures", "Failure intelligence", ScrollText],
       ["analytics", "Analytics", BarChart3],
     ],
   },
@@ -941,6 +943,8 @@ function Content({ section, id }: { section: string; id?: string }) {
       return <Overview />;
     case "scheduling":
       return <Scheduling />;
+    case "failures":
+      return <FailureIntelligence />;
     case "analytics":
       return <Analytics />;
     case "security":

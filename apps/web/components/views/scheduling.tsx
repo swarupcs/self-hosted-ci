@@ -147,7 +147,22 @@ export function Scheduling() {
                 {w.unschedulable && (
                   <Badge value="unschedulable" tone="revoked" />
                 )}{" "}
-                <span>{w.reason}</span>{" "}
+                <Badge value={w.priority} /> <span>{w.reason}</span>{" "}
+                <span className="muted">
+                  Priority score {w.priority_score} · {w.waiting_minutes} min
+                  waiting
+                </span>{" "}
+                <Editor
+                  title="Override queued job priority"
+                  label="Change priority"
+                  initial={{ priority: w.priority }}
+                  submit={(input) =>
+                    request(`jobs/${w.job_id}/priority`, "PATCH", {
+                      priority:
+                        input.priority === "inherit" ? null : input.priority,
+                    })
+                  }
+                />
                 <span className="muted">{timeAgo(w.updated_at)}</span>
               </li>
             ))}
