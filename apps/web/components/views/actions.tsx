@@ -446,7 +446,7 @@ export function JobDetail({ id }: { id: string }) {
       <KeyValues
         entries={[
           ["Labels", <code key="l">{JSON.stringify(j.labels)}</code>],
-          ["Waiting reason", row?.waiting_reason],
+          ["Waiting reason", timing.data?.reason ?? row?.waiting_reason],
           ["Assigned server", row?.server_name],
           [
             "Runner",
@@ -476,7 +476,7 @@ export function JobDetail({ id }: { id: string }) {
         <section className="panel" aria-label="Job timing">
           <h3>Job timing</h3>
           <p>
-            <Badge value={timing.data.stage} /> {timing.data.reason}
+            <Badge value={timing.data.stage} />
           </p>
           <KeyValues
             entries={Object.entries(timing.data.seconds)
