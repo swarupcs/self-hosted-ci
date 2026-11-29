@@ -16,6 +16,7 @@ import { managerLock } from "@self-hosted-ci/engine/utils/lock";
 import { AgentState } from "./state.js";
 import { prepareUpgrade } from "./upgrades.js";
 import { Worker } from "./worker.js";
+import { hostResourceSampler } from "./host-resources.js";
 const log = pino(),
   cli = new Command();
 const identitySchema = z.strictObject({
@@ -162,6 +163,11 @@ cli
     let sampling = false;
     let sampledAt = 0;
     let ioProtocol = false;
+    const sampleHost = hostResourceSampler(worker.storage);
+    let hostInterval = 0;
+    let hostSampling = false;
+    let hostSampleStartedAt = 0;
+    let hostSample: Awaited<ReturnType<typeof sampleHost>>;
     let samples: z.infer<typeof runnerResourceSample>[] | undefined;
     try {
       while (!stopping) {
@@ -217,6 +223,7 @@ cli
               capabilities: recoveryProtocol
                 ? { ...capabilities, runtimeStatus }
                 : capabilities,
+              hostResources: hostInterval ? hostSample : undefined,
               events: state.events(),
               runnerResources: ioProtocol
                 ? submittedSamples
@@ -242,6 +249,30 @@ cli
             identity.credential,
           );
           ioProtocol = ack.runnerIOResourceSupport === true;
+          hostInterval =
+            Number.isInteger(ack.hostResourceIntervalSeconds) &&
+            ack.hostResourceIntervalSeconds >= 10 &&
+            ack.hostResourceIntervalSeconds <= 60
+              ? ack.hostResourceIntervalSeconds * 1000
+              : 0;
+          if (
+            hostInterval &&
+            !hostSampling &&
+            Date.now() - hostSampleStartedAt >= hostInterval
+          ) {
+            hostSampleStartedAt = Date.now();
+            hostSampling = true;
+            void sampleHost()
+              .then((sample) => {
+                hostSample = sample;
+              })
+              .catch(() => {
+                hostSample = undefined;
+              })
+              .finally(() => {
+                hostSampling = false;
+              });
+          }
           if (samples === submittedSamples) samples = undefined;
           if (
             ack.runnerResourceSupport === true &&

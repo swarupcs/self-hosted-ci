@@ -59,6 +59,12 @@ export const envSchema = z.object({
     .min(15)
     .max(3600)
     .default(45),
+  AGENT_HOST_RESOURCE_INTERVAL_SECONDS: z.coerce
+    .number()
+    .int()
+    .min(10)
+    .max(60)
+    .default(15),
   /** Sensitive operations require a password or GitHub sign-in within this window. */
   RECENT_AUTH_SECONDS: z.coerce.number().int().min(60).max(86400).default(600),
   EVENT_DRIVEN_QUEUE: z

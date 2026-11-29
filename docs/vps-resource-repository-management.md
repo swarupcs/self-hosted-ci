@@ -4,8 +4,8 @@ This checklist tracks phased delivery. The first commit records the starting poi
 
 - [x] Create an isolated feature branch from current main and record the delivery checklist.
 - [x] Phase 1. Audit worker telemetry, reservations, cleanup, recovery, and repository controls. Identify what can be extended without changing existing defaults.
-- [ ] Phase 2 in progress. Collect bounded host telemetry, retain it safely, and expose current resources and history.
-- [ ] Phase 3. Evaluate pressure and infrastructure reserves, add opt-in adaptive concurrency, and explain placement decisions.
+- [x] Phase 2. Report and retain bounded core host telemetry, with freshness and history in the server dashboard. Additional per-device/runtime inventory remains in Phase 4.
+- [ ] Phase 3 in progress. Evaluate pressure and infrastructure reserves, add opt-in adaptive concurrency, and explain placement decisions.
 - [ ] Phase 4. Extend diagnostics, safe managed cleanup, maintenance, reboot recovery, and alerts.
 - [ ] Phase 5. Inspect technology stacks and workflow compatibility, recommend profiles, and explain onboarding readiness.
 - [ ] Phase 6. Add reviewed migration proposals, policy templates, drift, and repository activity.
@@ -24,3 +24,11 @@ Each finished phase updates this checklist and is committed and pushed to the dr
 - The broker owns the isolated runtime. The agent already reconciles registered runners after process restart, and stale reservations require confirmed cleanup. Maintenance, drain, network recovery, and signed worker upgrades exist. Managed disk inventories, pressure history, and actionable reboot reporting need additional work.
 - PR #16 added visibility controls, protected-branch and workflow checks for public trust, preferences, guarded variable reconciliation, and quarantine on ownership or visibility changes. The scanner already rejects container and service constructs the runtime cannot support. Repository stack detection, readiness, drift history, and reviewed migration proposals should extend those checks.
 - Extend the existing worker heartbeat with explicit feature negotiation. Host metrics should come from read-only Linux interfaces. The agent and scheduler must keep operating when metrics are missing. Rootful Dokploy Docker, runner isolation, and repository admission remain outside the telemetry path.
+
+## Host resource monitoring
+
+Deploy the API before rolling out the signed worker release. The API advertises an optional host sampling interval through heartbeat negotiation. `AGENT_HOST_RESOURCE_INTERVAL_SECONDS` accepts 10–60 seconds and defaults to 15. Older workers omit the sample and upgraded workers omit it when speaking to an older API. The worker reads Linux host counters asynchronously, without invoking Docker or delaying heartbeat delivery. The control plane uses its existing authenticated worker identity and retains the last valid reading when samples are stale or out of order.
+
+Open **Servers → server → Metrics** for physical memory, swap allocation and activity, storage and inodes on the agent state filesystem, non-loopback network rates, pressure, load, and the last boot. Cumulative counters are converted to rates only after a baseline sample. Counter resets or absent kernel interfaces yield missing values. The current reading is marked stale after 90 seconds. Existing retention controls bound raw history. The chart uses minute samples up to one hour and hourly aggregates for wider ranges. This phase adds no migration.
+
+PostgreSQL integration tests exercise old-worker heartbeats, rejected malformed samples, stale and future timestamps, freshness, and both short and long history queries. Agent, API, and dashboard type checks passed after refreshing the workspace lockfile links. Agent-state filesystem metrics can differ from the rootless runtime's storage mount. Physical host totals may exceed an agent's cgroup limits. Admission still uses its existing effective capacity and hard limits.

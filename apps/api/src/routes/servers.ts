@@ -5,6 +5,7 @@ import { and, desc, eq, isNull, sql } from "drizzle-orm";
 import { schema, transaction, type DB } from "@self-hosted-ci/database";
 import {
   serverConfigSchema,
+  hostResourcesSchema,
   connectionState,
   pendingSwitchStates,
   type CommandPayload,
@@ -197,9 +198,16 @@ export function servers(
     const cfg = serverConfigSchema.safeParse(s.configuration);
     const cap = s.capabilities as { cpu?: number; memoryMb?: number };
     const r = reserved[0] ?? { count: 0, cpu: 0, memory_mb: 0, disk_gb: 0 };
+    const host = hostResourcesSchema.safeParse(s.agent_state?.hostResources);
     res.json({
       ...serverView(s, env.AGENT_OFFLINE_THRESHOLD_SECONDS),
       active: activeServerId === id,
+      hostResources: host.success
+        ? {
+            sample: host.data,
+            stale: Date.now() - host.data.sampledAt > 90_000,
+          }
+        : null,
       readiness: {
         workerIssues,
         scheduling: { paused, mode, activeServerId },

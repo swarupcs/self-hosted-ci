@@ -174,6 +174,86 @@ describe.skipIf(!url)(
         });
       expect(r.status).toBe(403);
     });
+    it("accepts bounded host telemetry while keeping old heartbeats compatible", async () => {
+      const capabilities = {
+        architecture: "amd64",
+        cpu: 6,
+        memoryMb: 16384,
+        availableMemoryMb: 14000,
+        diskGb: 100,
+        cpuPercent: 1,
+        memoryPercent: 15,
+        pressure: false,
+        linux: true,
+        cgroupV2: true,
+        verified: true,
+        images: [],
+      };
+      const beat = (hostResources?: object) =>
+        request(app)
+          .post("/api/v1/agent/heartbeat")
+          .set("Authorization", "Bearer " + credential)
+          .send({
+            version: 1,
+            capabilities,
+            runners: [],
+            events: [],
+            hostResources,
+          });
+      const sample = {
+        sampledAt: Date.now(),
+        logicalCpus: 6,
+        load: [0.1, 0.2, 0.3],
+        memory: {
+          total: 16384,
+          available: 14000,
+          cached: 150,
+          buffers: 0,
+          reclaimable: 10,
+        },
+        swap: { total: 100, free: 0, inPagesPerSecond: 0 },
+        pressure: {},
+      };
+      expect(
+        (
+          await beat({
+            ...sample,
+            memory: { ...sample.memory, available: 20000 },
+          })
+        ).status,
+      ).toBe(400);
+      const reply = await beat(sample);
+      expect(reply.status).toBe(200);
+      expect(reply.body.hostResourceIntervalSeconds).toBe(15);
+      expect(
+        (await beat({ ...sample, sampledAt: sample.sampledAt - 100 })).status,
+      ).toBe(200);
+      expect(
+        (await beat({ ...sample, sampledAt: sample.sampledAt + 120_000 }))
+          .status,
+      ).toBe(200);
+      expect((await beat()).status).toBe(200);
+      const read = await request(app)
+        .get(`/api/v1/servers/${serverId}`)
+        .set("Cookie", cookie);
+      expect(read.body.hostResources).toEqual({ sample, stale: false });
+      expect(read.body.capabilities.hostResources).toBeUndefined();
+      expect(
+        (
+          await db.pool.query(
+            "SELECT data->'hostResources' AS host FROM server_metrics WHERE server_id=$1",
+            [serverId],
+          )
+        ).rows,
+      ).toEqual([{ host: sample }]);
+      for (const hours of [0.25, 720]) {
+        const history = await request(app)
+          .get(`/api/v1/servers/${serverId}/metrics?hours=${hours}`)
+          .set("Cookie", cookie);
+        expect(history.status).toBe(200);
+        expect(history.body.items[0]).toMatchObject({ cpu: 1, memory: 15 });
+      }
+    });
     it("persists one reservation under concurrent scheduler ticks and delivers an authenticated command", async () => {
       const image = "ghcr.io/example/runner@sha256:" + "a".repeat(64),
         profile = randomUUID();

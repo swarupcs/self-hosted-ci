@@ -28,6 +28,7 @@ import {
 } from "@self-hosted-ci/database";
 import {
   heartbeatSchema,
+  hostResourcesSchema,
   profileSchema,
   connectionState,
 } from "@self-hosted-ci/shared";
@@ -436,18 +437,45 @@ export function createApp(
           [s.id],
         )
       ).rows[0];
+      const now = Date.now();
+      const existing = hostResourcesSchema.safeParse(
+        previous?.agent_state?.hostResources,
+      );
+      const accepted =
+        data.hostResources &&
+        data.hostResources.sampledAt >= now - 120_000 &&
+        data.hostResources.sampledAt <= now + 10_000 &&
+        (!data.hostResources.bootTime ||
+          data.hostResources.bootTime <= data.hostResources.sampledAt) &&
+        (!existing.success ||
+          data.hostResources.sampledAt > existing.data.sampledAt)
+          ? data.hostResources
+          : undefined;
+      const hostResources =
+        accepted ?? (existing.success ? existing.data : undefined);
       await c.query(
         "UPDATE servers SET heartbeat_at=now(),capabilities=$2,agent_state=$3 WHERE id=$1",
         [
           s.id,
           JSON.stringify(data.capabilities),
-          data.agent ? JSON.stringify(data.agent) : null,
+          data.agent || hostResources
+            ? JSON.stringify({ ...data.agent, hostResources })
+            : null,
         ],
       );
       // Telemetry is sampled once per minute per server to bound PostgreSQL growth.
       await c.query(
         "INSERT INTO server_metrics(server_id,data) SELECT $1,$2 WHERE NOT EXISTS(SELECT 1 FROM server_metrics WHERE server_id=$1 AND created_at>now()-interval '55 seconds')",
-        [s.id, JSON.stringify(data.capabilities)],
+        [
+          s.id,
+          JSON.stringify({
+            ...data.capabilities,
+            hostResources:
+              hostResources && hostResources.sampledAt >= now - 90_000
+                ? hostResources
+                : undefined,
+          }),
+        ],
       );
       for (const sample of data.runnerResources ?? []) {
         await c.query(
@@ -589,6 +617,7 @@ export function createApp(
       runtimeRecoverySupported: true,
       runnerResourceSupport: true,
       runnerIOResourceSupport: true,
+      hostResourceIntervalSeconds: env.AGENT_HOST_RESOURCE_INTERVAL_SECONDS,
       workerUpgradeSupported: true,
       workerRollbackSupported: true,
       commandWaitSeconds:

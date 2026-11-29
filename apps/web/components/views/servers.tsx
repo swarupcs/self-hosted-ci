@@ -25,6 +25,115 @@ const Chart = dynamic(() => import("../chart"), {
   ssr: false,
   loading: () => <p className="muted">Loading chart…</p>,
 });
+
+const gib = (bytes: number) => `${(bytes / 1024 ** 3).toFixed(2)} GiB`;
+const pressurePercent = (n?: number) => (n == null ? null : `${n.toFixed(2)}%`);
+
+function HostResourceSummary({
+  current,
+}: {
+  current?: {
+    stale: boolean;
+    sample: {
+      sampledAt: number;
+      bootTime?: number;
+      logicalCpus: number;
+      load: number[];
+      ioWaitPercent?: number;
+      memory: {
+        total: number;
+        available: number;
+        cached: number;
+        buffers: number;
+        reclaimable: number;
+      };
+      swap: {
+        total: number;
+        free: number;
+        inPagesPerSecond?: number;
+        outPagesPerSecond?: number;
+      };
+      disk?: {
+        total: number;
+        available: number;
+        inodes: number;
+        freeInodes: number;
+      };
+      pressure: { cpu?: number; memory?: number; io?: number };
+      network?: { receiveBytesPerSecond?: number; sendBytesPerSecond?: number };
+      oomKills?: number;
+    };
+  };
+}) {
+  if (!current)
+    return (
+      <p className="muted">
+        Host measurements are unavailable for this worker.
+      </p>
+    );
+  const { sample, stale } = current;
+  const { memory, swap, disk, network } = sample;
+  const swapActivity =
+    swap.inPagesPerSecond !== undefined && swap.outPagesPerSecond !== undefined
+      ? `${swap.inPagesPerSecond.toFixed(1)} in / ${swap.outPagesPerSecond.toFixed(1)} out pages/s`
+      : null;
+  const net =
+    network?.receiveBytesPerSecond !== undefined &&
+    network.sendBytesPerSecond !== undefined
+      ? `${Math.round(network.receiveBytesPerSecond / 1024)} received / ${Math.round(network.sendBytesPerSecond / 1024)} sent KiB/s`
+      : null;
+  return (
+    <section>
+      <h3>Host resources</h3>
+      <p className="muted">
+        {stale ? "Stale measurement" : "Last measured"} ·{" "}
+        {new Date(sample.sampledAt).toLocaleString()}
+      </p>
+      <KeyValues
+        entries={[
+          ["Logical CPUs", sample.logicalCpus],
+          [
+            "Load averages (1, 5, 15 minutes)",
+            sample.load.map((n) => n.toFixed(2)).join(" / "),
+          ],
+          ["CPU I/O wait", pressurePercent(sample.ioWaitPercent)],
+          ["CPU pressure (10 seconds)", pressurePercent(sample.pressure.cpu)],
+          [
+            "Available physical memory",
+            `${gib(memory.available)} of ${gib(memory.total)}`,
+          ],
+          [
+            "Cached / buffers / reclaimable",
+            [memory.cached, memory.buffers, memory.reclaimable]
+              .map(gib)
+              .join(" / "),
+          ],
+          [
+            "Memory pressure (10 seconds)",
+            pressurePercent(sample.pressure.memory),
+          ],
+          ["Swap used", `${gib(swap.total - swap.free)} of ${gib(swap.total)}`],
+          ["Swap activity", swapActivity],
+          [
+            "Available on agent state filesystem",
+            disk ? `${gib(disk.available)} of ${gib(disk.total)}` : null,
+          ],
+          [
+            "Free inodes on agent state filesystem",
+            disk?.inodes ? disk.freeInodes.toLocaleString() : null,
+          ],
+          ["I/O pressure (10 seconds)", pressurePercent(sample.pressure.io)],
+          ["Network activity (excludes loopback)", net],
+          ["OOM kills since boot", sample.oomKills],
+          [
+            "Last boot",
+            sample.bootTime ? new Date(sample.bootTime).toLocaleString() : null,
+          ],
+        ]}
+      />
+    </section>
+  );
+}
 const networkInputLabels = {
   firewall: "Firewall rules",
   routes: "Routes",
@@ -1063,15 +1172,18 @@ export function ServerDetail({ id }: { id: string }) {
           [
             "Metrics",
             <section key="m">
+              <HostResourceSummary current={s.hostResources} />
               <label>
                 Range
                 <select
                   value={hours}
                   onChange={(e) => setHours(Number(e.target.value))}
                 >
+                  <option value={0.25}>Last 15 minutes</option>
                   <option value={1}>Last hour</option>
                   <option value={24}>Last 24 hours</option>
                   <option value={168}>Last 7 days</option>
+                  <option value={720}>Last 30 days</option>
                 </select>
               </label>
               {metrics.data?.items?.length ? (

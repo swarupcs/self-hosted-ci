@@ -607,17 +607,25 @@ export function operations(
     const id = z.uuid().parse(req.params.id),
       hours = z.coerce
         .number()
-        .int()
-        .min(1)
-        .max(168)
+        .min(0.25)
+        .max(720)
         .parse(req.query.hours ?? 24);
+    const query =
+      hours <= 1
+        ? `SELECT date_trunc('minute',created_at) AS time,avg((data->>'cpuPercent')::real) AS cpu,
+         avg((data->>'memoryPercent')::real) AS memory,avg((data->>'diskGb')::real) AS disk
+         FROM server_metrics WHERE server_id=$1 AND created_at>now()-$2::real*interval '1 hour'
+         GROUP BY 1 ORDER BY 1`
+        : `SELECT hour AS time,cpu,memory,disk FROM server_metrics_hourly
+         WHERE server_id=$1 AND hour>now()-$2::real*interval '1 hour'
+         UNION ALL
+         SELECT date_trunc('hour',m.created_at),avg((m.data->>'cpuPercent')::real),
+         avg((m.data->>'memoryPercent')::real),avg((m.data->>'diskGb')::real)
+         FROM server_metrics m WHERE m.server_id=$1 AND m.created_at>now()-$2::real*interval '1 hour'
+         AND NOT EXISTS (SELECT 1 FROM server_metrics_hourly h WHERE h.server_id=m.server_id
+           AND h.hour=date_trunc('hour',m.created_at)) GROUP BY 1 ORDER BY 1`;
     res.json({
-      items: (
-        await db.pool.query(
-          "SELECT date_trunc('minute',created_at) AS time,avg((data->>'cpuPercent')::real) AS cpu,avg((data->>'memoryPercent')::real) AS memory,avg((data->>'diskGb')::real) AS disk FROM server_metrics WHERE server_id=$1 AND created_at>now()-$2::int*interval '1 hour' GROUP BY 1 ORDER BY 1 DESC LIMIT 500",
-          [id, hours],
-        )
-      ).rows.reverse(),
+      items: (await db.pool.query(query, [id, hours])).rows,
     });
   });
   return router;
