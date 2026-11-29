@@ -63,6 +63,12 @@ async function applyPolicy(
     ...p,
     runnerRouting: previousRouting.runnerRouting,
     workflowRouting: previousRouting.workflowRouting,
+    priority: p.priority ?? previousRouting.priority,
+    branchPriorities: p.branchPriorities ?? previousRouting.branchPriorities,
+    workflowPriorities:
+      p.workflowPriorities ?? previousRouting.workflowPriorities,
+    jobPriorities: p.jobPriorities ?? previousRouting.jobPriorities,
+    provisionRetries: p.provisionRetries ?? previousRouting.provisionRetries,
   };
   await tx
     .update(t)

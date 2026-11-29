@@ -116,6 +116,46 @@ export class Docker {
         .replace(/-(amd64|arm64)-[a-f0-9]{12}$/, "") === this.c.instance.name
     );
   }
+  async resources(names: string[]) {
+    const requested = new Set(names);
+    const running = (await this.list()).filter(
+      (container) => container.running && requested.has(container.name),
+    );
+    if (!running.length) return [];
+    const ownedNames = new Set(running.map(({ name }) => name));
+    const output = await this.command(
+      [
+        "stats",
+        "--no-stream",
+        "--format",
+        "{{json .}}",
+        ...running.map(({ id }) => id),
+      ],
+      5000,
+    );
+    return output.split("\n").flatMap((line) => {
+      if (!line) return [];
+      const row = JSON.parse(line);
+      if (!ownedNames.has(row.Name)) return [];
+      const memory = /^([\d.]+)(B|KiB|MiB|GiB|TiB)/.exec(row.MemUsage);
+      const powers: Record<string, number> = {
+        B: 0,
+        KiB: 1,
+        MiB: 2,
+        GiB: 3,
+        TiB: 4,
+      };
+      const cpuPercent = Number.parseFloat(row.CPUPerc);
+      if (!memory || !Number.isFinite(cpuPercent)) return [];
+      return [
+        {
+          name: row.Name,
+          memoryMb: Number(memory[1]) * 1024 ** (powers[memory[2]!]! - 2),
+          cpuPercent,
+        },
+      ];
+    });
+  }
   async owned(name: string) {
     const row = (await this.list()).find((r) => r.name === name);
     if (!row) throw new Error("Unknown managed container");

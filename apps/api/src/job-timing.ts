@@ -15,6 +15,7 @@ LEFT JOIN LATERAL (
     min(created_at) FILTER (WHERE state='container_creating') AS creating,
     min(created_at) FILTER (WHERE state='container_created') AS created,
     min(created_at) FILTER (WHERE state='container_started') AS online,
+    min(created_at) FILTER (WHERE state='cleanup_pending') AS worker_cleaned,
     min(created_at) FILTER (WHERE state='destroyed') AS cleaned
   FROM runner_lifecycle_events WHERE runner_name=runner.name
 ) timing ON true
@@ -45,6 +46,8 @@ export async function jobTiming(db: DB, jobId: string) {
     runnerOnline: row.online,
     started: m.started_at ?? null,
     completed: m.completed_at ?? null,
+    workerCleanupConfirmed: row.worker_cleaned,
+    reservationReleased: row.cleaned,
     cleaned: row.cleaned,
   };
   const seconds = (start: string | Date | null, end: string | Date | null) => {

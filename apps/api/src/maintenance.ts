@@ -118,6 +118,16 @@ export async function maintain(db: DB) {
      FROM server_metrics WHERE created_at<date_trunc('hour',now()) AND created_at>=date_trunc('hour',now())-interval '2 days' GROUP BY 1,2
      ON CONFLICT(server_id,hour) DO UPDATE SET cpu=excluded.cpu,memory=excluded.memory,disk=excluded.disk,samples=excluded.samples`,
   );
+  await db.pool.query(
+    "UPDATE job_failures SET log_excerpt=NULL WHERE log_excerpt IS NOT NULL AND log_fetched_at<now()-$1::int*interval '1 day'",
+    [retention.logDays],
+  );
+  await db.pool.query(
+    "DELETE FROM failure_analyses WHERE created_at<now()-interval '90 days'",
+  );
+  await db.pool.query(
+    "DELETE FROM job_failures WHERE created_at<now()-interval '365 days'",
+  );
   const t = schema;
   const olderThan = (column: AnyPgColumn, days: number) =>
     lt(column, sql`now() - ${days}::int * interval '1 day'`);

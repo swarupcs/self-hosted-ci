@@ -391,6 +391,44 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
     await expect(dialog).toBeHidden();
   });
 
+  test("shows deterministic failure diagnosis without an AI provider", async ({
+    page,
+  }) => {
+    await db.pool.query(
+      "INSERT INTO repositories(id,name,eligible,policy,metadata) VALUES(9,'diagnosis-app',true,'{}','{}')",
+    );
+    await db.pool.query(
+      "INSERT INTO workflow_runs(id,repo_id,attempt,status,branch,event,head_repo_id,metadata) VALUES(90,9,1,'completed','main','push',9,'{}')",
+    );
+    await db.pool.query(
+      "INSERT INTO jobs(id,repo_id,run_id,attempt,status,conclusion,labels,metadata) VALUES(91,9,90,1,'completed','failure','[]',$1)",
+      [JSON.stringify({ name: "typecheck" })],
+    );
+    await page.goto("/jobs/91");
+    await page.getByLabel("Email", { exact: true }).fill("browser@example.com");
+    await page
+      .getByLabel("Password", { exact: true })
+      .fill("browser-test-password-only");
+    await page.getByRole("button", { name: "Sign in", exact: true }).click();
+    const diagnosis = page.getByRole("region", { name: "Job diagnosis" });
+    await expect(
+      diagnosis.getByRole("heading", { name: "Failure cause unknown" }),
+    ).toBeVisible();
+    await expect(
+      diagnosis.getByRole("button", { name: "Copy Codex prompt" }),
+    ).toBeVisible();
+    await expect(
+      diagnosis.getByRole("link", { name: "Download diagnostic JSON" }),
+    ).toBeVisible();
+    await page.goto("/failures");
+    await expect(
+      page.getByRole("link", { name: "diagnosis-app · typecheck" }),
+    ).toBeVisible();
+    await expect(
+      page.getByText("Disabled. Deterministic reports are available."),
+    ).toBeVisible();
+  });
+
   test("sets up two-step sign-in and signs in with a recovery code", async ({
     page,
   }) => {

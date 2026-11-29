@@ -55,21 +55,35 @@ async function requireOperation(db: DB, operation: string) {
     );
 }
 /** Follows GitHub's redirect for a short-lived signed download URL without proxying the content. */
-async function signedLocation(
+export async function signedLocation(
   sync: GitHubSync,
   route: string,
   params: Record<string, unknown>,
 ) {
+  let redirect: string | null = null;
   const response = await sync.github.api
     .request(route, {
       ...params,
-      request: { redirect: "manual" },
+      request: {
+        redirect: "manual",
+        fetch: async (url: string, init: RequestInit) => {
+          const destination = new URL(url);
+          if (destination.origin !== "https://api.github.com")
+            throw new Error("Unexpected GitHub API location");
+          const response = await fetch(url, { ...init, redirect: "manual" });
+          if (response.status === 302)
+            redirect = response.headers.get("location");
+          return response;
+        },
+      },
     } as never)
     .catch(
       (e: {
         status?: number;
         response?: { headers?: Record<string, string> };
       }) => {
+        if (e.status === 302 && redirect)
+          return { headers: { location: redirect } };
         if (e.status === 302 && e.response?.headers?.location)
           return e.response;
         throw e;

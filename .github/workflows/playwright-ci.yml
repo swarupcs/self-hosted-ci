@@ -60,12 +60,17 @@ jobs:
           LOCKFILE_HASH: ${{ hashFiles(inputs.lockfile-path) }}
         run: |
           [[ -n "$LOCKFILE_HASH" ]]
-          printf 'manager=%s\nnode=%s\n' "$(pnpm --version)" "$(node --version)" >> "$GITHUB_OUTPUT"
+          printf 'manager=%s\nnode=%s\nabi=%s\nlibc=%s\n' "$(pnpm --version)" "$(node --version)" \
+            "$(node -p 'process.versions.modules')" \
+            "$(node -p 'process.report.getReport().header.glibcVersionRuntime ?? "other"')" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: pnpm-store
+        if: github.ref_name == github.event.repository.default_branch
         with:
           path: ~/.cache/self-hosted-ci-pnpm
-          key: ci-pnpm-v1-${{ github.repository }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.dependency-cache.outputs.manager }}-${{ steps.dependency-cache.outputs.node }}-${{ hashFiles(inputs.lockfile-path) }}
-      - run: pnpm install --frozen-lockfile --store-dir "$HOME/.cache/self-hosted-ci-pnpm"
+          key: ci-pnpm-v2-${{ github.repository }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.dependency-cache.outputs.manager }}-${{ steps.dependency-cache.outputs.node }}-${{ steps.dependency-cache.outputs.abi }}-${{ steps.dependency-cache.outputs.libc }}-${{ hashFiles(inputs.lockfile-path) }}
+      - name: Install dependencies (frozen lockfile)
+        run: pnpm install --frozen-lockfile --prefer-offline --store-dir "$HOME/.cache/self-hosted-ci-pnpm"
       - if: inputs.run-lint
         run: pnpm lint
       - if: inputs.run-typecheck
@@ -74,7 +79,26 @@ jobs:
         run: pnpm test
       - if: inputs.run-build
         run: pnpm build
-      - name: Run project-matched Chromium E2E
+      - name: Resolve installed Playwright version
+        shell: bash
+        id: playwright-version
+        env:
+          PLAYWRIGHT_WORKSPACE: ${{ inputs.playwright-workspace }}
+        run: |
+          playwright=(pnpm)
+          if [[ -n "$PLAYWRIGHT_WORKSPACE" ]]; then
+            playwright+=(--filter "$PLAYWRIGHT_WORKSPACE" --fail-if-no-match)
+          fi
+          project_version=$("${playwright[@]}" exec playwright --version)
+          if [[ "$project_version" =~ ^Version\ ([0-9]+\.[0-9]+\.[0-9]+)$ && "$project_version" != "Version ${CI_BUNDLED_PLAYWRIGHT_VERSION:-}" ]]; then
+            printf 'download=%s\n' "${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.playwright-version.outputs.download != '' && github.ref_name == github.event.repository.default_branch
+        with:
+          path: ~/.cache/ms-playwright
+          key: ci-chromium-v1-${{ github.repository }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.dependency-cache.outputs.libc }}-${{ steps.playwright-version.outputs.download }}
+      - name: Run project-matched Chromium E2E tests
         shell: bash
         env:
           PLAYWRIGHT_TEST_TIMEOUT: ${{ inputs.test-timeout-ms }}

@@ -105,6 +105,7 @@ export const runnerInstances = pgTable(
     diskGb: real("disk_gb").notNull(),
     createdAt: createdAt(),
     updatedAt: updatedAt(),
+    resourceUsage: jsonb("resource_usage").$type<Record<string, unknown>>(),
     registrationAttempts: integer("registration_attempts").notNull().default(0),
     retryAfter: tz("retry_after"),
     failureReason: text("failure_reason"),

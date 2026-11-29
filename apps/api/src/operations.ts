@@ -1,3 +1,4 @@
+import { sanitizeLog } from "./failure-evidence.js";
 import express from "express";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
@@ -268,22 +269,24 @@ export function operations(
       .parse(req.query.after ?? 0);
     const chunks = schema.runnerLogChunks;
     res.json({
-      items: await db.orm
-        .select({
-          id: chunks.id,
-          sequence: chunks.sequence,
-          text: chunks.text,
-          created_at: chunks.createdAt,
-        })
-        .from(chunks)
-        .where(
-          and(
-            eq(chunks.runnerName, z.string().max(120).parse(req.params.name)),
-            gt(chunks.id, after),
-          ),
-        )
-        .orderBy(chunks.id)
-        .limit(100),
+      items: (
+        await db.orm
+          .select({
+            id: chunks.id,
+            sequence: chunks.sequence,
+            text: chunks.text,
+            created_at: chunks.createdAt,
+          })
+          .from(chunks)
+          .where(
+            and(
+              eq(chunks.runnerName, z.string().max(120).parse(req.params.name)),
+              gt(chunks.id, after),
+            ),
+          )
+          .orderBy(chunks.id)
+          .limit(100)
+      ).map((entry) => ({ ...entry, text: sanitizeLog(entry.text) })),
     });
   });
   router.post("/runners/:name/logs", async (req, res) => {

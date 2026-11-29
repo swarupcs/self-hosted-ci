@@ -17,6 +17,7 @@ import {
   timeAgo,
 } from "../ui";
 
+import { JobIntelligence } from "./failures";
 import { RepositoryRouting } from "./repositories";
 
 function useOperations(target: string) {
@@ -267,6 +268,7 @@ export function RunDetail({ id }: { id: string }) {
       </div>
       <RunActions row={r} />
       <OperationStates target={String(id)} />
+      {m.head_sha && <AffectedProjects id={id} />}
       <Tabs
         tabs={[
           [
@@ -490,7 +492,7 @@ export function JobDetail({ id }: { id: string }) {
             <summary>Stage timestamps</summary>
             <KeyValues
               entries={Object.entries(timing.data.times)
-                .filter(([, at]) => at)
+                .filter(([key, at]) => at && key !== "cleaned")
                 .map(([key, at]) => [
                   key.replace(/([a-z])([A-Z])/g, "$1 $2"),
                   new Date(at!).toLocaleString(),
@@ -499,6 +501,7 @@ export function JobDetail({ id }: { id: string }) {
           </details>
         </section>
       )}
+      <JobIntelligence id={id} status={j.status} />
       <h3>Status history</h3>
       <ul className="list">
         {q.data.history.map((h: any) => (
@@ -516,5 +519,62 @@ export function JobDetail({ id }: { id: string }) {
         after completion.
       </p>
     </>
+  );
+}
+
+function AffectedProjects({ id }: { id: string }) {
+  const [draft, setDraft] = useState("");
+  const [base, setBase] = useState("");
+  const query = useQuery({
+    queryKey: ["affected-projects", id, base],
+    queryFn: () => request(`runs/${id}/affected?base=${base}`),
+    enabled: !!base,
+    retry: false,
+  });
+  return (
+    <details>
+      <summary>Review affected workspaces</summary>
+      <form
+        className="actions"
+        onSubmit={(event) => {
+          event.preventDefault();
+          setBase(draft.toLowerCase());
+        }}
+      >
+        <label>
+          Base commit SHA{" "}
+          <input
+            value={draft}
+            maxLength={40}
+            required
+            pattern="[a-fA-F0-9]{40}"
+            onChange={(e) => setDraft(e.target.value)}
+          />
+        </label>
+        <button type="submit">Compare changes</button>
+      </form>
+      {query.isFetching ? (
+        <Loading />
+      ) : query.isError ? (
+        <Failure error={query.error} retry={() => query.refetch()} />
+      ) : (
+        query.data && (
+          <section>
+            <p>
+              {query.data.files} changed paths
+              {query.data.limited ? " (GitHub comparison truncated)" : ""}
+            </p>
+            {!!query.data.workspaces.length && (
+              <p>{query.data.workspaces.join(", ")}</p>
+            )}
+            <ul>
+              {query.data.recommendations.map((entry: string) => (
+                <li key={entry}>{entry}</li>
+              ))}
+            </ul>
+          </section>
+        )
+      )}
+    </details>
   );
 }

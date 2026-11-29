@@ -29,6 +29,20 @@
       "when": 1795939926752,
       "tag": "0003_runner_timing_indexes",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1795943814864,
+      "tag": "0004_failure_intelligence",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1795944109381,
+      "tag": "0005_runner_resource_usage",
+      "breakpoints": true
     }
   ]
 }

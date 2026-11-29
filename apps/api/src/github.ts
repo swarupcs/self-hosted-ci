@@ -4,6 +4,7 @@ import {
   reconcileRepositoryRouting,
   saveRoutingReport,
 } from "./runner-routing.js";
+import { sanitizeLog } from "./failure-evidence.js";
 import { jobStage } from "./github-hints.js";
 import { notifyQueue } from "./queue-signals.js";
 import { GitHub } from "@self-hosted-ci/engine/github/github.client";
@@ -54,6 +55,7 @@ type WorkflowRun = Pick<
   | "name"
   | "created_at"
   | "updated_at"
+  | "head_sha"
 > & {
   id: number | bigint;
   workflow_id: number | bigint;
@@ -73,6 +75,7 @@ type WorkflowJob = Pick<
   | "status"
   | "conclusion"
   | "labels"
+  | "steps"
 > & {
   id: number | bigint;
   runner_id?: number | bigint | null;
@@ -103,6 +106,7 @@ export class GitHubSync {
         name: run.name,
         created_at: run.created_at,
         updated_at: run.updated_at,
+        head_sha: run.head_sha,
       },
     };
     await this.db.orm
@@ -133,6 +137,18 @@ export class GitHubSync {
     const metadata = {
       name: job.name,
       html_url: job.html_url,
+      ...(job.steps
+        ? {
+            steps: job.steps.slice(0, 100).map((step) => ({
+              name: sanitizeLog(step.name).slice(0, 240),
+              number: step.number,
+              status: step.status,
+              conclusion: step.conclusion,
+              started_at: step.started_at,
+              completed_at: step.completed_at,
+            })),
+          }
+        : {}),
       queued_at: job.created_at ?? null,
       started_at: jobStage(job.status) >= 2 ? job.started_at : null,
       completed_at: job.completed_at,

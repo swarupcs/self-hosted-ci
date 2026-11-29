@@ -52,6 +52,9 @@ import {
   workerRolloutStatus,
 } from "./worker-rollout.js";
 import { openapi } from "./openapi.js";
+import { sanitizeLog } from "./failure-evidence.js";
+import { performanceRoutes } from "./performance-routes.js";
+import { failureRoutes } from "./failure-routes.js";
 import "./types.js";
 
 const runnerTiming = z.strictObject({
@@ -429,6 +432,19 @@ export function createApp(
         "INSERT INTO server_metrics(server_id,data) SELECT $1,$2 WHERE NOT EXISTS(SELECT 1 FROM server_metrics WHERE server_id=$1 AND created_at>now()-interval '55 seconds')",
         [s.id, JSON.stringify(data.capabilities)],
       );
+      for (const sample of data.runnerResources ?? []) {
+        await c.query(
+          `UPDATE runner_instances SET resource_usage=jsonb_build_object(
+            'samples',coalesce((resource_usage->>'samples')::int,0)+1,
+            'cpuSum',coalesce((resource_usage->>'cpuSum')::real,0)+$3::real,
+            'peakCpuPercent',greatest(coalesce((resource_usage->>'peakCpuPercent')::real,0),$3::real),
+            'peakMemoryMb',greatest(coalesce((resource_usage->>'peakMemoryMb')::real,0),$4::real),
+            'sampledAt',now())
+          WHERE name=$1 AND server_id=$2 AND state IN ('online','busy')
+          AND coalesce((resource_usage->>'sampledAt')::timestamptz,'-infinity')<=now()-interval '55 seconds'`,
+          [sample.name, s.id, sample.cpuPercent, sample.memoryMb],
+        );
+      }
       const acknowledged: string[] = [];
       for (const e of data.events) {
         if (
@@ -453,7 +469,14 @@ export function createApp(
           throw new HttpError(403, "Foreign runner event");
         const inserted = await c.query(
           "INSERT INTO agent_events(id,server_id,type,detail,runner_name,command_id) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING RETURNING id",
-          [e.id, s.id, e.type, e.detail, e.name ?? null, e.commandId ?? null],
+          [
+            e.id,
+            s.id,
+            e.type,
+            sanitizeLog(e.detail),
+            e.name ?? null,
+            e.commandId ?? null,
+          ],
         );
         acknowledged.push(e.id);
         if (!inserted.rowCount) continue;
@@ -476,7 +499,10 @@ export function createApp(
           )
             await c.query(
               "UPDATE runner_instances SET failure_reason=coalesce(failure_reason,$2) WHERE name=$1",
-              [cmd.runner_name, e.detail || "Worker rejected provisioning"],
+              [
+                cmd.runner_name,
+                sanitizeLog(e.detail) || "Worker rejected provisioning",
+              ],
             );
         }
         if (e.type === "runner.logs" && e.name) {
@@ -486,7 +512,7 @@ export function createApp(
           );
           await c.query(
             "INSERT INTO runner_log_chunks(server_id,runner_name,sequence,text) SELECT $1,$2,coalesce(max(sequence),0)+1,$3 FROM runner_log_chunks WHERE runner_name=$2",
-            [s.id, e.name, e.detail],
+            [s.id, e.name, sanitizeLog(e.detail)],
           );
         }
         if (e.name && ["runner.started", "runner.destroyed"].includes(e.type)) {
@@ -538,6 +564,7 @@ export function createApp(
       generation: s.generation,
       rotate: !!s.rotation_requested,
       runtimeRecoverySupported: true,
+      runnerResourceSupport: true,
       workerUpgradeSupported: true,
       workerRollbackSupported: true,
       commandWaitSeconds:
@@ -1134,6 +1161,8 @@ export function createApp(
   });
   admin.use(actions(db, sync));
   admin.use(insights(db, env));
+  admin.use(failureRoutes(db, sync));
+  admin.use(performanceRoutes(db, sync));
   admin.use(scheduling(db, env));
   admin.use(servers(db, env, crypt, scheduler));
   admin.use(repositories(db, env, sync));

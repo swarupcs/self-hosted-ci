@@ -1,0 +1,1 @@
+ALTER TABLE "runner_instances" ADD COLUMN "resource_usage" jsonb;

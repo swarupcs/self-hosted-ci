@@ -25,6 +25,10 @@ export const requestSchema = z.discriminatedUnion("op", [
   z.strictObject({ op: z.literal("remove"), name: runnerName }),
   z.strictObject({ op: z.literal("list") }),
   z.strictObject({ op: z.literal("doctor") }),
+  z.strictObject({
+    op: z.literal("resources"),
+    names: z.array(runnerName).min(1).max(32),
+  }),
   z.strictObject({ op: z.literal("status") }),
   z.strictObject({ op: z.literal("images"), refresh: z.boolean().optional() }),
   z.strictObject({ op: z.literal("policy") }),
