@@ -18,7 +18,7 @@ done
 info=$(docker_ci info --format '{{json .}}')
 jq -e '.CgroupVersion == "2" and .CgroupDriver == "systemd" and any(.SecurityOptions[]; contains("rootless"))' <<< "$info" >/dev/null
 bash "$(dirname "$0")/check-registry.sh" ghcr.io
-network_fingerprint=$(bash "$(dirname "$0")/check-network.sh" --fingerprint)
+network_snapshot=$(bash "$(dirname "$0")/check-network.sh" --snapshot)
 dns_json=$(jq -ce '.runnerDns | select(type == "array" and length > 0)' /etc/self-hosted-ci/network-dns.json)
 dns_lines=$(jq -r '.[]' <<< "$dns_json")
 dns_args=(--dns-search .)
@@ -90,15 +90,15 @@ done
 for target in "http://10.0.2.2:$port/" http://169.254.169.254 http://10.0.2.2 http://127.0.0.1 http://10.0.0.1 http://172.16.0.1 http://192.168.0.1 'http://[::1]' 'http://[fd00:ec2::254]'; do
   if docker_ci exec "$name" curl --noproxy '*' -sS --connect-timeout 2 --max-time 3 "$target" >/dev/null 2>&1; then echo "Network isolation failed: $target"; exit 1; fi
 done
-[[ "$(bash "$(dirname "$0")/check-network.sh" --fingerprint)" == "$network_fingerprint" ]] || {
+[[ "$(bash "$(dirname "$0")/check-network.sh" --snapshot)" == "$network_snapshot" ]] || {
   echo 'Network policy changed during verification; retry.' >&2
   exit 1
 }
-RUNNER_DNS="$dns_json" NETWORK_FINGERPRINT="$network_fingerprint" BOOT_ID=$(cat /proc/sys/kernel/random/boot_id) DOCKER_HOST_VALUE="$dhost" python3 - <<'PY'
+RUNNER_DNS="$dns_json" NETWORK_SNAPSHOT="$network_snapshot" BOOT_ID=$(cat /proc/sys/kernel/random/boot_id) DOCKER_HOST_VALUE="$dhost" python3 - <<'PY'
 import json,os,pathlib
 p=pathlib.Path('/etc/self-hosted-ci/runtime-verified.json')
 pending=p.with_suffix('.tmp')
-pending.write_text(json.dumps(dict(bootId=os.environ['BOOT_ID'],dockerHost=os.environ['DOCKER_HOST_VALUE'],enforcement=True,network=True,networkFingerprint=os.environ['NETWORK_FINGERPRINT'],runnerDns=json.loads(os.environ['RUNNER_DNS']))))
+pending.write_text(json.dumps(dict(bootId=os.environ['BOOT_ID'],dockerHost=os.environ['DOCKER_HOST_VALUE'],enforcement=True,network=True,runnerDns=json.loads(os.environ['RUNNER_DNS']),**json.loads(os.environ['NETWORK_SNAPSHOT']))))
 pending.chmod(0o644)
 pending.replace(p)
 PY

@@ -78,6 +78,12 @@ export const commandSchema = z.strictObject({
   payload: commandPayload,
 });
 export type Command = z.infer<typeof commandSchema>;
+const networkInput = z.enum(["firewall", "routes", "addresses", "dns"]);
+export const runtimeVerificationFailureSchema = z.strictObject({
+  invalidatedAt: z.iso.datetime(),
+  changedInputs: z.array(networkInput).max(4),
+  unreadableInputs: z.array(networkInput).max(4),
+});
 export const capabilitiesSchema = z.strictObject({
   architecture,
   cpu: z.number().positive().max(1024),
@@ -90,6 +96,7 @@ export const capabilitiesSchema = z.strictObject({
   linux: z.boolean(),
   cgroupV2: z.boolean(),
   verified: z.boolean(),
+  runtimeVerificationFailure: runtimeVerificationFailureSchema.optional(),
   system: z
     .strictObject({
       os: z.string().max(200),
