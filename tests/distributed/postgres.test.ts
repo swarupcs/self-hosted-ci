@@ -322,6 +322,24 @@ describe.skipIf(!url)(
       } as unknown as GitHub;
       const a = new Scheduler(db, fake, cipher(key)),
         b = new Scheduler(db, fake, cipher(key));
+      const updatePolicy = (policy: object) =>
+        request(app)
+          .put(`/api/v1/servers/${serverId}/resource-policy`)
+          .set("Cookie", cookie)
+          .set("Origin", env.WEB_ORIGINS)
+          .set("X-CSRF-Token", csrf)
+          .send(policy);
+      expect((await updatePolicy({ maxCiCpu: 1 })).status).toBe(200);
+      await a.tick();
+      expect(calls).toBe(0);
+      expect(
+        (
+          await db.pool.query(
+            "SELECT reason FROM job_scheduling_decisions WHERE job_id=20",
+          )
+        ).rows[0].reason,
+      ).toMatch(/CI CPU limit/);
+      expect((await updatePolicy({})).status).toBe(200);
       await Promise.all([a.tick(), b.tick()]);
       expect(calls).toBe(1);
       expect(

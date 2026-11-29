@@ -18,6 +18,7 @@ import type { Environment } from "../config.js";
 import { readSettings, workerHealth, type Scheduler } from "../scheduler.js";
 import { classifySeedProfiles } from "../profile-seed.js";
 import { recentAuth } from "./auth.js";
+import { resourcePolicyKey, resourcePolicySchema } from "../resource-policy.js";
 
 const pending = pendingSwitchStates.map((s) => `'${s}'`).join(",");
 /** Conservative presets; the worker re-validates every limit locally. */
@@ -231,6 +232,38 @@ export function servers(
       events,
       switches,
     });
+  });
+  router.get("/servers/:id/resource-policy", async (req, res) => {
+    const id = z.uuid().parse(req.params.id);
+    const { rows } = await db.pool.query(
+      `SELECT v.value FROM servers s LEFT JOIN system_settings v ON v.key=$2 WHERE s.id=$1`,
+      [id, resourcePolicyKey(id)],
+    );
+    if (!rows[0]) throw notFound("Unknown server");
+    res.json(resourcePolicySchema.parse(rows[0].value ?? {}));
+  });
+  router.put("/servers/:id/resource-policy", async (req, res) => {
+    const id = z.uuid().parse(req.params.id);
+    const policy = resourcePolicySchema.parse(req.body);
+    await transaction(db, async (c) => {
+      if (
+        !(await c.query("SELECT id FROM servers WHERE id=$1 FOR UPDATE", [id]))
+          .rowCount
+      )
+        throw notFound("Unknown server");
+      await c.query(
+        "INSERT INTO system_settings(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        [resourcePolicyKey(id), JSON.stringify(policy)],
+      );
+      await audit(
+        c,
+        res.locals.session.userId,
+        "server.resource-policy",
+        id,
+        policy,
+      );
+    });
+    res.json(policy);
   });
   router.post("/servers", async (req, res) => {
     const input = z

@@ -10,6 +10,7 @@ import {
   selectCandidates,
   compatible,
   fits,
+  hostResourcesSchema,
   pendingSwitchStates,
   cancellableSwitchStates,
   type CandidateServer,
@@ -27,6 +28,12 @@ import { switchPreview } from "./switching.js";
 import { enqueue, audit } from "./queue.js";
 import { conflict } from "./errors.js";
 import { priorityScore, queueAge } from "./job-priority.js";
+import {
+  priorHostResources,
+  resourceAdmission,
+  resourcePolicy,
+  resourcePolicyKey,
+} from "./resource-policy.js";
 
 type Row = Record<string, any>;
 const pending = pendingSwitchStates.map((s) => `'${s}'`).join(",");
@@ -436,10 +443,41 @@ export class Scheduler {
         memoryMb: rows.reduce((n, r) => n + r.memory_mb, 0),
         diskGb: rows.reduce((n, r) => n + r.disk_gb, 0),
       };
-      if (!fits(cap, serverConfigSchema.parse(s.configuration), used, request))
+      const configuration = serverConfigSchema.parse(s.configuration);
+      if (!fits(cap, configuration, used, request))
         return cap.pressure
           ? "Resource pressure reported; scheduling suspended"
           : "Insufficient verified capacity or server concurrency limit reached";
+      const setting = (
+        await c.query("SELECT value FROM system_settings WHERE key=$1", [
+          resourcePolicyKey(s.id),
+        ])
+      ).rows[0];
+      if (setting) {
+        const resource = resourcePolicy(setting.value);
+        if (!resource) return "Worker resource policy is invalid";
+        const now = Date.now();
+        const current = hostResourcesSchema.safeParse(
+          s.agent_state?.hostResources,
+        ).data;
+        const prior =
+          resource.mode === "adaptive" &&
+          current &&
+          now - current.sampledAt <= 90_000
+            ? await priorHostResources(c, s.id, current)
+            : undefined;
+        const denied = resourceAdmission({
+          policy: resource,
+          current,
+          prior,
+          now,
+          used,
+          request,
+          availableMemoryMb: cap.availableMemoryMb,
+          limit: Math.min(configuration.maximum, cap.cpu <= 2 ? 1 : 16),
+        });
+        if (denied) return denied;
+      }
       await c.query(
         `INSERT INTO runner_instances(name,server_id,repo_id,job_id,profile_id,state,cpu,memory_mb,disk_gb) VALUES($1,$2,$3,$4,$5,'registration_pending',$6,$7,$8)`,
         [

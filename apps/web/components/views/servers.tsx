@@ -1043,6 +1043,10 @@ export function ServerDetail({ id }: { id: string }) {
     refetchInterval: 10000,
   });
   const [hours, setHours] = useState(24);
+  const resourcePolicy = useQuery({
+    queryKey: ["server-resource-policy", id],
+    queryFn: () => request(`servers/${id}/resource-policy`),
+  });
   const metrics = useQuery({
     queryKey: ["metric-history", id, hours],
     queryFn: () => request(`servers/${id}/metrics?hours=${hours}`),
@@ -1173,6 +1177,23 @@ export function ServerDetail({ id }: { id: string }) {
             "Metrics",
             <section key="m">
               <HostResourceSummary current={s.hostResources} />
+              {resourcePolicy.data && (
+                <Editor
+                  title="Resource admission policy"
+                  label="Edit resource policy"
+                  description="Fixed mode retains configured concurrency. Adaptive mode also checks recent host pressure. Active jobs continue when available capacity drops."
+                  initial={resourcePolicy.data}
+                  submit={async (value) => {
+                    const result = await request(
+                      `servers/${id}/resource-policy`,
+                      "PUT",
+                      value,
+                    );
+                    await resourcePolicy.refetch();
+                    return result;
+                  }}
+                />
+              )}
               <label>
                 Range
                 <select

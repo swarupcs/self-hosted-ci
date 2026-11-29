@@ -5,8 +5,8 @@ This checklist tracks phased delivery. The first commit records the starting poi
 - [x] Create an isolated feature branch from current main and record the delivery checklist.
 - [x] Phase 1. Audit worker telemetry, reservations, cleanup, recovery, and repository controls. Identify what can be extended without changing existing defaults.
 - [x] Phase 2. Report and retain bounded core host telemetry, with freshness and history in the server dashboard. Additional per-device/runtime inventory remains in Phase 4.
-- [ ] Phase 3 in progress. Evaluate pressure and infrastructure reserves, add opt-in adaptive concurrency, and explain placement decisions.
-- [ ] Phase 4. Extend diagnostics, safe managed cleanup, maintenance, reboot recovery, and alerts.
+- [x] Phase 3. Enforce worker-specific infrastructure floors and CI ceilings, with opt-in adaptive admission and capacity wait reasons. Additional placement scoring and recommendations remain open.
+- [ ] Phase 4 in progress. Extend diagnostics, safe managed cleanup, maintenance, reboot recovery, and alerts.
 - [ ] Phase 5. Inspect technology stacks and workflow compatibility, recommend profiles, and explain onboarding readiness.
 - [ ] Phase 6. Add reviewed migration proposals, policy templates, drift, and repository activity.
 - [ ] Phase 7. Verify migrations, mixed-version compatibility, security, dashboard behavior, and deployment instructions.
@@ -32,3 +32,11 @@ Deploy the API before rolling out the signed worker release. The API advertises 
 Open **Servers → server → Metrics** for physical memory, swap allocation and activity, storage and inodes on the agent state filesystem, non-loopback network rates, pressure, load, and the last boot. Cumulative counters are converted to rates only after a baseline sample. Counter resets or absent kernel interfaces yield missing values. The current reading is marked stale after 90 seconds. Existing retention controls bound raw history. The chart uses minute samples up to one hour and hourly aggregates for wider ranges. This phase adds no migration.
 
 PostgreSQL integration tests exercise old-worker heartbeats, rejected malformed samples, stale and future timestamps, freshness, and both short and long history queries. Agent, API, and dashboard type checks passed after refreshing the workspace lockfile links. Agent-state filesystem metrics can differ from the rootless runtime's storage mount. Physical host totals may exceed an agent's cgroup limits. Admission still uses its existing effective capacity and hard limits.
+
+## Worker resource admission policy
+
+Open **Servers → server → Metrics → Edit resource policy**. The default fixed mode preserves existing scheduling. A policy can cap reserved CI CPU and memory and require a minimum amount of available memory and free inodes. The inode threshold applies to the agent state filesystem. Effective worker capacity and existing global, repository, worker, profile and runtime checks still apply.
+
+Adaptive mode requires a fresh upgraded-agent report. Two observations 45–180 seconds apart with the same elevated CPU, memory or I/O pressure signal, or measured swap activity, halve the configured concurrency ceiling rounded down. A worker configured for one runner temporarily stops admitting new work under sustained pressure. Once current pressure subsides, normal admission checks apply again. Swap allocation is shown separately from active swapping. Existing runners are left running. To roll the API back after setting an explicit resource policy, pause scheduling until the compatible API has returned or equivalent static limits have been reviewed.
+
+The PostgreSQL scheduler regression confirms an audited configured CPU limit stops provisioning before registration, then verifies only one reservation can be acquired after the policy is relaxed. Unit tests cover reserve floors, pressure duration, stale readings and inactive swap. Existing priority, worker ordering, image checks and reservation locks still select and fence placement.

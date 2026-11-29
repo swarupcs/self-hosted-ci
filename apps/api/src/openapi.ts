@@ -286,6 +286,18 @@ const routes: [method: string, path: string, auth: Auth, summary: string][] = [
   ["get", "/api/v1/servers/{id}/metrics", "session", "Utilization history"],
   [
     "get",
+    "/api/v1/servers/{id}/resource-policy",
+    "session",
+    "Stored resource admission policy",
+  ],
+  [
+    "put",
+    "/api/v1/servers/{id}/resource-policy",
+    "session",
+    "Set resource admission policy",
+  ],
+  [
+    "get",
     "/api/v1/servers/{id}/switch-preview",
     "session",
     "Switch compatibility preview",
