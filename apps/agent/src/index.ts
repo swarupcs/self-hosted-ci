@@ -165,6 +165,7 @@ cli
     let ioProtocol = false;
     const sampleHost = hostResourceSampler(worker.storage);
     let hostInterval = 0;
+    let storageProtocol = false;
     let hostSampling = false;
     let hostSampleStartedAt = 0;
     let hostSample: Awaited<ReturnType<typeof sampleHost>>;
@@ -202,7 +203,7 @@ cli
           lastReconciliationCode = code;
         }
         try {
-          const { runtimeStatus, ...capabilities } =
+          const { runtimeStatus, runtimeStorage, ...capabilities } =
             await worker.capabilities(reconciled);
           let installedRelease;
           if (upgradeProtocol) {
@@ -224,6 +225,7 @@ cli
                 ? { ...capabilities, runtimeStatus }
                 : capabilities,
               hostResources: hostInterval ? hostSample : undefined,
+              runtimeStorage: storageProtocol ? runtimeStorage : undefined,
               events: state.events(),
               runnerResources: ioProtocol
                 ? submittedSamples
@@ -249,6 +251,7 @@ cli
             identity.credential,
           );
           ioProtocol = ack.runnerIOResourceSupport === true;
+          storageProtocol = ack.runtimeStorageSupported === true;
           hostInterval =
             Number.isInteger(ack.hostResourceIntervalSeconds) &&
             ack.hostResourceIntervalSeconds >= 10 &&

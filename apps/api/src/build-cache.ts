@@ -1,7 +1,7 @@
 import { privateAdmission } from "./repository-policy.js";
 import { createHash, randomUUID } from "node:crypto";
 import { constants, createWriteStream } from "node:fs";
-import { lstat, open, realpath, unlink } from "node:fs/promises";
+import { lstat, open, realpath, statfs, unlink } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { Transform, type Readable, type Writable } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -170,6 +170,29 @@ export class BuildCache {
       removed++;
     }
     return removed;
+  }
+
+  async storageReport() {
+    const disk = await statfs(await this.checkedRoot(), { bigint: true }).catch(
+      () => null,
+    );
+    const {
+      rows: [counts],
+    } = await this.db.pool.query(`SELECT
+      (SELECT coalesce(sum(size),0)::text FROM build_cache_objects) AS "storedBytes",
+      (SELECT coalesce(sum(reserved_bytes),0)::text FROM build_cache_leases) AS "reservedBytes",
+      (SELECT count(*)::text FROM build_cache_leases WHERE expires_at>now()) AS "activeLeases",
+      (SELECT count(*)::text FROM build_cache_entries e JOIN build_cache_namespaces n ON n.repo_id=e.repo_id
+         WHERE e.accessed_at < now()-n.retention_days*interval '1 day'
+         AND NOT EXISTS(SELECT 1 FROM build_cache_leases l WHERE l.repo_id=e.repo_id AND l.digest=e.digest AND l.expires_at>now())) AS "expiredEntries"`);
+    return {
+      ...counts,
+      quotaBytes: this.quota,
+      filesystem: disk && {
+        totalBytes: String(disk.blocks * disk.bsize),
+        availableBytes: String(disk.bavail * disk.bsize),
+      },
+    };
   }
 
   private async reserve(

@@ -50,6 +50,18 @@ const routes: [method: string, path: string, auth: Auth, summary: string][] = [
     "Execution analytics (?hours= or ?from=&to=)",
   ],
   ["get", "/api/v1/security", "session", "Security and isolation health"],
+  [
+    "get",
+    "/api/v1/build-cache/storage",
+    "session",
+    "Control plane cache storage and expiration inventory",
+  ],
+  [
+    "post",
+    "/api/v1/build-cache/storage/trim",
+    "session+recent",
+    "Trim expired cache entries without active transfers",
+  ],
   ["get", "/api/v1/search", "session", "Global entity search"],
   [
     "get",

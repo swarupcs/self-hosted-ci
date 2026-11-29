@@ -84,7 +84,16 @@ A successful routing scan stores the observed workflow blob revision. A later sc
 ## Remaining acceptance work
 
 - [ ] Measure live AMD64 and ARM64 capacity, pressure handling, reboot recovery and provisioning latency on disposable or staging workers.
-- [ ] Build rootless runtime and cache disk accounting, safe cleanup policy, and additional placement strategies and recommendations.
+- [x] Add rootless filesystem and build-cache accounting, expired-cache cleanup, and stopped-orphan protection.
+- [ ] Add placement strategies and capacity recommendations.
 - [ ] Expand scanner dependency traversal, reviewed reusable workflow upgrades and coverage for drift beyond source revisions and the default branch.
 - [ ] Exercise a draft migration using the intended GitHub App installation on a disposable protected private repository.
 - [ ] Review the draft changes and production acceptance results before any merge.
+
+## Storage and cleanup checkpoint
+
+The verified rootless broker reports the Docker data filesystem's block and inode capacity through its existing health request. The worker advertises the smaller of the state and runtime filesystems' available space for admission. Old brokers omit the runtime measurement. Old APIs receive the existing capability fields through protocol negotiation. The maintenance preview distinguishes the worker runtime filesystem from the control-plane build cache.
+
+The build-cache inventory reports stored bytes, reserved bytes, filesystem headroom and eligible expired entries. Recent authentication and confirmation are required to trim up to 32 expired entries. The existing cache lock and transfer leases protect active operations. Worker orphan reconciliation is bounded to four stopped managed containers per cycle. Its broker removes stopped orphans without force, so a container that starts during reconciliation is protected. Known runner termination and remote reservation release retain their existing gates. Upgrade the broker before the worker to enable stopped-orphan reconciliation.
+
+The storage inventory does not attribute Docker shared image layers to individual runners. Runner workspaces use bounded tmpfs. Rootless storage details report the measured filesystem capacity, which can be shared with other directories on that filesystem.

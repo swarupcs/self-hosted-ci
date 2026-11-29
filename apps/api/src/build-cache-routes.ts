@@ -121,6 +121,29 @@ export function cacheAdministration(
   recent: express.RequestHandler,
 ): express.Router {
   const route = express.Router();
+  route.get("/build-cache/storage", async (_req, res) => {
+    res.json(
+      cache
+        ? { configured: true, ...(await cache.storageReport()) }
+        : { configured: false },
+    );
+  });
+  route.post("/build-cache/storage/trim", recent, async (req, res) => {
+    z.strictObject({ confirmed: z.literal(true) }).parse(req.body);
+    if (!cache)
+      throw new HttpError(503, "Build cache storage is not configured");
+    const removed = await cache.clean();
+    await transaction(db, (client) =>
+      audit(
+        client,
+        res.locals.session.userId,
+        "build_cache.trim_expired",
+        undefined,
+        { removed },
+      ),
+    );
+    res.json({ removed });
+  });
   route.get("/repositories/:id/build-cache", async (req, res) => {
     const id = repoId.parse(req.params.id);
     if (!cache) {

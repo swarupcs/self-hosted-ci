@@ -22,7 +22,11 @@ export const requestSchema = z.discriminatedUnion("op", [
       .min(10)
       .max(65536),
   }),
-  z.strictObject({ op: z.literal("remove"), name: runnerName }),
+  z.strictObject({
+    op: z.literal("remove"),
+    name: runnerName,
+    stoppedOnly: z.literal(true).optional(),
+  }),
   z.strictObject({ op: z.literal("list") }),
   z.strictObject({ op: z.literal("doctor") }),
   z.strictObject({

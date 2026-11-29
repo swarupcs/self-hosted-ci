@@ -155,6 +155,13 @@ function MaintenancePreview({ id }: { id: string }) {
     queryFn: () =>
       request<{
         diskConstrained: boolean | null;
+        runtimeStorage?: {
+          totalBytes: number;
+          availableBytes: number;
+          totalInodes: number;
+          freeInodes: number;
+          observedAt: number;
+        } | null;
         managedRunners: {
           name: string;
           state: string;
@@ -170,6 +177,20 @@ function MaintenancePreview({ id }: { id: string }) {
     enabled: open,
     refetchInterval: open ? 30_000 : false,
   });
+  const storage = useQuery({
+    queryKey: ["build-cache-storage"],
+    queryFn: () =>
+      request<{
+        configured: boolean;
+        storedBytes: string;
+        reservedBytes: string;
+        quotaBytes: number;
+        expiredEntries: string;
+        filesystem: { availableBytes: string } | null;
+      }>("build-cache/storage"),
+    enabled: open,
+  });
+  const runtimeStorage = preview.data?.runtimeStorage;
   return (
     <details onToggle={(e) => setOpen(e.currentTarget.open)}>
       <summary>Maintenance preview</summary>
@@ -179,6 +200,48 @@ function MaintenancePreview({ id }: { id: string }) {
       )}
       {preview.data && (
         <>
+          <h3>Rootless runtime filesystem</h3>
+          {runtimeStorage ? (
+            <p>
+              {gib(runtimeStorage.availableBytes)} of{" "}
+              {gib(runtimeStorage.totalBytes)} available ·{" "}
+              {runtimeStorage.freeInodes.toLocaleString()} free inodes ·
+              observed{" "}
+              {timeAgo(new Date(runtimeStorage.observedAt).toISOString())}
+            </p>
+          ) : (
+            <p>Runtime filesystem measurements are unavailable.</p>
+          )}
+          {storage.data?.configured && (
+            <>
+              <h3>Control plane build cache</h3>
+              <p>
+                {gib(Number(storage.data.storedBytes))} stored ·{" "}
+                {gib(Number(storage.data.reservedBytes))} reserved ·{" "}
+                {gib(storage.data.quotaBytes)} quota
+              </p>
+              {storage.data.filesystem && (
+                <p>
+                  {gib(Number(storage.data.filesystem.availableBytes))}{" "}
+                  available on the cache filesystem
+                </p>
+              )}
+              <p>
+                {storage.data.expiredEntries} expired entries without active
+                transfers
+              </p>
+              <Confirm
+                label="Trim expired build cache"
+                detail="Evict up to 32 expired cache entries across repositories. Active transfers are preserved."
+                run={async () => {
+                  await request("build-cache/storage/trim", "POST", {
+                    confirmed: true,
+                  });
+                  await storage.refetch();
+                }}
+              />
+            </>
+          )}
           <h3>Managed runner records</h3>
           <p className="muted">
             Reservations stay held until cleanup is confirmed locally and on

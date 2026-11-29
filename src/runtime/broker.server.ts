@@ -77,7 +77,7 @@ export async function serveBroker(c: Config) {
               await withRuntimeAdmission(() => docker.start(r.name, r.jit));
               break;
             case "remove":
-              await docker.remove(r.name);
+              await docker.remove(r.name, r.stoppedOnly);
           }
           res.setHeader("content-type", "application/json");
           res.end(JSON.stringify({ ok: true, value: value ?? null }));

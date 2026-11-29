@@ -269,6 +269,7 @@ export function servers(
       state: worker.state,
       heartbeatAt: worker.heartbeat_at,
       diskConstrained: worker.agent_state?.hostHealth?.diskConstrained ?? null,
+      runtimeStorage: worker.agent_state?.runtimeStorage ?? null,
       managedRunners: managed.rows,
       hostEvents: history.rows,
     });

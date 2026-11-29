@@ -241,10 +241,24 @@ export const hostResourcesSchema = z
           disk.freeInodes <= disk.inodes)),
   );
 export type HostResources = z.infer<typeof hostResourcesSchema>;
+export const runtimeStorageSchema = z
+  .strictObject({
+    totalBytes: resourceCount,
+    availableBytes: resourceCount,
+    totalInodes: resourceCount,
+    freeInodes: resourceCount,
+  })
+  .refine(
+    (disk) =>
+      disk.availableBytes <= disk.totalBytes &&
+      disk.freeInodes <= disk.totalInodes,
+  );
+export type RuntimeStorage = z.infer<typeof runtimeStorageSchema>;
 export const heartbeatSchema = z.strictObject({
   version: z.literal(1),
   capabilities: capabilitiesSchema,
   hostResources: hostResourcesSchema.optional(),
+  runtimeStorage: runtimeStorageSchema.optional(),
   runnerResources: z.array(runnerResourceSample).max(32).optional(),
   events: z.array(eventSchema).max(100),
   runners: z

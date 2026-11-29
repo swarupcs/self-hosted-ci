@@ -462,10 +462,14 @@ export function createApp(
         [
           s.id,
           JSON.stringify(data.capabilities),
-          data.agent || hostResources
+          data.agent || hostResources || data.runtimeStorage
             ? JSON.stringify({
                 ...data.agent,
                 hostResources,
+                runtimeStorage: data.runtimeStorage && {
+                  ...data.runtimeStorage,
+                  observedAt: now,
+                },
                 hostHealth: transition ? transition.state : recordedHealth,
               })
             : null,
@@ -630,6 +634,7 @@ export function createApp(
       runnerResourceSupport: true,
       runnerIOResourceSupport: true,
       hostResourceIntervalSeconds: env.AGENT_HOST_RESOURCE_INTERVAL_SECONDS,
+      runtimeStorageSupported: true,
       workerUpgradeSupported: true,
       workerRollbackSupported: true,
       commandWaitSeconds:
