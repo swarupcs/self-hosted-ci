@@ -73,12 +73,6 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
       page.getByRole("heading", { name: "Overview", exact: true }),
     ).toBeVisible();
     await expect(page.getByText("No server selected")).toBeVisible();
-    await expect(page.getByText(/Setup checklist · .* ready/)).toBeVisible();
-    await expect(
-      page.getByText("Configure the GitHub App on the control plane.", {
-        exact: false,
-      }),
-    ).toBeVisible();
     await page.getByRole("link", { name: "Scheduling", exact: true }).click();
     await page.getByRole("tab", { name: "Capacity" }).click();
     await page.getByRole("button", { name: "Edit scheduler settings" }).click();
@@ -552,12 +546,6 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
         "This repository needs to be trusted before its jobs can run here.",
       ),
     ).toBeVisible();
-    await expect(
-      page.getByRole("heading", { name: "Queue triage" }),
-    ).toBeVisible();
-    await expect(
-      page.getByText(/Repository policy or routing · 1 queued/),
-    ).toBeVisible();
     await page.getByText("Advanced", { exact: true }).click();
     await expect(page.getByText("Repository is not trusted")).toBeVisible();
     await page.goto("/jobs/71");
@@ -580,13 +568,6 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
     await expect(
       page.getByRole("heading", { name: "private-app · test", exact: true }),
     ).toBeVisible();
-    const incidentReport = page.waitForEvent("download");
-    await page
-      .getByRole("button", { name: "Download incident report" })
-      .click();
-    expect((await incidentReport).suggestedFilename()).toBe(
-      "ci-incident-71.md",
-    );
     await page.goto("/runs/70?tab=regression-report");
     await expect(
       page.getByRole("heading", { name: "CI regression report" }),
@@ -624,24 +605,10 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
     expect((await shardDownload).suggestedFilename()).toBe(
       "run-70-shards.json",
     );
-    await page.getByRole("tab", { name: "Compare runs" }).click();
-    await page.getByLabel("Compare with").selectOption("700:1");
-    await expect(
-      page.getByRole("table", { name: "Job changes from baseline to current" }),
-    ).toContainText("added · queued");
-    await page.getByRole("button", { name: "Save run", exact: true }).click();
-    await expect(
-      page.getByRole("button", { name: "Remove saved run" }),
-    ).toBeVisible();
     await page.getByRole("tab", { name: "Release verification" }).click();
     await expect(
       page.getByRole("heading", { name: "Verified release artifacts" }),
     ).toBeVisible();
-    await page.goto("/runs");
-    await page.getByText("Saved runs · 1", { exact: true }).click();
-    await expect(
-      page.getByRole("link", { name: "private-app · CI", exact: true }).first(),
-    ).toHaveAttribute("href", "/runs/70");
     await page.goto("/repositories/7?tab=runner-routing");
     await expect(
       page.getByRole("heading", { name: "Workflow preflight" }),
@@ -915,6 +882,82 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
       }),
     ).toBeVisible();
   });
+  test("checks setup, triages the queue and investigates a saved workflow run", async ({
+    page,
+  }) => {
+    const repository = 870;
+    await db.pool.query(
+      `INSERT INTO repositories(id,name,eligible,metadata,policy)
+       VALUES($1,'investigation-fixture',true,'{"private":true}','{"trusted":false,"enabled":false,"branches":["main"],"events":["push"]}')`,
+      [repository],
+    );
+    await db.pool.query(
+      `INSERT INTO workflow_runs(id,repo_id,workflow_id,attempt,status,conclusion,branch,event,head_repo_id,metadata)
+       VALUES(8701,$1,870,1,'queued',NULL,'main','push',$1,'{"name":"Investigate CI"}'),
+       (8702,$1,870,1,'completed','success','main','push',$1,'{}')`,
+      [repository],
+    );
+    await db.pool.query(
+      `INSERT INTO jobs(id,repo_id,run_id,attempt,status,conclusion,labels,metadata)
+       VALUES(8703,$1,8701,1,'queued',NULL,'["self-hosted","personal-ci"]','{"name":"build"}'),
+       (8704,$1,8702,1,'completed','success','[]','{"name":"build"}')`,
+      [repository],
+    );
+    await db.pool.query(
+      "INSERT INTO job_scheduling_decisions(job_id,reason,unschedulable) VALUES(8703,'No approved runner profile matches fixture',true)",
+    );
+    await page.goto("/");
+    await page.getByLabel("Email", { exact: true }).fill("browser@example.com");
+    await page
+      .getByLabel("Password", { exact: true })
+      .fill("browser-test-password-only");
+    await page.getByRole("button", { name: "Sign in", exact: true }).click();
+    await expect(page.getByText(/Setup checklist · .* ready/)).toBeVisible();
+    await expect(
+      page.getByText("Configure the GitHub App on the control plane.", {
+        exact: false,
+      }),
+    ).toBeVisible();
+    await page.goto("/scheduling");
+    await expect(
+      page.getByRole("heading", { name: "Queue triage" }),
+    ).toBeVisible();
+    await page.getByText(/Runner profile or image · 1 queued/).click();
+    await expect(
+      page
+        .getByRole("link", {
+          name: "investigation-fixture · build",
+          exact: true,
+        })
+        .first(),
+    ).toHaveAttribute("href", "/jobs/8703");
+    await page.goto("/incidents/8703");
+    const report = page.waitForEvent("download");
+    await page
+      .getByRole("button", { name: "Download incident report" })
+      .click();
+    expect((await report).suggestedFilename()).toBe("ci-incident-8703.md");
+    await page.goto("/runs/8701?tab=compare-runs");
+    await page.getByLabel("Compare with").selectOption("8702:1");
+    await expect(
+      page.getByRole("table", { name: "Job changes from baseline to current" }),
+    ).toContainText("success → queued");
+    await page.getByRole("button", { name: "Save run", exact: true }).click();
+    await expect(
+      page.getByRole("button", { name: "Remove saved run" }),
+    ).toBeVisible();
+    await page.goto("/runs");
+    await page.getByText("Saved runs · 1", { exact: true }).click();
+    await expect(
+      page
+        .getByRole("link", {
+          name: "investigation-fixture · Investigate CI",
+          exact: true,
+        })
+        .first(),
+    ).toHaveAttribute("href", "/runs/8701");
+  });
+
   test("opens the scoped operator console without administrator navigation", async ({
     page,
   }) => {

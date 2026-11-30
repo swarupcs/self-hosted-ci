@@ -224,6 +224,52 @@ it.skipIf(!url)(
         /<img|\n# injected|never export metadata/,
       );
       await app.get("/api/v1/incidents/35/report.md").expect(401);
+      const worker = randomUUID();
+      const profile = randomUUID();
+      const image = "ghcr.io/example/runner@sha256:" + "a".repeat(64);
+      await db.pool.query(
+        "INSERT INTO servers(id,name,mode,state,heartbeat_at,credential_expires_at,configuration,capabilities) VALUES($1,'ready-worker','dedicated','standby',now(),now()+interval '1 hour',$2,$3)",
+        [
+          worker,
+          {
+            maximum: 2,
+            reserveCpu: 1,
+            reserveMemoryMb: 1024,
+            minimumFreeDiskGb: 8,
+          },
+          {
+            architecture: "amd64",
+            cpu: 6,
+            memoryMb: 16000,
+            availableMemoryMb: 12000,
+            diskGb: 100,
+            cpuPercent: 5,
+            memoryPercent: 9,
+            pressure: false,
+            linux: true,
+            cgroupV2: true,
+            verified: true,
+            images: [{ image, verified: true }],
+          },
+        ],
+      );
+      await db.pool.query(
+        "INSERT INTO runner_profiles(id,name,architecture,image,cpu,memory_mb,disk_gb,timeout_minutes,approved) VALUES($1,'node','amd64',$2,1,2048,8,20,true)",
+        [profile, image],
+      );
+      await db.pool.query(
+        "INSERT INTO runner_instances(name,server_id,repo_id,job_id,actual_job_id,profile_id,state,cpu,memory_mb,disk_gb,started_at) VALUES('ready-worker-runner',$1,10,31,31,$2,'destroyed',1,2048,8,now())",
+        [worker, profile],
+      );
+      await db.pool.query(
+        `INSERT INTO github_sync_state(key,value) VALUES ('permissions','{"actions":"read","contents":"read","administration":"write"}'),('health','{"ok":true}')`,
+      );
+      await db.pool.query(
+        `UPDATE system_settings SET value=value||'{"mode":"automatic","paused":false}' WHERE key='scheduler'`,
+      );
+      expect((await get("setup/readiness").expect(200)).body.complete).toBe(
+        true,
+      );
       await db.pool.query(
         "UPDATE repositories SET metadata='{\"private\":false}' WHERE id=10",
       );

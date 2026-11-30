@@ -5,7 +5,6 @@
 - [x] Compare two workflow run attempts.
 - [x] Save runs to a personal list.
 - [x] Download incident timelines as Markdown.
-- [ ] Validate the API, dashboard and hosted checks.
 
 ## Setup and queue
 
@@ -14,6 +13,8 @@
 **Scheduling → Job queue → Queue triage** shows counts and the five oldest jobs in each group. It covers current-attempt jobs from eligible private repositories targeting this installation and waiting for a reservation. Groups use the last scheduler decision, and newly queued jobs appear while waiting for their first decision.
 
 ## Compare and save workflow runs
+
+Apply database migration `0010_saved_runs` using the normal deployment process before starting this API release.
 
 Open **Compare runs** on a same-repository private workflow run. Pick the attempt and a baseline from the latest 60 synchronized attempts of that workflow, with the selected run's attempts listed first. The report pairs unique job names and shows changed outcomes, queue and execution time differences, and added or removed jobs. Duplicate job names are marked as ambiguous. The comparison supports up to 500 synchronized jobs per attempt. Timing deltas use recorded GitHub timestamps where available.
 
