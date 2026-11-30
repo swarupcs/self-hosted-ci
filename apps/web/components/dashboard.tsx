@@ -79,6 +79,7 @@ import {
 } from "./views/actions";
 import { RunnerActions, RunnerDetail } from "./views/runners";
 import { Scheduling } from "./views/scheduling";
+import { Planning } from "./views/planning";
 import { DriftInbox } from "./views/drift-review";
 import { OperatorConsole, Operators } from "./views/operators";
 import { FailureIntelligence } from "./views/failures";
@@ -102,6 +103,7 @@ const groups: { label: string; items: [string, string, LucideIcon][] }[] = [
       ["servers", "Servers", Server],
       ["runners", "Runners", Boxes],
       ["scheduling", "Scheduling", CalendarClock],
+      ["planning", "Planning", CalendarClock],
       ["profiles", "Runner profiles", SlidersHorizontal],
       ["images", "Runner images", Layers],
     ],
@@ -955,6 +957,8 @@ function Content({ section, id }: { section: string; id?: string }) {
   switch (section) {
     case "overview":
       return <Overview />;
+    case "planning":
+      return <Planning />;
     case "scheduling":
       return <Scheduling />;
     case "failures":
