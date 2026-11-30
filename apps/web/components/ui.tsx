@@ -4,7 +4,7 @@ import * as Dialog from "@radix-ui/react-dialog";
 import { useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { Box } from "lucide-react";
-import { fieldLabel, Fields } from "./fields";
+import { Fields } from "./fields";
 
 /**
  * Passed to every dialog: clicking outside (or on a toast) must not discard what was typed.
@@ -105,40 +105,70 @@ export function Failure({
 export function Loading({ label = "Loading records" }: { label?: string }) {
   return <div className="skeleton" aria-label={label} role="status" />;
 }
-export function Tabs({ tabs }: { tabs: [string, ReactNode][] }) {
-  const [selected, setSelected] = useState(0),
-    id = useId();
+export function Tabs({
+  tabs,
+  label = "Sections",
+  keepMounted = false,
+}: {
+  tabs: [string, ReactNode][];
+  label?: string;
+  keepMounted?: boolean;
+}) {
+  const [selected, setSelected] = useState(0);
+  const [visited, setVisited] = useState(() => new Set([0]));
+  const id = useId();
+  const activate = (index: number) => {
+    setSelected(index);
+    if (keepMounted)
+      setVisited((previous) =>
+        previous.has(index) ? previous : new Set([...previous, index]),
+      );
+  };
   return (
     <div className="tabs">
-      <div role="tablist" aria-label="Sections" className="tablist">
-        {tabs.map(([label], i) => (
+      <div role="tablist" aria-label={label} className="tablist">
+        {tabs.map(([name], index) => (
           <button
-            key={label}
+            type="button"
+            key={name}
             role="tab"
-            id={`${id}-tab-${i}`}
-            aria-selected={selected === i}
-            aria-controls={`${id}-panel-${i}`}
-            tabIndex={selected === i ? 0 : -1}
-            className={selected === i ? "selected" : ""}
-            onClick={() => setSelected(i)}
-            onKeyDown={(e) => {
-              if (e.key === "ArrowRight")
-                setSelected((selected + 1) % tabs.length);
-              if (e.key === "ArrowLeft")
-                setSelected((selected - 1 + tabs.length) % tabs.length);
+            id={`${id}-tab-${index}`}
+            aria-selected={selected === index}
+            aria-controls={`${id}-panel-${index}`}
+            tabIndex={selected === index ? 0 : -1}
+            className={selected === index ? "selected" : ""}
+            onClick={() => activate(index)}
+            onKeyDown={(event) => {
+              const keys: Record<string, number> = {
+                ArrowRight: (index + 1) % tabs.length,
+                ArrowLeft: (index - 1 + tabs.length) % tabs.length,
+                Home: 0,
+                End: tabs.length - 1,
+              };
+              const next = keys[event.key];
+              if (next === undefined) return;
+              event.preventDefault();
+              activate(next);
+              document.getElementById(`${id}-tab-${next}`)?.focus();
             }}
           >
-            {label}
+            {name}
           </button>
         ))}
       </div>
-      <div
-        role="tabpanel"
-        id={`${id}-panel-${selected}`}
-        aria-labelledby={`${id}-tab-${selected}`}
-      >
-        {tabs[selected]?.[1]}
-      </div>
+      {tabs.map(([name, content], index) => (
+        <div
+          key={name}
+          role="tabpanel"
+          id={`${id}-panel-${index}`}
+          aria-labelledby={`${id}-tab-${index}`}
+          tabIndex={0}
+          hidden={selected !== index}
+        >
+          {(selected === index || (keepMounted && visited.has(index))) &&
+            content}
+        </div>
+      ))}
     </div>
   );
 }
@@ -160,7 +190,8 @@ export function Confirm({
 }) {
   const [open, setOpen] = useState(false),
     [busy, setBusy] = useState(false),
-    [typed, setTyped] = useState("");
+    [typed, setTyped] = useState(""),
+    [error, setError] = useState("");
   const client = useQueryClient();
   return (
     <Dialog.Root
@@ -168,6 +199,7 @@ export function Confirm({
       onOpenChange={(v) => {
         setOpen(v);
         setTyped("");
+        setError("");
       }}
     >
       <Dialog.Trigger asChild>
@@ -189,6 +221,11 @@ export function Confirm({
               />
             </label>
           )}
+          {error && (
+            <p className="form-error" role="alert">
+              {error}
+            </p>
+          )}
           <div className="actions">
             <Dialog.Close asChild>
               <button>Cancel</button>
@@ -197,6 +234,7 @@ export function Confirm({
               className={danger ? "danger primary" : "primary"}
               disabled={busy || (!!confirmText && typed !== confirmText)}
               onClick={async () => {
+                setError("");
                 setBusy(true);
                 try {
                   await run();
@@ -204,13 +242,13 @@ export function Confirm({
                   toast.success("Request accepted");
                   setOpen(false);
                 } catch (e) {
-                  toast.error((e as Error).message);
+                  setError((e as Error).message);
                 } finally {
                   setBusy(false);
                 }
               }}
             >
-              Confirm
+              {busy ? "Working…" : label}
             </button>
           </div>
         </Dialog.Content>
@@ -227,7 +265,11 @@ export function Editor({
   options,
   description,
   onDone,
-  jsonFields = [],
+  primary,
+  submitLabel = "Save changes",
+  fieldLabels,
+  numberFields,
+  optionalGroups,
 }: {
   title: string;
   initial: Record<string, any>;
@@ -236,31 +278,30 @@ export function Editor({
   options?: Options;
   description?: string;
   onDone?: (result: unknown) => void;
-  jsonFields?: string[];
+  primary?: boolean;
+  submitLabel?: string;
+  fieldLabels?: Record<string, string>;
+  numberFields?: string[];
+  optionalGroups?: string[];
 }) {
   const [open, setOpen] = useState(false),
     [values, setValues] = useState(initial),
-    [busy, setBusy] = useState(false);
+    [busy, setBusy] = useState(false),
+    [error, setError] = useState("");
   const client = useQueryClient();
   return (
     <Dialog.Root
       open={open}
       onOpenChange={(next) => {
         setOpen(next);
-        if (next)
-          setValues({
-            ...initial,
-            ...Object.fromEntries(
-              jsonFields.map((key) => [
-                key,
-                JSON.stringify(initial[key], null, 2),
-              ]),
-            ),
-          });
+        setError("");
+        if (next) setValues(initial);
       }}
     >
       <Dialog.Trigger asChild>
-        <button>{label}</button>
+        <button type="button" className={primary ? "primary" : undefined}>
+          {label}
+        </button>
       </Dialog.Trigger>
       <Dialog.Portal>
         <Dialog.Overlay className="overlay" />
@@ -273,25 +314,16 @@ export function Editor({
           <form
             onSubmit={async (e) => {
               e.preventDefault();
+              setError("");
               setBusy(true);
               try {
-                const parsed = { ...values };
-                for (const key of jsonFields) {
-                  try {
-                    parsed[key] = JSON.parse(values[key]);
-                  } catch {
-                    throw new Error(
-                      `${fieldLabel(key)} must contain valid JSON`,
-                    );
-                  }
-                }
-                const result = await submit(parsed);
+                const result = await submit(values);
                 await client.invalidateQueries();
                 toast.success("Saved");
                 setOpen(false);
                 onDone?.(result);
               } catch (error) {
-                toast.error((error as Error).message);
+                setError((error as Error).message);
               } finally {
                 setBusy(false);
               }
@@ -301,14 +333,21 @@ export function Editor({
               value={values}
               onChange={setValues}
               options={options}
-              jsonFields={jsonFields}
+              labels={fieldLabels}
+              numberFields={numberFields}
+              optionalGroups={optionalGroups}
             />
+            {error && (
+              <p className="form-error" role="alert">
+                {error}
+              </p>
+            )}
             <div className="actions">
               <Dialog.Close asChild>
                 <button type="button">Cancel</button>
               </Dialog.Close>
               <button type="submit" className="primary" disabled={busy}>
-                Save changes
+                {busy ? "Working…" : submitLabel}
               </button>
             </div>
           </form>

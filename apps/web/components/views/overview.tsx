@@ -1,5 +1,6 @@
 "use client";
 import Link from "next/link";
+import { ArrowUpRight } from "lucide-react";
 import dynamic from "next/dynamic";
 import { useQuery } from "@tanstack/react-query";
 import { request } from "../../lib/api";
@@ -21,19 +22,27 @@ export function Overview() {
   const d = q.data;
   return (
     <>
+      <nav className="quick-links" aria-label="Common tasks">
+        <Link className="button" href="/runs">
+          View workflow runs <ArrowUpRight size={15} aria-hidden />
+        </Link>
+        <Link className="button" href="/repositories">
+          Manage repositories <ArrowUpRight size={15} aria-hidden />
+        </Link>
+        <Link className="button" href="/servers">
+          Manage servers <ArrowUpRight size={15} aria-hidden />
+        </Link>
+      </nav>
       <div className="stats">
         <Stat
           label="Repositories"
-          hint={`${d.repositories.eligible} eligible · ${d.repositories.needs_review} need review`}
+          hint={`${d.repositories.eligible} eligible · ${d.repositories.needs_review} need review · ${d.repositories.enabled} enabled`}
         >
           {d.repositories.total}
         </Stat>
-        <Stat label="Trusted / enabled" hint="Repositories allowed to run">
-          {d.repositories.trusted} / {d.repositories.enabled}
-        </Stat>
         <Stat
           label="Servers online"
-          hint={`${d.servers.total} enrolled · ${d.servers.standby} standby`}
+          hint={`${d.servers.total} enrolled · ${d.servers.standby} standby · ${d.runners.active} active runners`}
         >
           {d.servers.online}
         </Stat>
@@ -42,12 +51,6 @@ export function Overview() {
         </Stat>
         <Stat label="Failed (24h)" hint={`${d.jobs.succeeded_24h} succeeded`}>
           {d.jobs.failed_24h}
-        </Stat>
-        <Stat
-          label="Active runners"
-          hint={`${d.capacity.available} slots available of ${d.capacity.globalMaximum}`}
-        >
-          {d.runners.active}
         </Stat>
       </div>
       <div className="grid">
@@ -71,7 +74,11 @@ export function Overview() {
             {d.scheduler.mode} mode · maximum {d.scheduler.maximum} concurrent
             runners
           </p>
-          <Link href="/servers">Manage servers</Link>
+          <p className="muted">
+            {d.capacity.available} of {d.capacity.globalMaximum} runner slots
+            available
+          </p>
+          <Link href="/scheduling">View scheduling</Link>
         </article>
         <article className="panel">
           <h2>Health</h2>

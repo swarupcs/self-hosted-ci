@@ -35,7 +35,6 @@ import {
   Search,
   RefreshCw,
   Terminal,
-  Box,
   Database,
   X,
   Bell,
@@ -50,6 +49,8 @@ import {
   ScrollText,
   BarChart3,
   ClipboardList,
+  ChevronDown,
+  Plus,
 } from "lucide-react";
 import { toast, Toaster } from "sonner";
 import { api, ApiError, onReauthenticate, request, setCsrf } from "../lib/api";
@@ -60,11 +61,12 @@ import {
   Empty,
   Failure,
   Loading,
+  Tabs,
   keepOpen,
   timeAgo,
 } from "./ui";
 import { Overview } from "./views/overview";
-import { AddServer, ServerActions, ServerDetail } from "./views/servers";
+import { AddServer, ServerDetail } from "./views/servers";
 import {
   BulkRepositories,
   RepositoryActions,
@@ -88,24 +90,39 @@ import { FailureIntelligence } from "./views/failures";
 import { Analytics, Metrics, Security } from "./views/insights";
 import { Backups, Settings } from "./views/settings";
 
-const groups: { label: string; items: [string, string, LucideIcon][] }[] = [
-  { label: "Overview", items: [["overview", "Overview", LayoutDashboard]] },
+type NavigationGroup = { label: string; items: [string, string, LucideIcon][] };
+const groups: NavigationGroup[] = [
+  { label: "Workspace", items: [["overview", "Overview", LayoutDashboard]] },
   {
-    label: "GitHub",
+    label: "CI activity",
     items: [
       ["repositories", "Repositories", GitBranch],
-      ["workflows", "Workflows", Workflow],
       ["runs", "Workflow runs", History],
       ["jobs", "Jobs", ListChecks],
+      ["failures", "Failure intelligence", Activity],
     ],
   },
   {
-    label: "Infrastructure",
+    label: "Workers",
     items: [
       ["servers", "Servers", Server],
-      ["runners", "Runners", Boxes],
-      ["scheduling", "Scheduling", CalendarClock],
+      ["scheduling", "Scheduling", Gauge],
       ["planning", "Planning", CalendarClock],
+    ],
+  },
+];
+const toolGroups: NavigationGroup[] = [
+  {
+    label: "GitHub",
+    items: [
+      ["workflows", "Workflows", Workflow],
+      ["workflow-drift", "Workflow drift", ClipboardList],
+    ],
+  },
+  {
+    label: "Runner setup",
+    items: [
+      ["runners", "Runners", Boxes],
       ["profiles", "Runner profiles", SlidersHorizontal],
       ["images", "Runner images", Layers],
     ],
@@ -116,7 +133,6 @@ const groups: { label: string; items: [string, string, LucideIcon][] }[] = [
       ["activity", "Live activity", Activity],
       ["metrics", "Metrics", Gauge],
       ["logs", "Logs", ScrollText],
-      ["failures", "Failure intelligence", ScrollText],
       ["analytics", "Analytics", BarChart3],
     ],
   },
@@ -124,14 +140,30 @@ const groups: { label: string; items: [string, string, LucideIcon][] }[] = [
     label: "Administration",
     items: [
       ["security", "Security", Shield],
-      ["backups", "Backups", Database],
-      ["audit", "Audit logs", ClipboardList],
-      ["workflow-drift", "Workflow drift", ClipboardList],
       ["operators", "Operators", Shield],
+      ["audit", "Audit logs", ClipboardList],
+      ["backups", "Backups", Database],
       ["settings", "Settings", SettingsIcon],
     ],
   },
 ];
+const pages = [...groups, ...toolGroups].flatMap((group) => group.items);
+const primaryPages = new Set(
+  groups.flatMap((group) => group.items.map(([key]) => key)),
+);
+const descriptions: Record<string, string> = {
+  overview: "Check CI health, queued work, and available runner capacity.",
+  repositories: "Manage access and runner routing for GitHub repositories.",
+  runs: "See the status and results of GitHub Actions runs.",
+  jobs: "Find a job and see where it ran or why it is waiting.",
+  servers: "Connect workers, check their health, and manage capacity.",
+  scheduling: "See how queued jobs are assigned to workers.",
+  planning:
+    "Compare scheduling scenarios, set latency targets, and review policy changes.",
+  profiles: "Configure the image and resources each runner profile uses.",
+  images: "See which runner images are verified on your workers.",
+  failures: "Find failing jobs and inspect the available diagnostics.",
+};
 /** Status filters offered per list; values match the API's filter expression. */
 const filters: Record<string, string[]> = {
   repositories: [
@@ -215,27 +247,9 @@ function Login({ onLogin }: { onLogin: () => void }) {
           Self-Hosted CI
         </div>
         <div>
-          <h1>
-            Your infrastructure.
-            <br />
-            One control plane.
-          </h1>
-          <p>
-            Run private GitHub Actions workloads on servers you own, and see
-            every job, runner and decision in one place.
-          </p>
+          <h1>Self-hosted GitHub Actions</h1>
+          <p>Manage your repositories, workflow runs, and workers.</p>
         </div>
-        <ul>
-          <li>
-            <Box size={17} /> A fresh, single-use runner for every job
-          </li>
-          <li>
-            <Server size={17} /> Workers connect outbound, with no open ports
-          </li>
-          <li>
-            <Shield size={17} /> Trusted repositories only, with an audit trail
-          </li>
-        </ul>
       </section>
       <div className="login-panel">
         {challenge ? (
@@ -591,12 +605,7 @@ function detail(section: string, r: any) {
 function RowActions({ section, row }: { section: string; row: any }) {
   if (section === "repositories") return <RepositoryActions row={row} />;
   if (section === "servers")
-    return (
-      <div className="actions">
-        <Link href={`/servers/${row.id}`}>Details</Link>
-        <ServerActions server={row} compact />
-      </div>
-    );
+    return <Link href={`/servers/${row.id}`}>Manage server</Link>;
   if (section === "workflows") return <WorkflowActions row={row} />;
   if (section === "runs") return <RunActions row={row} />;
   if (section === "jobs") return <Link href={`/jobs/${row.id}`}>Details</Link>;
@@ -683,11 +692,13 @@ function Table({
       },
       {
         id: "actions",
-        header: "Operations",
+        header: "Actions",
         enableSorting: false,
         cell: ({ row }) => <RowActions section={section} row={row.original} />,
       },
     ];
+    if (["activity", "audit", "logs"].includes(section))
+      return base.slice(0, -1);
     if (!selectable) return base;
     return [
       {
@@ -823,7 +834,7 @@ function List({ section }: { section: string }) {
           <Search size={17} />
           <input
             aria-label="Search all records"
-            placeholder="Search all records…"
+            placeholder={`Search ${pages.find(([key]) => key === section)?.[1].toLowerCase() ?? "records"}…`}
             value={input}
             onChange={(e) => setInput(e.target.value)}
           />
@@ -839,10 +850,19 @@ function List({ section }: { section: string }) {
                 setPage(0);
               }}
             >
-              <option value="">All states</option>
+              <option value="">
+                {["profiles", "images"].includes(section)
+                  ? "All architectures"
+                  : "All states"}
+              </option>
               {filters[section]!.map((f) => (
                 <option key={f} value={f}>
-                  {f.replaceAll("_", " ").replaceAll("-", " ")}
+                  {f.startsWith("visibility:")
+                    ? `${f.slice(11).replace(/^./, (letter) => letter.toUpperCase())} visibility`
+                    : f
+                        .replaceAll("_", " ")
+                        .replaceAll("-", " ")
+                        .replace(/^./, (letter) => letter.toUpperCase())}
                 </option>
               ))}
             </select>
@@ -859,6 +879,7 @@ function List({ section }: { section: string }) {
           )}
           {section === "profiles" && (
             <Editor
+              primary
               title="Add approved profile"
               label="Add profile"
               initial={{
@@ -894,7 +915,7 @@ function List({ section }: { section: string }) {
             </button>
           )}
           <button aria-label="Refresh records" onClick={() => q.refetch()}>
-            <RefreshCw size={16} />
+            <RefreshCw size={16} aria-hidden /> Refresh
           </button>
         </div>
       </div>
@@ -961,11 +982,15 @@ function Content({ section, id }: { section: string; id?: string }) {
       return <Overview />;
     case "planning":
       return (
-        <>
-          <Planning />
-          <ServiceTargets />
-          <SchedulerPolicy />
-        </>
+        <Tabs
+          label="Planning tools"
+          keepMounted
+          tabs={[
+            ["Replay and cost", <Planning key="replay" />],
+            ["Latency targets", <ServiceTargets key="targets" />],
+            ["Policy reviews", <SchedulerPolicy key="policy" />],
+          ]}
+        />
       );
     case "scheduling":
       return <Scheduling />;
@@ -1016,9 +1041,9 @@ function CommandPalette() {
   return (
     <Dialog.Root open={open} onOpenChange={setOpen}>
       <Dialog.Trigger asChild>
-        <button aria-label="Search platform">
+        <button aria-label="Search platform" title="Search pages and records">
           <Search size={16} />
-          Search <kbd>Ctrl K</kbd>
+          <span className="header-action-label">Search</span> <kbd>Ctrl K</kbd>
         </button>
       </Dialog.Trigger>
       <Dialog.Portal>
@@ -1037,8 +1062,10 @@ function CommandPalette() {
             placeholder="Repository, server, workflow…"
           />
           <nav className="palette-results" aria-label="Pages">
-            {groups
-              .flatMap((g) => g.items)
+            {(input.trim()
+              ? pages
+              : pages.filter(([key]) => primaryPages.has(key))
+            )
               .filter((i) => i[1].toLowerCase().includes(input.toLowerCase()))
               .map((i) => (
                 <Dialog.Close asChild key={i[0]}>
@@ -1078,8 +1105,9 @@ function Notifications() {
   return (
     <Dialog.Root open={open} onOpenChange={setOpen}>
       <Dialog.Trigger asChild>
-        <button aria-label="Notifications">
-          <Bell size={16} />{" "}
+        <button aria-label="Notifications" title="Notifications">
+          <Bell size={16} />
+          <span className="header-action-label">Alerts</span>
           {unread > 0 && <span className="badge">{unread}</span>}
         </button>
       </Dialog.Trigger>
@@ -1117,11 +1145,63 @@ function Notifications() {
     </Dialog.Root>
   );
 }
+function NavigationLinks({
+  groups,
+  section,
+  onNavigate,
+}: {
+  groups: NavigationGroup[];
+  section: string;
+  onNavigate: () => void;
+}) {
+  return groups.map((group) => (
+    <div className="nav-group" key={group.label}>
+      {group.label !== "Workspace" && <p>{group.label}</p>}
+      {group.items.map(([key, label, Icon]) => (
+        <Link
+          key={key}
+          href={"/" + key}
+          aria-current={section === key ? "page" : undefined}
+          className={section === key ? "selected" : ""}
+          onClick={onNavigate}
+        >
+          <Icon size={17} aria-hidden />
+          {label}
+        </Link>
+      ))}
+    </div>
+  ));
+}
 function Shell({ section, id }: { section: string; id?: string }) {
   const [session, setSession] = useState<any | null | false>(null),
     [menu, setMenu] = useState(false),
+    [toolsOverride, setToolsOverride] = useState<{
+      section: string;
+      open: boolean;
+    }>(),
     [dark, setDark] = useState<boolean | null>(null),
     [live, setLive] = useState(false);
+  const menuButton = useRef<HTMLButtonElement>(null);
+  const toolsOpen =
+    toolsOverride?.section === section
+      ? toolsOverride.open
+      : !primaryPages.has(section);
+  const closeMenu = () => setMenu(false);
+  useEffect(() => {
+    if (!menu) return;
+    document
+      .querySelector<HTMLElement>(
+        "#sidebar [aria-current=page], #sidebar .brand",
+      )
+      ?.focus();
+    const handleEscape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+      setMenu(false);
+      menuButton.current?.focus();
+    };
+    window.addEventListener("keydown", handleEscape);
+    return () => window.removeEventListener("keydown", handleEscape);
+  }, [menu]);
   const client = useQueryClient();
   useEffect(() => {
     const expire = () => {
@@ -1191,8 +1271,7 @@ function Shell({ section, id }: { section: string; id?: string }) {
       events.close();
     };
   }, [session, client]);
-  const all = groups.flatMap((g) => g.items),
-    current = all.find((i) => i[0] === section);
+  const current = pages.find((i) => i[0] === section);
   if (session === null)
     return (
       <main className="session-check">
@@ -1224,52 +1303,55 @@ function Shell({ section, id }: { section: string; id?: string }) {
       <a className="skip" href="#content">
         Skip to content
       </a>
-      <aside className={menu ? "open" : ""}>
-        <Link href="/" className="brand">
+      {menu && <div className="nav-backdrop" aria-hidden onClick={closeMenu} />}
+      <aside className={menu ? "open" : ""} id="sidebar">
+        <Link href="/" className="brand" onClick={closeMenu}>
           <span className="brand-icon">
-            <Terminal size={22} />
+            <Terminal size={20} aria-hidden />
           </span>
           Self-Hosted CI
         </Link>
-        <div className="workspace">
-          Personal infrastructure <span>PRIVATE</span>
-        </div>
-        <nav aria-label="Main navigation">
-          {groups.map((g) => (
-            <div className="nav-group" key={g.label}>
-              <p>{g.label}</p>
-              {g.items.map(([key, label, Icon]) => (
-                <Link
-                  aria-current={section === key ? "page" : undefined}
-                  className={section === key ? "selected" : ""}
-                  onClick={() => setMenu(false)}
-                  key={key}
-                  href={"/" + key}
-                >
-                  <Icon size={17} />
-                  {label}
-                </Link>
-              ))}
-            </div>
-          ))}
+        <nav aria-label="Main navigation" className="main-navigation">
+          <NavigationLinks
+            groups={groups}
+            section={section}
+            onNavigate={closeMenu}
+          />
+          <button
+            type="button"
+            className="nav-disclosure"
+            aria-expanded={toolsOpen}
+            aria-controls="advanced-navigation"
+            onClick={() => setToolsOverride({ section, open: !toolsOpen })}
+          >
+            <Plus size={17} aria-hidden /> More tools{" "}
+            <ChevronDown size={16} aria-hidden />
+          </button>
+          <div id="advanced-navigation" hidden={!toolsOpen}>
+            <NavigationLinks
+              groups={toolGroups}
+              section={section}
+              onNavigate={closeMenu}
+            />
+          </div>
         </nav>
-        <div className="sidebar-foot">
-          <Shield size={16} /> Private control plane
-        </div>
       </aside>
       <div className="main">
         <header>
           <div className="actions">
             <button
+              ref={menuButton}
               className="mobile"
               aria-label="Toggle navigation"
+              aria-expanded={menu}
+              aria-controls="sidebar"
               onClick={() => setMenu(!menu)}
             >
               {menu ? <X /> : <Menu />}
             </button>
             <nav aria-label="Breadcrumb" className="breadcrumbs">
-              <Link href="/">Workspace</Link>
-              <span>/</span>
+              {id && <Link href="/">Home</Link>}
+              {id && <span aria-hidden>/</span>}
               {id ? (
                 <Link href={"/" + section}>{current?.[1]}</Link>
               ) : (
@@ -1295,11 +1377,16 @@ function Shell({ section, id }: { section: string; id?: string }) {
             />
             <CommandPalette />
             <Notifications />
-            <button aria-label="Toggle theme" onClick={() => setDark(!dark)}>
+            <button
+              aria-label="Toggle theme"
+              title={dark ? "Use light theme" : "Use dark theme"}
+              onClick={() => setDark(!dark)}
+            >
               {dark ? <Sun size={18} /> : <Moon size={18} />}
             </button>
             <button
               aria-label="Sign out"
+              title="Sign out"
               onClick={async () => {
                 await request("auth/logout", "POST", {});
                 client.clear();
@@ -1313,19 +1400,11 @@ function Shell({ section, id }: { section: string; id?: string }) {
         <main className="content" id="content">
           <div className="page-heading">
             <div>
-              <p className="eyebrow">SELF-HOSTED CI / CONTROL PLANE</p>
               <h1>{current?.[1] ?? "Page not found"}</h1>
-              <p className="muted">
-                {section === "overview"
-                  ? "Your repositories, runners and execution infrastructure at a glance."
-                  : "Manage " +
-                    (current?.[1].toLowerCase() ?? "infrastructure") +
-                    " across your CI platform."}
-              </p>
+              {!id && descriptions[section] && (
+                <p className="muted">{descriptions[section]}</p>
+              )}
             </div>
-            <span className="private-label">
-              <Shield size={15} /> Administrator
-            </span>
           </div>
           {current ? (
             <Content key={section + (id ?? "")} section={section} id={id} />
@@ -1333,10 +1412,6 @@ function Shell({ section, id }: { section: string; id?: string }) {
             <Link href="/">Return to overview</Link>
           )}
         </main>
-        <footer>
-          Self-Hosted CI{" "}
-          <span>PostgreSQL backed · Outbound worker protocol v1</span>
-        </footer>
       </div>
       <Reauthenticate method={session.method} twoStep={!!session.twoStep} />
     </div>

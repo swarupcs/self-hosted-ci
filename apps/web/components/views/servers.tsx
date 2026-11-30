@@ -352,13 +352,7 @@ const allowed: Record<string, string[]> = {
   maintenance: ["leave-maintenance", "decommission"],
   revoked: ["decommission"],
 };
-export function ServerActions({
-  server,
-  compact,
-}: {
-  server: any;
-  compact?: boolean;
-}) {
+function ServerActions({ server }: { server: any }) {
   const actions = lifecycle.filter(([key]) => {
     if (["revoked", "decommissioned"].includes(server.state))
       return key === "decommission" && server.state === "revoked";
@@ -368,13 +362,41 @@ export function ServerActions({
       return !!server.credential_expires_at;
     return allowed[server.state]?.includes(key);
   });
+  const common = new Set([
+    "pause",
+    "resume",
+    "drain",
+    "maintenance",
+    "leave-maintenance",
+  ]);
+  const actionButton = ([
+    key,
+    label,
+    detail,
+    danger,
+  ]: (typeof lifecycle)[number]) => (
+    <Confirm
+      key={key}
+      label={label}
+      detail={detail}
+      danger={danger}
+      confirmText={
+        key === "decommission" || key === "revoke" ? server.name : undefined
+      }
+      run={() =>
+        request(`servers/${server.id}/action`, "POST", { action: key })
+      }
+    />
+  );
+  const more = actions.filter(([key]) => !common.has(key));
   return (
-    <div className="actions">
-      {server.state !== "active" &&
-        !["revoked", "decommissioned"].includes(server.state) &&
-        server.credential_expires_at && <SwitchDialog server={server} />}
-      {!compact && (
+    <>
+      <div className="actions">
+        {server.state !== "active" &&
+          !["revoked", "decommissioned"].includes(server.state) &&
+          server.credential_expires_at && <SwitchDialog server={server} />}
         <Editor
+          label="Edit server"
           title="Server configuration"
           initial={{
             name: server.name,
@@ -384,26 +406,19 @@ export function ServerActions({
           }}
           submit={(v) => request(`servers/${server.id}`, "PATCH", v)}
         />
+        {actions.filter(([key]) => common.has(key)).map(actionButton)}
+        {!server.credential_expires_at &&
+          !["revoked", "decommissioned"].includes(server.state) && (
+            <RenewEnrollment server={server} />
+          )}
+      </div>
+      {!!more.length && (
+        <details className="secondary-actions">
+          <summary>More server actions</summary>
+          <div className="actions">{more.map(actionButton)}</div>
+        </details>
       )}
-      {actions.map(([key, label, detail, danger]) => (
-        <Confirm
-          key={key}
-          label={label}
-          detail={detail}
-          danger={danger}
-          confirmText={
-            key === "decommission" || key === "revoke" ? server.name : undefined
-          }
-          run={() =>
-            request(`servers/${server.id}/action`, "POST", { action: key })
-          }
-        />
-      ))}
-      {!server.credential_expires_at &&
-        !["revoked", "decommissioned"].includes(server.state) && (
-          <RenewEnrollment server={server} />
-        )}
-    </div>
+    </>
   );
 }
 function RenewEnrollment({ server }: { server: any }) {
@@ -475,6 +490,7 @@ export function AddServer() {
     <>
       <Editor
         title="Add server"
+        primary
         label="Add server"
         description="Shared mode reserves capacity for production workloads on the same host. Dedicated mode is for CI-only servers."
         initial={{ name: "", mode: "shared", provider: null, priority: 100 }}

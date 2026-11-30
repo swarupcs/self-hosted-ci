@@ -87,8 +87,16 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
     await page.getByRole("button", { name: "Toggle theme" }).click();
     await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
     await page.setViewportSize({ width: 390, height: 844 });
-    await page.getByRole("button", { name: "Toggle navigation" }).click();
+    const mobileMenu = page.getByRole("button", { name: "Toggle navigation" });
+    await mobileMenu.click();
+    const more = page.getByRole("button", { name: "More tools" });
+    await expect(more).toHaveAttribute("aria-expanded", "false");
+    await expect(
+      page.getByRole("link", { name: "Security", exact: true }),
+    ).toBeHidden();
+    await more.click();
     await page.getByRole("link", { name: "Security", exact: true }).click();
+    await expect(mobileMenu).toHaveAttribute("aria-expanded", "false");
     await expect(
       page.getByRole("heading", { name: "Security", exact: true }),
     ).toBeVisible();
@@ -108,37 +116,39 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
     await page.getByRole("button", { name: "Sign in", exact: true }).click();
     await page.getByRole("link", { name: "Planning", exact: true }).click();
 
+    const replayTab = page.getByRole("tab", { name: "Replay and cost" });
+    const targetsTab = page.getByRole("tab", { name: "Latency targets" });
+    const policiesTab = page.getByRole("tab", { name: "Policy reviews" });
     await page.getByRole("button", { name: "Run replay" }).click();
     const dialog = page.getByRole("dialog");
     await dialog.getByLabel("Maximum concurrency").fill("7");
-    await dialog.getByLabel("Hourly rates").fill("{}");
-    await dialog.getByRole("button", { name: "Save changes" }).click();
-    await expect(
-      page.getByRole("table", { name: "Replay comparison" }),
-    ).toBeVisible();
+    await dialog.getByRole("button", { name: "Run replay" }).click();
+    const comparison = page.getByRole("table", { name: "Replay comparison" });
+    await expect(comparison).toBeVisible();
 
-    await page.getByRole("button", { name: "Edit", exact: true }).click();
-    await dialog.getByLabel("Targets").fill(
-      JSON.stringify([
-        {
-          id: "browser-test-target",
-          repositoryId: null,
-          profile: null,
-          queueSeconds: 90,
-          provisionSeconds: 60,
-          windowMinutes: 30,
-          minSamples: 5,
-        },
-      ]),
-    );
+    await replayTab.focus();
+    await replayTab.press("ArrowRight");
+    await expect(targetsTab).toBeFocused();
+    await expect(targetsTab).toHaveAttribute("aria-selected", "true");
+    await expect(comparison).toBeHidden();
+    await page.getByRole("button", { name: "Add target" }).click();
+    await dialog.getByLabel("Target name").fill("browser-test-target");
+    await dialog.getByLabel("Queue wait limit (seconds)").fill("90");
+    await dialog.getByLabel("Provisioning limit (seconds)").fill("60");
+    await dialog.getByLabel("Window (minutes)").fill("30");
+    await dialog.getByLabel("Minimum jobs per window").fill("5");
     await dialog.getByRole("button", { name: "Save changes" }).click();
     await expect(
       page.getByText("browser-test-target", { exact: true }),
     ).toBeVisible();
 
+    await replayTab.click();
+    await expect(comparison).toBeVisible();
+    await replayTab.press("End");
+    await expect(policiesTab).toBeFocused();
     await page.getByRole("button", { name: "Preview change" }).click();
-    await dialog.getByLabel("Change", { exact: true }).fill('{"maximum":7}');
-    await dialog.getByRole("button", { name: "Save changes" }).click();
+    await dialog.getByLabel("Maximum concurrent runners").fill("7");
+    await dialog.getByRole("button", { name: "Preview changes" }).click();
     await page.getByRole("button", { name: "Request review" }).click();
     await dialog.getByLabel("Reason").fill("Review the browser test policy");
     const proposal = page.waitForResponse(
@@ -360,7 +370,10 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
     await expect(page.getByRole("dialog")).toContainText(
       "let running jobs finish",
     );
-    await page.getByRole("button", { name: "Confirm" }).click();
+    await page
+      .getByRole("dialog")
+      .getByRole("button", { name: "Drain", exact: true })
+      .click();
     await expect(page.getByText("Request accepted")).toBeVisible();
     await expect(page.getByText("draining").first()).toBeVisible();
     // Sensitive operations require recent authentication and retry after confirmation.
@@ -371,7 +384,10 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
     await expect(page.getByText("Lifecycle")).toBeVisible();
     await expect(page.getByText("reserved", { exact: true })).toBeVisible();
     await page.getByRole("button", { name: "Terminate" }).click();
-    await page.getByRole("button", { name: "Confirm" }).click();
+    await page
+      .getByRole("dialog")
+      .getByRole("button", { name: "Terminate", exact: true })
+      .click();
     await expect(
       page.getByRole("heading", { name: "Confirm your identity" }),
     ).toBeVisible();
@@ -455,6 +471,8 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
       (document.querySelector("aside") as any).kept = true;
     });
     for (const name of ["Servers", "Audit logs", "Repositories"]) {
+      if (name === "Audit logs")
+        await sidebar.getByRole("button", { name: "More tools" }).click();
       await sidebar.getByRole("link", { name, exact: true }).click();
       await expect(
         page.getByRole("heading", { name, exact: true }),
@@ -620,6 +638,7 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
       .getByLabel("Password", { exact: true })
       .fill("browser-test-password-only");
     await page.getByRole("button", { name: "Sign in", exact: true }).click();
+    await page.getByRole("tab", { name: "Repositories" }).click();
     await page.getByRole("button", { name: "Edit repository policy" }).click();
     await page
       .getByRole("combobox", { name: /^Visibility policy/i })
@@ -637,7 +656,10 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
       page.getByText("public-example", { exact: true }),
     ).toBeVisible();
     await page.getByRole("button", { name: "Apply repository policy" }).click();
-    await page.getByRole("button", { name: "Confirm", exact: true }).click();
+    await page
+      .getByRole("dialog")
+      .getByRole("button", { name: "Apply repository policy", exact: true })
+      .click();
     await expect(
       page.getByRole("heading", { name: "Policy preview" }),
     ).toHaveCount(0);

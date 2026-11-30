@@ -8,6 +8,7 @@ import {
   Failure,
   KeyValues,
   Loading,
+  Tabs,
   timeAgo,
 } from "../ui";
 import { RepositoryPolicySettings } from "./repository-policy";
@@ -41,107 +42,148 @@ export function Settings() {
     logDays: 7,
   };
   return (
-    <>
-      <RepositoryPolicySettings />
-      <article className="panel">
-        <h2>Notifications</h2>
-        <p className="muted">
-          Selected events appear in the in-app activity list. Delivery to an
-          external HTTPS webhook is configured only through backend secrets
-          (NOTIFICATION_WEBHOOK_URL and NOTIFICATION_WEBHOOK_SECRET).
-        </p>
-        {prefs.data && (
-          <Editor
-            title="Notification preferences"
-            label="Notification preferences"
-            initial={prefs.data}
-            options={{
-              events: [
-                "runner.failed",
-                "server.switch.completed",
-                "server.switch.failed",
-                "server.switch.blocked",
-                "server.switch.forced",
-                "backup.completed",
-                "agent.enrolled",
-                "server.revoke",
-                "auth.login.failed",
-                "repository.trusted",
-                "scheduling.updated",
-                "service-target.breached",
-                "service-target.recovered",
-              ].map((v) => ({ value: v, label: v })),
-            }}
-            submit={(v) => request("notification-preferences", "PATCH", v)}
-          />
-        )}
-      </article>
-      <article className="panel">
-        <h2>Retention</h2>
-        <KeyValues
-          entries={Object.entries(retention).map(([k, v]) => [k, String(v)])}
-        />
-        <Editor
-          title="Retention"
-          label="Edit retention"
-          initial={retention}
-          description="Raw telemetry is aggregated hourly before it is removed."
-          submit={(v) => request("settings/retention", "PATCH", v)}
-        />
-      </article>
-      <TwoStep />
-      <article className="panel">
-        <h2>Sessions</h2>
-        <ul className="list">
-          {sessions.data?.items?.map((s: any) => (
-            <li key={s.id}>
-              <code>{s.id}</code> <Badge value={s.method} tone="neutral" />{" "}
-              {s.current && <Badge value="this browser" tone="trusted" />}{" "}
-              <span className="muted">
-                signed in {timeAgo(s.authenticated_at)} · expires{" "}
-                {new Date(s.expires_at).toLocaleString()}
-              </span>
-            </li>
-          ))}
-        </ul>
-        <Confirm
-          label="Revoke all sessions"
-          detail="This signs out every administrator session, including this browser. Requires recent authentication."
-          run={() => request("auth/revoke-sessions", "POST", {})}
-        />
-      </article>
-      <article className="panel">
-        <h2>Control plane</h2>
-        <KeyValues
-          entries={[
-            [
-              "Policy signing key",
-              management.data?.policyPublicKey
-                ? "Configured"
-                : "Not configured",
-            ],
-            [
-              "Backups",
-              management.data?.backups ? "Configured" : "Not configured",
-            ],
-            [
-              "Restore validation",
-              management.data?.restoreValidation
-                ? "Configured"
-                : "Not configured",
-            ],
-            [
-              "Agent credential rotation",
-              `Automatic every ${management.data?.automaticRotationDays ?? 30} days`,
-            ],
-          ]}
-        />
-        <p className="muted">
-          Database credentials, the GitHub App key and encryption keys are
-          configured through protected backend secrets and are never shown here.
-        </p>
-      </article>
-    </>
+    <Tabs
+      label="Settings sections"
+      tabs={[
+        [
+          "Account & sessions",
+          <>
+            <TwoStep />
+            <article className="panel">
+              <h2>Sessions</h2>
+              <ul className="list">
+                {sessions.data?.items?.map((s: any) => (
+                  <li key={s.id}>
+                    <code>{s.id}</code>{" "}
+                    <Badge value={s.method} tone="neutral" />{" "}
+                    {s.current && <Badge value="this browser" tone="trusted" />}{" "}
+                    <span className="muted">
+                      signed in {timeAgo(s.authenticated_at)} · expires{" "}
+                      {new Date(s.expires_at).toLocaleString()}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+              <Confirm
+                label="Revoke all sessions"
+                detail="This signs out every administrator session, including this browser. Requires recent authentication."
+                run={() => request("auth/revoke-sessions", "POST", {})}
+              />
+            </article>
+          </>,
+        ],
+        ["Repositories", <RepositoryPolicySettings />],
+        [
+          "Notifications",
+          <article className="panel">
+            <h2>Notifications</h2>
+            <p className="muted">
+              Choose which events appear in your alerts. Configure an HTTPS
+              webhook in the backend to also send those alerts outside the app.
+            </p>
+            {prefs.data && (
+              <Editor
+                title="Notification preferences"
+                label="Notification preferences"
+                initial={prefs.data}
+                options={{
+                  events: [
+                    "runner.failed",
+                    "server.switch.completed",
+                    "server.switch.failed",
+                    "server.switch.blocked",
+                    "server.switch.forced",
+                    "backup.completed",
+                    "agent.enrolled",
+                    "server.revoke",
+                    "auth.login.failed",
+                    "repository.trusted",
+                    "scheduling.updated",
+                    "service-target.breached",
+                    "service-target.recovered",
+                  ].map((v) => ({
+                    value: v,
+                    label:
+                      (
+                        {
+                          "runner.failed": "Runner failed",
+                          "server.switch.completed": "Server switch completed",
+                          "server.switch.failed": "Server switch failed",
+                          "server.switch.blocked": "Server switch blocked",
+                          "server.switch.forced": "Server switch forced",
+                          "backup.completed": "Backup completed",
+                          "agent.enrolled": "Worker enrolled",
+                          "server.revoke": "Server access revoked",
+                          "auth.login.failed": "Sign-in failed",
+                          "repository.trusted": "Repository trusted",
+                          "scheduling.updated": "Scheduler settings changed",
+                          "service-target.breached": "Latency target breached",
+                          "service-target.recovered":
+                            "Latency target recovered",
+                        } as Record<string, string>
+                      )[v] ?? v,
+                  })),
+                }}
+                submit={(v) => request("notification-preferences", "PATCH", v)}
+              />
+            )}
+          </article>,
+        ],
+        [
+          "Data & system",
+          <>
+            <article className="panel">
+              <h2>Retention</h2>
+              <KeyValues
+                entries={Object.entries(retention).map(([k, v]) => [
+                  k,
+                  String(v),
+                ])}
+              />
+              <Editor
+                title="Retention"
+                label="Edit retention"
+                initial={retention}
+                description="Raw telemetry is aggregated hourly before it is removed."
+                submit={(v) => request("settings/retention", "PATCH", v)}
+              />
+            </article>
+            <article className="panel">
+              <h2>Control plane</h2>
+              <KeyValues
+                entries={[
+                  [
+                    "Policy signing key",
+                    management.data?.policyPublicKey
+                      ? "Configured"
+                      : "Not configured",
+                  ],
+                  [
+                    "Backups",
+                    management.data?.backups ? "Configured" : "Not configured",
+                  ],
+                  [
+                    "Restore validation",
+                    management.data?.restoreValidation
+                      ? "Configured"
+                      : "Not configured",
+                  ],
+                  [
+                    "Agent credential rotation",
+                    `Automatic every ${management.data?.automaticRotationDays ?? 30} days`,
+                  ],
+                ]}
+              />
+              <p className="muted">
+                Database credentials, the GitHub App key and encryption keys are
+                configured through protected backend secrets and are never shown
+                here.
+              </p>
+            </article>
+          </>,
+        ],
+      ]}
+    />
   );
 }
 export function Backups() {

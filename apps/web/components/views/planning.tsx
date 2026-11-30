@@ -36,85 +36,104 @@ const number = (n: number | null) =>
 export function Planning() {
   const [report, setReport] = useState<Report>();
   const serverOptions = useServerOptions();
-  const options = (entries: string[]) =>
-    entries.map((value) => ({ value, label: value || "Keep current" }));
+  const workers = serverOptions.serverId ?? [];
+  const rateFields = Object.fromEntries(
+    workers.map(({ value }) => [value, null]),
+  );
   return (
     <section className="panel">
-      <h2>Scheduler and cost planning</h2>
-      <p>
-        Replay up to 500 completed self-hosted jobs from the last seven days
-        against today’s worker inventory. Scenario workers inherit the selected
-        worker’s verified images and runtime requirements.
-      </p>
-      <Editor
-        title="Compare scheduling scenario"
-        label="Run replay"
-        initial={{
-          mode: "",
-          strategy: "",
-          maximum: null,
-          worker: null,
-          cpu: null,
-          memoryMb: null,
-          slots: null,
-          extraWorker: false,
-          dedicatedProfile: null,
-          hourlyRates: {},
-        }}
-        jsonFields={["hourlyRates"]}
-        options={{
-          ...serverOptions,
-          worker: serverOptions.serverId ?? [],
-          mode: options(["", "single", "automatic", "repository"]),
-          strategy: options(["", "priority", "least-loaded", "headroom"]),
-        }}
-        description="Enter hourly rates as a JSON object keyed by worker ID in one currency. To model a new dedicated worker, select a template worker, enable the additional worker and enter its profile name. Use automatic mode when comparing a larger fleet."
-        submit={async (values) => {
-          const {
+      <div className="section-intro">
+        <div>
+          <h2>Compare scheduling scenarios</h2>
+          <p>
+            Replay up to 500 completed jobs from the last seven days using
+            today's workers.
+          </p>
+        </div>
+        <Editor
+          title="Compare scheduling scenarios"
+          label="Run replay"
+          submitLabel="Run replay"
+          primary
+          initial={{
+            mode: "",
+            strategy: "",
+            maximum: null,
+            capacity: {
+              worker: null,
+              cpu: null,
+              memoryMb: null,
+              slots: null,
+              extraWorker: false,
+              dedicatedProfile: null,
+            },
+            ...(workers.length ? { hourlyRates: rateFields } : {}),
+          }}
+          optionalGroups={["capacity", "hourlyRates"]}
+          numberFields={[
+            "maximum",
+            "cpu",
+            "memoryMb",
+            "slots",
+            ...workers.map(({ value }) => value),
+          ]}
+          fieldLabels={{
+            mode: "Scheduling mode",
+            strategy: "Placement strategy",
+            capacity: "Optional worker changes",
+            worker: "Worker to model",
+            cpu: "CPU cores",
+            slots: "Runner slots",
+            extraWorker: "Model an additional worker",
+            dedicatedProfile: "Profile for the additional worker",
+            hourlyRates: "Optional hourly rates",
+            ...Object.fromEntries(
+              workers.map(({ value, label }) => [value, label]),
+            ),
+          }}
+          options={{
+            worker: [{ value: "", label: "Keep current workers" }, ...workers],
+            dedicatedProfile: [
+              { value: "", label: "Any compatible profile" },
+              ...(serverOptions.profile ?? []),
+            ],
+            mode: [
+              { value: "", label: "Keep current mode" },
+              { value: "single", label: "Single active server" },
+              { value: "automatic", label: "Automatic placement" },
+              { value: "repository", label: "Repository assignments" },
+            ],
+            strategy: [
+              { value: "", label: "Keep current strategy" },
+              { value: "priority", label: "Worker priority" },
+              { value: "least-loaded", label: "Least loaded" },
+              { value: "headroom", label: "Most available capacity" },
+            ],
+          }}
+          description="Leave fields blank to keep current settings. Enter hourly rates in one currency. Additional workers inherit the selected worker’s verified images."
+          submit={async ({
             mode,
             strategy,
             maximum,
-            cpu,
-            memoryMb,
-            slots,
-            worker,
-            dedicatedProfile,
-            ...scenario
-          } = values;
-          const parseNumber = (value: unknown, label: string) => {
-            if (value === null || value === "") return null;
-            const number = Number(value);
-            if (!Number.isFinite(number))
-              throw new Error(`${label} must be a number`);
-            return number;
-          };
-          setReport(
-            await request("planning/replay", "POST", {
-              ...scenario,
-              mode: mode || undefined,
-              strategy: strategy || undefined,
-              maximum: parseNumber(maximum, "Maximum concurrency") ?? undefined,
-              cpu: parseNumber(cpu, "CPU"),
-              memoryMb: parseNumber(memoryMb, "Memory"),
-              slots: parseNumber(slots, "Slots"),
-              worker: worker || null,
-              dedicatedProfile: dedicatedProfile || null,
-            }),
-          );
-        }}
-      />
-      {!!serverOptions.serverId?.length && (
-        <details>
-          <summary>Worker IDs for hourly rates</summary>
-          <ul className="list">
-            {serverOptions.serverId.map(({ value, label }) => (
-              <li key={value}>
-                {label} · <code>{value}</code>
-              </li>
-            ))}
-          </ul>
-        </details>
-      )}
+            capacity,
+            hourlyRates = {},
+          }) => {
+            setReport(
+              await request("planning/replay", "POST", {
+                ...capacity,
+                mode: mode || undefined,
+                strategy: strategy || undefined,
+                maximum: maximum ?? undefined,
+                hourlyRates: Object.fromEntries(
+                  Object.entries(hourlyRates).filter(
+                    ([, rate]) => rate !== null,
+                  ),
+                ),
+              }),
+            );
+          }}
+        />
+      </div>
       {report && (
         <>
           <p>
