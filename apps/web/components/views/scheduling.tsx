@@ -2,12 +2,15 @@
 import Link from "next/link";
 import { useQuery } from "@tanstack/react-query";
 import { request } from "../../lib/api";
+import { updateViewParams, useViewParams } from "../../lib/view-params";
+import { JobWaiting } from "../job-waiting";
 import {
   Badge,
   Editor,
   Empty,
   Failure,
   Loading,
+  MoreActions,
   Stat,
   Tabs,
   timeAgo,
@@ -24,11 +27,20 @@ export function Scheduling() {
     refetchInterval: 10000,
   });
   const options = useServerOptions();
+  const queueParam = useViewParams().get("queue");
+  const queue =
+    queueParam === "blocked" || queueParam === "waiting" ? queueParam : "";
   if (q.isLoading) return <Loading />;
   if (q.error && !q.data)
     return <Failure error={q.error} retry={() => q.refetch()} />;
   const d = q.data,
     s = d.settings;
+  const queued =
+    queue === "blocked"
+      ? d.unschedulable
+      : queue === "waiting"
+        ? d.waiting
+        : [...d.unschedulable, ...d.waiting];
   const active = d.capacity.find((c: any) => c.id === s.activeServerId);
   return (
     <>
@@ -45,57 +57,124 @@ export function Scheduling() {
         <Stat label="Reserved runners" hint={`Global maximum ${s.maximum}`}>
           {d.globalReserved}
         </Stat>
-        <Stat label="Waiting / unschedulable">
-          {d.waiting.length} / {d.unschedulable.length}
+        <Stat
+          label="Blocked jobs"
+          hint={`${d.waiting.length} other jobs in the queue`}
+        >
+          {d.unschedulable.length}
         </Stat>
       </div>
       <Tabs
         label="Scheduling sections"
         tabs={[
           [
-            "Queue",
+            "Job queue",
             <>
-              {" "}
               <article className="panel">
-                <h2>Why jobs are waiting</h2>
-                {d.waiting.length || d.unschedulable.length ? (
-                  <ul className="list">
-                    {[...d.unschedulable, ...d.waiting].map((w: any) => (
-                      <li key={w.job_id}>
-                        <Link href={`/jobs/${w.job_id}`}>
-                          {w.repository} · {w.job_name ?? w.job_id}
-                        </Link>{" "}
-                        {w.unschedulable && (
-                          <Badge value="unschedulable" tone="revoked" />
-                        )}{" "}
-                        <Badge value={w.priority} /> <span>{w.reason}</span>{" "}
-                        <span className="muted">
-                          Priority score {w.priority_score} ·{" "}
-                          {w.waiting_minutes} min waiting
-                        </span>{" "}
-                        <Editor
-                          title="Override queued job priority"
-                          label="Change priority"
-                          initial={{ priority: w.priority }}
-                          submit={(input) =>
-                            request(`jobs/${w.job_id}/priority`, "PATCH", {
-                              priority:
-                                input.priority === "inherit"
-                                  ? null
-                                  : input.priority,
-                            })
-                          }
+                <div className="section-intro">
+                  <div>
+                    <h2>Why jobs are waiting</h2>
+                    <p>See what each job needs before it can start.</p>
+                  </div>
+                  <label className="queue-filter">
+                    Show jobs
+                    <select
+                      value={queue}
+                      onChange={(event) =>
+                        updateViewParams({ queue: event.target.value })
+                      }
+                    >
+                      <option value="">All queued jobs</option>
+                      <option value="blocked">Blocked jobs</option>
+                      <option value="waiting">Other waiting jobs</option>
+                    </select>
+                  </label>
+                </div>
+                {queued.length ? (
+                  <ul className="list attention-list">
+                    {queued.map((job: any) => (
+                      <li key={job.job_id}>
+                        <div className="section-intro">
+                          <div>
+                            <Link href={`/jobs/${job.job_id}`}>
+                              <strong>
+                                {job.repository} · {job.job_name ?? job.job_id}
+                              </strong>
+                            </Link>{" "}
+                            <Badge
+                              value={job.unschedulable ? "Blocked" : "Waiting"}
+                            />{" "}
+                            <span className="muted">
+                              {job.waiting_minutes} min waiting
+                            </span>
+                          </div>
+                          <MoreActions>
+                            <Editor
+                              title="Change job priority"
+                              label="Change priority"
+                              initial={{ priority: job.priority }}
+                              options={{
+                                priority: [
+                                  "inherit",
+                                  "low",
+                                  "normal",
+                                  "high",
+                                  "critical",
+                                ].map((value) => ({
+                                  value,
+                                  label:
+                                    value === "inherit"
+                                      ? "Use repository priority"
+                                      : value[0]!.toUpperCase() +
+                                        value.slice(1),
+                                })),
+                              }}
+                              submit={(input) =>
+                                request(
+                                  `jobs/${job.job_id}/priority`,
+                                  "PATCH",
+                                  {
+                                    priority:
+                                      input.priority === "inherit"
+                                        ? null
+                                        : input.priority,
+                                  },
+                                )
+                              }
+                            />
+                          </MoreActions>
+                        </div>
+                        <JobWaiting
+                          reason={job.reason}
+                          repositoryId={job.repo_id}
                         />
-                        <span className="muted">{timeAgo(w.updated_at)}</span>
+                        <details>
+                          <summary>Advanced</summary>
+                          <p>{job.reason}</p>
+                          <p>
+                            Priority {job.priority} · score {job.priority_score}{" "}
+                            · checked {timeAgo(job.updated_at)}
+                          </p>
+                        </details>
                       </li>
                     ))}
                   </ul>
                 ) : (
-                  <p className="muted">No queued jobs are waiting.</p>
+                  <Empty
+                    title={
+                      queue === "blocked"
+                        ? "No blocked jobs"
+                        : "No waiting jobs"
+                    }
+                  >
+                    {queue
+                      ? "Choose All queued jobs to see the rest of the queue."
+                      : "Queued jobs with a scheduling decision will appear here."}
+                  </Empty>
                 )}
               </article>
-              <article className="panel">
-                <h2>Reservations</h2>
+              <details className="panel">
+                <summary>Runner reservations</summary>
                 {d.reservations.length ? (
                   <ul className="list">
                     {d.reservations.map((r: any) => (
@@ -113,11 +192,12 @@ export function Scheduling() {
                 ) : (
                   <p className="muted">No active reservations.</p>
                 )}
-              </article>
+              </details>
             </>,
+            "queue",
           ],
           [
-            "Capacity & policy",
+            "Capacity",
             <>
               {" "}
               <article className="panel">
@@ -127,6 +207,7 @@ export function Scheduling() {
                   preview a change or request approval.
                 </p>
                 <Editor
+                  primary
                   title="Scheduling policy"
                   label="Edit scheduler settings"
                   optionalGroups={["failover"]}
@@ -151,7 +232,7 @@ export function Scheduling() {
                   submit={(v) => request("scheduling", "PATCH", v)}
                 />
                 <details>
-                  <summary>Policy precedence</summary>
+                  <summary>Advanced scheduling rules</summary>
                   <ol>
                     {d.precedence.map((p: string) => (
                       <li key={p}>{p}</li>
@@ -246,9 +327,14 @@ export function Scheduling() {
             </>,
           ],
           [
-            "Worker operations",
+            "Worker upgrades",
             <article className="panel">
               <WorkerRollout />
+            </article>,
+          ],
+          [
+            "Server switches",
+            <article className="panel">
               <SwitchOperations />
             </article>,
           ],

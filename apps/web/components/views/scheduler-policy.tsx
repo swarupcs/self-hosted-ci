@@ -1,8 +1,10 @@
 "use client";
 
+import Link from "next/link";
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { request } from "../../lib/api";
+import { useViewParams } from "../../lib/view-params";
 import { Badge, Confirm, Editor, Empty, Loading } from "../ui";
 import { useServerOptions } from "./repositories";
 
@@ -62,17 +64,30 @@ type Preview = {
 export function SchedulerPolicy() {
   const [preview, setPreview] = useState<Preview>();
   const options = useServerOptions();
+  const proposalId = useViewParams().get("proposal");
+  const selected =
+    proposalId &&
+    /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(proposalId)
+      ? proposalId
+      : null;
   const query = useQuery({
-    queryKey: ["scheduler-policy-proposals"],
+    queryKey: ["scheduler-policy-proposals", selected],
     queryFn: () =>
       request<{
         enforced: boolean;
         user: string;
         current: Settings;
         proposals: Proposal[];
-      }>("planning/policies"),
+      }>(
+        selected
+          ? `planning/policies?proposal=${encodeURIComponent(selected)}`
+          : "planning/policies",
+      ),
     refetchInterval: 20_000,
   });
+  const proposals = query.data?.proposals.filter(
+    (proposal) => !selected || proposal.id === selected,
+  );
   return (
     <section className="panel">
       <div className="section-intro">
@@ -83,12 +98,12 @@ export function SchedulerPolicy() {
             rollbacks.
           </p>
         </div>
-        {query.data && (
+        {query.data && !selected && (
           <Editor
             title="Preview a scheduler policy"
             label="Preview change"
             submitLabel="Preview changes"
-            primary
+            primary={!preview}
             initial={{
               mode: query.data.current.mode,
               placementStrategy:
@@ -175,13 +190,26 @@ export function SchedulerPolicy() {
               />
             </>
           )}
-          {query.data.proposals.length === 0 && !preview && (
-            <Empty title="No policy proposals">
-              Preview a change to start a review.
+          {selected && (
+            <p>
+              <Link href="/planning?tab=policy-reviews">
+                All policy proposals
+              </Link>
+            </p>
+          )}
+          {proposals?.length === 0 && !preview && (
+            <Empty
+              title={
+                selected ? "Policy proposal not found" : "No policy proposals"
+              }
+            >
+              {selected
+                ? "Check the link or return to all policy proposals."
+                : "Preview a change to start a review."}
             </Empty>
           )}
           <ul className="list">
-            {query.data.proposals.map((proposal) => (
+            {proposals?.map((proposal) => (
               <li key={proposal.id}>
                 <strong>{proposal.reason}</strong>{" "}
                 <Badge
@@ -205,6 +233,7 @@ export function SchedulerPolicy() {
                     {proposal.proposer !== query.data?.user && (
                       <Confirm
                         label="Approve and apply"
+                        primary={!!selected}
                         detail="Apply the reviewed settings to the scheduler immediately."
                         run={() =>
                           request(

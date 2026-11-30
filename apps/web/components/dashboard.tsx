@@ -1,5 +1,5 @@
 "use client";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import {
@@ -53,6 +53,7 @@ import {
   Plus,
 } from "lucide-react";
 import { toast, Toaster } from "sonner";
+import { updateViewParams, useViewParams } from "../lib/view-params";
 import { api, ApiError, onReauthenticate, request, setCsrf } from "../lib/api";
 import {
   Badge,
@@ -65,6 +66,7 @@ import {
   keepOpen,
   timeAgo,
 } from "./ui";
+import { explainWait } from "./job-waiting";
 import { Overview } from "./views/overview";
 import { AddServer, ServerDetail } from "./views/servers";
 import {
@@ -545,7 +547,7 @@ function detail(section: string, r: any) {
           {r.server_name
             ? `on ${r.server_name}`
             : r.waiting_reason
-              ? `Waiting: ${r.waiting_reason}`
+              ? explainWait(r.waiting_reason).text
               : JSON.stringify(r.labels)}{" "}
           · {timeAgo(r.updated_at)}
         </span>
@@ -669,7 +671,7 @@ function Table({
   const [sorting, setSorting] = useState<SortingState>([]);
   // Column definitions must keep their identity across refreshes. New cell functions would
   // remount every cell, closing any dialog opened from a row. Changing values go through meta.
-  const selectable = !!onSelect;
+  const selectable = section === "repositories";
   const columns = useMemo<ColumnDef<any>[]>(() => {
     const base: ColumnDef<any>[] = [
       {
@@ -710,6 +712,7 @@ function Table({
             <input
               type="checkbox"
               aria-label="Select all on this page"
+              disabled={!m.onSelect}
               checked={
                 m.items.length > 0 &&
                 m.items.every((r) => m.selected?.has(String(r.id)))
@@ -730,6 +733,7 @@ function Table({
             <input
               type="checkbox"
               aria-label={"Select " + row.original.name}
+              disabled={!m.onSelect}
               checked={!!m.selected?.has(String(row.original.id))}
               onChange={(e) => {
                 const next = new Set(m.selected);
@@ -806,16 +810,33 @@ function Table({
   );
 }
 function List({ section }: { section: string }) {
-  const [page, setPage] = useState(0),
-    [input, setInput] = useState(""),
-    [query, setQuery] = useState(""),
-    [filter, setFilter] = useState(""),
-    [selected, setSelected] = useState<Set<string>>(new Set());
+  const params = useViewParams();
+  const rawPage = Number(params.get("page") ?? 0);
+  const page =
+    Number.isInteger(rawPage) && rawPage > 0 && rawPage <= 100000 ? rawPage : 0;
+  const input = (params.get("q") ?? "").slice(0, 100);
+  const activeFilter = params.get("filter") ?? "";
+  const filter = filters[section]?.includes(activeFilter) ? activeFilter : "";
+  const [query, setQuery] = useState(input);
+  const [searchField, setSearchField] = useState(input);
+  const [selection, setSelection] = useState<{
+    key: string;
+    ids: Set<string>;
+  }>();
+  const selectionKey = JSON.stringify([page, input, filter]);
+  if (selection && selection.key !== selectionKey) setSelection(undefined);
+  const selected =
+    selection?.key === selectionKey ? selection.ids : new Set<string>();
+  const setSelected = (ids: Set<string>) =>
+    setSelection({ key: selectionKey, ids });
   useEffect(() => {
-    const t = setTimeout(() => {
-      setQuery(input);
-      setPage(0);
-    }, 300);
+    setSearchField(
+      (new URLSearchParams(window.location.search).get("q") ?? "").slice(
+        0,
+        100,
+      ),
+    );
+    const t = setTimeout(() => setQuery(input), 300);
     return () => clearTimeout(t);
   }, [input]);
   const q = useQuery({
@@ -835,8 +856,12 @@ function List({ section }: { section: string }) {
           <input
             aria-label="Search all records"
             placeholder={`Search ${pages.find(([key]) => key === section)?.[1].toLowerCase() ?? "records"}…`}
-            value={input}
-            onChange={(e) => setInput(e.target.value)}
+            value={searchField}
+            maxLength={100}
+            onChange={(e) => {
+              setSearchField(e.target.value);
+              updateViewParams({ q: e.target.value, page: null }, true);
+            }}
           />
         </label>
         {filters[section] && (
@@ -845,10 +870,9 @@ function List({ section }: { section: string }) {
             <select
               aria-label="Filter by state"
               value={filter}
-              onChange={(e) => {
-                setFilter(e.target.value);
-                setPage(0);
-              }}
+              onChange={(e) =>
+                updateViewParams({ filter: e.target.value, page: null })
+              }
             >
               <option value="">
                 {["profiles", "images"].includes(section)
@@ -873,6 +897,7 @@ function List({ section }: { section: string }) {
           {section === "repositories" && (
             <Confirm
               label="Sync GitHub"
+              primary
               detail="Discover repositories and refresh workflow activity using the configured GitHub App."
               run={() => request("github/sync", "POST", {})}
             />
@@ -946,16 +971,27 @@ function List({ section }: { section: string }) {
             section={section}
             items={q.data.items ?? []}
             selected={section === "repositories" ? selected : undefined}
-            onSelect={section === "repositories" ? setSelected : undefined}
+            onSelect={
+              section === "repositories" &&
+              !q.isPlaceholderData &&
+              input === query
+                ? setSelected
+                : undefined
+            }
           />
           <div className="pagination">
-            <button disabled={page === 0} onClick={() => setPage((p) => p - 1)}>
+            <button
+              disabled={page === 0}
+              onClick={() =>
+                updateViewParams({ page: page > 1 ? String(page - 1) : null })
+              }
+            >
               Previous
             </button>
             <span>Page {page + 1}</span>
             <button
-              disabled={!q.data.hasMore}
-              onClick={() => setPage((p) => p + 1)}
+              disabled={!q.data.hasMore || page === 100000}
+              onClick={() => updateViewParams({ page: String(page + 1) })}
             >
               Next
             </button>
@@ -1407,7 +1443,9 @@ function Shell({ section, id }: { section: string; id?: string }) {
             </div>
           </div>
           {current ? (
-            <Content key={section + (id ?? "")} section={section} id={id} />
+            <Suspense fallback={<Loading />}>
+              <Content key={section + (id ?? "")} section={section} id={id} />
+            </Suspense>
           ) : (
             <Link href="/">Return to overview</Link>
           )}

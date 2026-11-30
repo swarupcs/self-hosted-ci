@@ -4,6 +4,7 @@ import * as Dialog from "@radix-ui/react-dialog";
 import { useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { Box } from "lucide-react";
+import { updateViewParams, useViewParams } from "../lib/view-params";
 import { Fields } from "./fields";
 
 /**
@@ -110,19 +111,26 @@ export function Tabs({
   label = "Sections",
   keepMounted = false,
 }: {
-  tabs: [string, ReactNode][];
+  tabs: [string, ReactNode, string?][];
   label?: string;
   keepMounted?: boolean;
 }) {
-  const [selected, setSelected] = useState(0);
-  const [visited, setVisited] = useState(() => new Set([0]));
+  const params = useViewParams();
+  const slugs = tabs.map(
+    ([name, , slug]) =>
+      slug ??
+      name
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "-")
+        .replace(/-$/, ""),
+  );
+  const selected = Math.max(0, slugs.indexOf(params.get("tab") ?? ""));
+  const [visited, setVisited] = useState(() => new Set([selected]));
+  if (keepMounted && !visited.has(selected))
+    setVisited(new Set([...visited, selected]));
   const id = useId();
   const activate = (index: number) => {
-    setSelected(index);
-    if (keepMounted)
-      setVisited((previous) =>
-        previous.has(index) ? previous : new Set([...previous, index]),
-      );
+    if (selected !== index) updateViewParams({ tab: slugs[index] ?? null });
   };
   return (
     <div className="tabs">
@@ -178,12 +186,14 @@ export function Confirm({
   run,
   danger,
   confirmText,
+  primary,
   children,
 }: {
   label: string;
   detail: string;
   run: () => Promise<unknown>;
   danger?: boolean;
+  primary?: boolean;
   /** When set, the administrator must type this exact text to confirm. */
   confirmText?: string;
   children?: ReactNode;
@@ -203,7 +213,9 @@ export function Confirm({
       }}
     >
       <Dialog.Trigger asChild>
-        <button className={danger ? "danger" : undefined}>{label}</button>
+        <button className={danger ? "danger" : primary ? "primary" : undefined}>
+          {label}
+        </button>
       </Dialog.Trigger>
       <Dialog.Portal>
         <Dialog.Overlay className="overlay" />
@@ -254,6 +266,14 @@ export function Confirm({
         </Dialog.Content>
       </Dialog.Portal>
     </Dialog.Root>
+  );
+}
+export function MoreActions({ children }: { children: ReactNode }) {
+  return (
+    <details className="more-actions">
+      <summary>More actions</summary>
+      <div className="actions">{children}</div>
+    </details>
   );
 }
 export type Options = Record<string, { value: string; label: string }[]>;

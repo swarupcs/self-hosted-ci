@@ -4,6 +4,7 @@ import { ArrowUpRight } from "lucide-react";
 import dynamic from "next/dynamic";
 import { useQuery } from "@tanstack/react-query";
 import { request } from "../../lib/api";
+import { explainWait } from "../job-waiting";
 import { Badge, Failure, Loading, Stat, timeAgo, value } from "../ui";
 
 const Chart = dynamic(() => import("../chart"), {
@@ -33,6 +34,88 @@ export function Overview() {
           Manage servers <ArrowUpRight size={15} aria-hidden />
         </Link>
       </nav>
+      {d.attention && (
+        <section className="panel" aria-labelledby="attention-title">
+          <h2 id="attention-title">Needs attention</h2>
+          {!d.attention.blockedJobs.length &&
+            !d.attention.workers.length &&
+            !d.attention.policyReviews.length && (
+              <p className="muted">
+                No blocked jobs, unhealthy workers, or pending policy reviews.
+              </p>
+            )}
+          <div className="attention-groups">
+            {!!d.attention.blockedJobs.length && (
+              <section>
+                <h3>Blocked jobs</h3>
+                <ul className="list">
+                  {d.attention.blockedJobs.map(
+                    (job: {
+                      id: string;
+                      repository: string;
+                      name: string | null;
+                      reason: string;
+                    }) => (
+                      <li key={job.id}>
+                        <Link href={`/jobs/${job.id}`}>
+                          {job.repository} · {job.name ?? job.id}
+                        </Link>
+                        <p>{explainWait(job.reason).text}</p>
+                      </li>
+                    ),
+                  )}
+                </ul>
+                <Link href="/scheduling?tab=queue&queue=blocked">
+                  View blocked jobs
+                </Link>
+              </section>
+            )}
+            {!!d.attention.workers.length && (
+              <section>
+                <h3>Unhealthy workers</h3>
+                <ul className="list">
+                  {d.attention.workers.map(
+                    (worker: {
+                      id: string;
+                      name: string;
+                      issues: string[];
+                    }) => (
+                      <li key={worker.id}>
+                        <Link href={`/servers/${worker.id}?tab=health`}>
+                          {worker.name}
+                        </Link>
+                        <p>{worker.issues[0]}</p>
+                      </li>
+                    ),
+                  )}
+                </ul>
+                <Link href="/servers">View all servers</Link>
+              </section>
+            )}
+            {!!d.attention.policyReviews.length && (
+              <section>
+                <h3>Policy changes awaiting review</h3>
+                <ul className="list">
+                  {d.attention.policyReviews.map(
+                    (proposal: { id: string; reason: string }) => (
+                      <li key={proposal.id}>
+                        <Link
+                          href={`/planning?tab=policy-reviews&proposal=${encodeURIComponent(proposal.id)}`}
+                        >
+                          {proposal.reason}
+                        </Link>
+                      </li>
+                    ),
+                  )}
+                </ul>
+                <Link href="/planning?tab=policy-reviews">
+                  View policy reviews
+                </Link>
+              </section>
+            )}
+          </div>
+        </section>
+      )}
       <div className="stats">
         <Stat
           label="Repositories"

@@ -3,7 +3,8 @@ import express from "express";
 import { z } from "zod";
 import type { DB } from "@self-hosted-ci/database";
 import { connectionState } from "@self-hosted-ci/shared";
-import { readSettings } from "../scheduler.js";
+import { readSettings, workerHealth } from "../scheduler.js";
+import { schedulerProposalPrefix } from "../scheduler-policy.js";
 import { permissionGaps } from "../actions.js";
 import type { Environment } from "../config.js";
 
@@ -52,6 +53,8 @@ export function insights(db: DB, env: Environment): express.Router {
       audits,
       series,
       metrics,
+      blocked,
+      reviews,
     ] = await Promise.all([
       db.pool.query(
         "SELECT count(*)::int AS total,count(*) FILTER (WHERE eligible)::int AS eligible,count(*) FILTER (WHERE (policy->>'trusted')::boolean)::int AS trusted,count(*) FILTER (WHERE (policy->>'trusted')::boolean AND (policy->>'enabled')::boolean)::int AS enabled,count(*) FILTER (WHERE eligible AND NOT (policy->>'trusted')::boolean)::int AS needs_review FROM repositories",
@@ -86,6 +89,17 @@ export function insights(db: DB, env: Environment): express.Router {
       db.pool.query(
         "SELECT date_trunc('hour',created_at) AS time,avg((data->>'cpuPercent')::real) AS cpu,avg((data->>'memoryPercent')::real) AS memory FROM server_metrics WHERE created_at>now()-interval '24 hours' GROUP BY 1 ORDER BY 1",
       ),
+      db.pool.query(
+        `SELECT j.id::text,j.repo_id::text,r.name AS repository,j.metadata->>'name' AS name,d.reason
+         FROM job_scheduling_decisions d JOIN jobs j ON j.id=d.job_id JOIN repositories r ON r.id=j.repo_id
+         WHERE d.unschedulable AND j.status='queued' ORDER BY j.updated_at,j.id LIMIT 5`,
+      ),
+      db.pool.query(
+        `SELECT value->>'id' AS id,value->>'reason' AS reason FROM system_settings
+         WHERE key LIKE $1 AND value->>'status'='pending'
+         ORDER BY value->>'createdAt' DESC,key LIMIT 5`,
+        [schedulerProposalPrefix + "%"],
+      ),
     ]);
     const settings = readSettings(
       (
@@ -104,6 +118,16 @@ export function insights(db: DB, env: Environment): express.Router {
       maximum: s.configuration?.maximum ?? 0,
     }));
     const online = list.filter((s) => s.connection === "online");
+    const unhealthyWorkers = servers.rows
+      .filter(
+        (s) =>
+          ["active", "standby"].includes(s.state) && s.credential_expires_at,
+      )
+      .flatMap((s) => {
+        const { issues } = workerHealth(s, env.AGENT_OFFLINE_THRESHOLD_SECONDS);
+        return issues.length ? [{ id: s.id, name: s.name, issues }] : [];
+      })
+      .sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
     const reserved = Number(
       (await db.pool.query("SELECT count(*) FROM job_reservations")).rows[0]
         .count,
@@ -116,6 +140,11 @@ export function insights(db: DB, env: Environment): express.Router {
         active: list.find((s) => s.id === settings.activeServerId) ?? null,
         standby: list.filter((s) => s.state === "standby").length,
         list,
+      },
+      attention: {
+        blockedJobs: blocked.rows,
+        workers: unhealthyWorkers.slice(0, 5),
+        policyReviews: reviews.rows,
       },
       jobs: jobs.rows[0],
       runners: runners.rows[0],

@@ -161,6 +161,19 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
     await expect(
       page.getByText("Review the browser test policy", { exact: true }),
     ).toBeVisible();
+    await page.getByRole("link", { name: "Overview", exact: true }).click();
+    const policyLink = page
+      .getByRole("region", { name: "Needs attention" })
+      .getByRole("link", { name: "Review the browser test policy" });
+    await policyLink.click();
+    await expect(policiesTab).toHaveAttribute("aria-selected", "true");
+    await expect(
+      page.getByRole("link", { name: "All policy proposals" }),
+    ).toBeVisible();
+    await page.reload();
+    await expect(
+      page.getByText("Review the browser test policy", { exact: true }),
+    ).toBeVisible();
   });
   test("manages servers, switching, repositories, runners and sensitive operations", async ({
     page,
@@ -272,7 +285,7 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
       'INSERT INTO jobs(id,repo_id,run_id,attempt,status,labels,metadata) VALUES(71,7,70,1,\'queued\',\'["self-hosted","linux","personal-ci","node"]\',\'{"name":"test"}\')',
     );
     await db.pool.query(
-      "INSERT INTO job_scheduling_decisions(job_id,reason) VALUES(71,'Repository is not trusted')",
+      "INSERT INTO job_scheduling_decisions(job_id,reason,unschedulable) VALUES(71,'Repository is not trusted',true)",
     );
     await db.pool.query(
       "INSERT INTO runner_instances(name,server_id,repo_id,job_id,profile_id,state,cpu,memory_mb,disk_gb) VALUES('personal-ci-7-personal-ci-amd64-abcdefabcdef',$1,7,71,$2,'online',1.5,2048,4)",
@@ -297,6 +310,38 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
     await expect(
       page.getByRole("link", { name: "Primary AMD64" }),
     ).toBeVisible();
+    const attention = page.getByRole("region", { name: "Needs attention" });
+    await expect(
+      attention.getByRole("link", { name: "private-app · test" }),
+    ).toHaveAttribute("href", "/jobs/71");
+    await expect(
+      attention.getByRole("link", { name: "Standby ARM64" }),
+    ).toHaveAttribute("href", `/servers/${standby}?tab=health`);
+    await attention.getByRole("link", { name: "View blocked jobs" }).click();
+    const queue = page.getByLabel("Show jobs");
+    await expect(queue).toHaveValue("blocked");
+    await expect(
+      page.getByRole("link", { name: "Review repository policy" }),
+    ).toHaveAttribute("href", "/repositories/7");
+    await queue.selectOption("waiting");
+    await expect(
+      page.getByText("No waiting jobs", { exact: true }),
+    ).toBeVisible();
+    await page.goBack();
+    await expect(queue).toHaveValue("blocked");
+    await page.getByRole("tab", { name: "Capacity" }).click();
+    await expect(page.getByRole("tab", { name: "Capacity" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    await page.reload();
+    await expect(page.getByRole("tab", { name: "Capacity" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    await page.goBack();
+    await expect(queue).toHaveValue("blocked");
+
     // Server detail tabs and the switch preview blocks an unverified target.
     await page.goto("/servers/" + standby);
     await expect(
@@ -409,11 +454,34 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
     await page.getByRole("button", { name: "Cancel" }).click();
     await page.getByLabel("Select private-app").check();
     await expect(page.getByText("1 selected")).toBeVisible();
+    const search = page.getByRole("textbox", { name: "Search all records" });
+    await search.fill("private-app");
+    await expect(page).toHaveURL(/q=private-app/);
+    const repositoryFilter = page.getByLabel("Filter by state");
+    await repositoryFilter.selectOption("visibility:private");
+    await page.reload();
+    await expect(search).toHaveValue("private-app");
+    await expect(repositoryFilter).toHaveValue("visibility:private");
+    await page.goBack();
+    await expect(repositoryFilter).toHaveValue("");
     // Waiting reasons and permission-dependent workflow controls.
     await page.goto("/scheduling");
+    await expect(
+      page.getByText(
+        "This repository needs to be trusted before its jobs can run here.",
+      ),
+    ).toBeVisible();
+    await page.getByText("Advanced", { exact: true }).click();
     await expect(page.getByText("Repository is not trusted")).toBeVisible();
     await page.goto("/jobs/71");
-    await expect(page.getByText("Repository is not trusted")).toBeVisible();
+    const waiting = page.getByRole("region", {
+      name: "Why this job is waiting",
+    });
+    await expect(
+      waiting.getByRole("link", { name: "Review repository policy" }),
+    ).toBeVisible();
+    await waiting.getByText("Scheduler details", { exact: true }).click();
+    await expect(waiting.getByText("Repository is not trusted")).toBeVisible();
     const timing = page.getByRole("region", { name: "Job timing" });
     await expect(
       timing.getByText("terminating", { exact: true }),
