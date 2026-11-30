@@ -66,10 +66,12 @@ export function Fields({
   value,
   onChange,
   options = {},
+  jsonFields = [],
 }: {
   value: Record<string, any>;
   onChange: (next: Record<string, any>) => void;
   options?: Options;
+  jsonFields?: string[];
 }) {
   const all = { ...builtIn, ...options };
   return (
@@ -78,6 +80,18 @@ export function Fields({
         const label = fieldLabel(key),
           set = (v: unknown) => onChange({ ...value, [key]: v });
         const choices = all[key];
+        if (jsonFields.includes(key))
+          return (
+            <label key={key}>
+              {label}
+              <textarea
+                aria-label={label}
+                value={item}
+                rows={8}
+                onChange={(event) => set(event.target.value)}
+              />
+            </label>
+          );
         if (key === "inputs")
           return (
             <fieldset key={key}>

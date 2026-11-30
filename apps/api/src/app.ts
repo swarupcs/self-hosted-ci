@@ -49,6 +49,10 @@ import { publicAuth, sessionRoutes, recentAuth } from "./routes/auth.js";
 import { servers } from "./routes/servers.js";
 import { scheduling } from "./routes/scheduling.js";
 import { workerInsights } from "./worker-insights.js";
+import { planningRoutes } from "./planning.js";
+import { serviceTargetRoutes } from "./service-targets.js";
+import { schedulerPolicyRoutes } from "./scheduler-policy.js";
+import { provenanceRoutes } from "./provenance.js";
 import { driftReview } from "./drift-review.js";
 import { operatorAccess, operatorAdministration } from "./operator-access.js";
 import {
@@ -1254,12 +1258,18 @@ export function createApp(
   });
   admin.use(actions(db, sync));
   admin.use(insights(db, env));
+  admin.use(serviceTargetRoutes(db));
   admin.use(cacheAdministration(db, buildCache, recentAuth(env)));
   admin.use(failureRoutes(db, sync));
   admin.use(observationViews(db));
   admin.use(performanceRoutes(db, sync));
   admin.use(scheduling(db, env));
+  admin.use(schedulerPolicyRoutes(db, env));
+  admin.use(provenanceRoutes(db, sync));
   admin.use(workerInsights(db));
+  admin.use(
+    planningRoutes(db, env, sync?.github.c.instance?.name ?? "personal-ci"),
+  );
   admin.use(driftReview(db, env, sync));
   admin.use(operatorAdministration(db, env));
   admin.use(servers(db, env, crypt, scheduler));

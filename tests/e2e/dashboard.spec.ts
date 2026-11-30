@@ -97,6 +97,61 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
       fullPage: true,
     });
   });
+  test("runs a replay and submits latency targets and scheduler proposals from Planning", async ({
+    page,
+  }) => {
+    await page.goto("/");
+    await page.getByLabel("Email", { exact: true }).fill("browser@example.com");
+    await page
+      .getByLabel("Password", { exact: true })
+      .fill("browser-test-password-only");
+    await page.getByRole("button", { name: "Sign in", exact: true }).click();
+    await page.getByRole("link", { name: "Planning", exact: true }).click();
+
+    await page.getByRole("button", { name: "Run replay" }).click();
+    const dialog = page.getByRole("dialog");
+    await dialog.getByLabel("Maximum concurrency").fill("7");
+    await dialog.getByLabel("Hourly rates").fill("{}");
+    await dialog.getByRole("button", { name: "Save changes" }).click();
+    await expect(
+      page.getByRole("table", { name: "Replay comparison" }),
+    ).toBeVisible();
+
+    await page.getByRole("button", { name: "Edit", exact: true }).click();
+    await dialog.getByLabel("Targets").fill(
+      JSON.stringify([
+        {
+          id: "browser-test-target",
+          repositoryId: null,
+          profile: null,
+          queueSeconds: 90,
+          provisionSeconds: 60,
+          windowMinutes: 30,
+          minSamples: 5,
+        },
+      ]),
+    );
+    await dialog.getByRole("button", { name: "Save changes" }).click();
+    await expect(
+      page.getByText("browser-test-target", { exact: true }),
+    ).toBeVisible();
+
+    await page.getByRole("button", { name: "Preview change" }).click();
+    await dialog.getByLabel("Change", { exact: true }).fill('{"maximum":7}');
+    await dialog.getByRole("button", { name: "Save changes" }).click();
+    await page.getByRole("button", { name: "Request review" }).click();
+    await dialog.getByLabel("Reason").fill("Review the browser test policy");
+    const proposal = page.waitForResponse(
+      (response) =>
+        response.url().endsWith("/planning/policies") &&
+        response.request().method() === "POST",
+    );
+    await dialog.getByRole("button", { name: "Save changes" }).click();
+    expect((await proposal).status()).toBe(201);
+    await expect(
+      page.getByText("Review the browser test policy", { exact: true }),
+    ).toBeVisible();
+  });
   test("manages servers, switching, repositories, runners and sensitive operations", async ({
     page,
   }) => {

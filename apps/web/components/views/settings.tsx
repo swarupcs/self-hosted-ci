@@ -68,6 +68,8 @@ export function Settings() {
                 "auth.login.failed",
                 "repository.trusted",
                 "scheduling.updated",
+                "service-target.breached",
+                "service-target.recovered",
               ].map((v) => ({ value: v, label: v })),
             }}
             submit={(v) => request("notification-preferences", "PATCH", v)}

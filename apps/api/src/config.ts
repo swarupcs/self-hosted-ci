@@ -67,6 +67,10 @@ export const envSchema = z.object({
     .default(15),
   /** Sensitive operations require a password or GitHub sign-in within this window. */
   RECENT_AUTH_SECONDS: z.coerce.number().int().min(60).max(86400).default(600),
+  SCHEDULER_APPROVALS_REQUIRED: z
+    .union([z.boolean(), z.enum(["true", "false"])])
+    .default(false)
+    .transform((value) => value === true || value === "true"),
   EVENT_DRIVEN_QUEUE: z
     .union([z.boolean(), z.enum(["true", "false"])])
     .default("true")
@@ -97,6 +101,10 @@ export const envSchema = z.object({
     .min(100)
     .max(1000)
     .default(100),
+  BUILD_PROVENANCE_REPOS: z
+    .string()
+    .regex(/^\d{1,18}(,\d{1,18})*$/)
+    .optional(),
   CI_AUTO_AI_REPOS: z
     .string()
     .regex(/^\d{1,18}(,\d{1,18})*$/)
