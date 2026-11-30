@@ -859,10 +859,25 @@ function Table({
           })}
         </tbody>
       </table>
-      {!items.length && <Empty />}
     </div>
   );
 }
+const emptyListHints: Record<string, string> = {
+  repositories: "Use Sync GitHub to discover your repositories.",
+  servers: "Use Add server to connect your first worker.",
+  workflows:
+    "Add a GitHub Actions workflow to a connected repository, then sync GitHub.",
+  runs: "Run a workflow on GitHub. Its results appear after synchronization.",
+  jobs: "Job status appears after a workflow starts on GitHub.",
+  runners: "Runner records appear when a self-hosted job is scheduled.",
+  profiles: "Use Add profile to configure a runner image and resource limits.",
+  images:
+    "Add a runner profile to see its image and which workers have verified it.",
+  logs: "Worker events appear when an enrolled worker reports activity.",
+  activity: "Recent CI and worker activity appears here.",
+  audit: "Administrative changes appear here after they are recorded.",
+};
+
 function List({ section }: { section: string }) {
   const params = useViewParams();
   const rawPage = Number(params.get("page") ?? 0);
@@ -1021,35 +1036,62 @@ function List({ section }: { section: string }) {
         <Failure error={q.error} retry={() => q.refetch()} />
       ) : (
         <>
-          <Table
-            section={section}
-            items={q.data.items ?? []}
-            selected={section === "repositories" ? selected : undefined}
-            onSelect={
-              section === "repositories" &&
-              !q.isPlaceholderData &&
-              input === query
-                ? setSelected
-                : undefined
-            }
-          />
-          <div className="pagination">
-            <button
-              disabled={page === 0}
-              onClick={() =>
-                updateViewParams({ page: page > 1 ? String(page - 1) : null })
+          {q.data.items?.length ? (
+            <Table
+              section={section}
+              items={q.data.items ?? []}
+              selected={section === "repositories" ? selected : undefined}
+              onSelect={
+                section === "repositories" &&
+                !q.isPlaceholderData &&
+                input === query
+                  ? setSelected
+                  : undefined
               }
-            >
-              Previous
-            </button>
-            <span>Page {page + 1}</span>
-            <button
-              disabled={!q.data.hasMore || page === 100000}
-              onClick={() => updateViewParams({ page: String(page + 1) })}
-            >
-              Next
-            </button>
-          </div>
+            />
+          ) : (
+            <div className="records-empty">
+              <Empty
+                title={
+                  query || filter ? "No matching records" : "No records yet"
+                }
+              >
+                {query || filter
+                  ? "Try a different search or clear the current filters."
+                  : (emptyListHints[section] ??
+                    "Records appear here after activity is recorded.")}
+              </Empty>
+              {(query || filter) && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    updateViewParams({ q: null, filter: null, page: null })
+                  }
+                >
+                  Clear filters
+                </button>
+              )}
+            </div>
+          )}
+          {(page > 0 || q.data.hasMore) && (
+            <div className="pagination">
+              <button
+                disabled={page === 0}
+                onClick={() =>
+                  updateViewParams({ page: page > 1 ? String(page - 1) : null })
+                }
+              >
+                Previous
+              </button>
+              <span>Page {page + 1}</span>
+              <button
+                disabled={!q.data.hasMore || page === 100000}
+                onClick={() => updateViewParams({ page: String(page + 1) })}
+              >
+                Next
+              </button>
+            </div>
+          )}
         </>
       )}
     </>

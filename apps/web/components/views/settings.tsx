@@ -4,6 +4,7 @@ import { request } from "../../lib/api";
 import {
   Badge,
   Confirm,
+  Disclosure,
   Editor,
   Failure,
   KeyValues,
@@ -152,8 +153,7 @@ export function Settings() {
                 submit={(v) => request("settings/retention", "PATCH", v)}
               />
             </article>
-            <article className="panel">
-              <h2>Control plane</h2>
+            <Disclosure title="System diagnostics">
               <KeyValues
                 entries={[
                   [
@@ -183,7 +183,7 @@ export function Settings() {
                 configured through protected backend secrets and are never shown
                 here.
               </p>
-            </article>
+            </Disclosure>
           </>,
         ],
       ]}

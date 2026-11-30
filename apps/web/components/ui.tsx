@@ -440,6 +440,7 @@ export function Editor({
     <Dialog.Root
       open={open}
       onOpenChange={(next) => {
+        if (!next && busy) return;
         if (!next && dirty) {
           setDiscarding(true);
           return;

@@ -1523,3 +1523,13 @@ a.button.primary:hover {
     text-align: left;
   }
 }
+.records-empty {
+  text-align: center;
+}
+.records-empty .empty {
+  min-height: 0;
+  padding-block: 22px;
+}
+.records-empty > button {
+  margin-top: 10px;
+}
