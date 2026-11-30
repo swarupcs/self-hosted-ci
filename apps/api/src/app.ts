@@ -1,3 +1,4 @@
+import { autoscaleRoutes } from "./autoscaling.js";
 import { shardRoutes } from "./test-shards.js";
 import { releaseVerificationRoutes } from "./release-verification.js";
 import { incidentRoutes } from "./incidents.js";
@@ -1284,6 +1285,7 @@ export function createApp(
   admin.use(preflightRoutes(db, sync));
   admin.use(regressionRoutes(db, sync));
   admin.use(shardRoutes(db));
+  admin.use(autoscaleRoutes(db, env));
   admin.use(incidentRoutes(db));
   admin.use(releaseVerificationRoutes(db, env, sync));
   admin.use(workerInsights(db));

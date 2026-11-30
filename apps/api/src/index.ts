@@ -1,3 +1,4 @@
+import { scaleRunnerPool } from "./autoscaling.js";
 import { reconcilePreflights } from "./workflow-preflight.js";
 import { syncBlockedChecks } from "./blocked-checks.js";
 import { autoCollectProvenance } from "./provenance.js";
@@ -227,6 +228,14 @@ const blockedChecks = coalescedTask(
   () => log.warn("Blocked GitHub Checks reconciliation deferred"),
 );
 const blockedChecksTimer = setInterval(() => blockedChecks.wake(), 60_000);
+const scaling = coalescedTask(
+  async () => {
+    if (!stopping && sync && Date.now() >= sync.github.blockedUntil)
+      await scaleRunnerPool(db, env, sync.github.c.instance?.name);
+  },
+  () => log.warn("Runner autoscaling deferred"),
+);
+const scalingTimer = setInterval(() => scaling.wake(), 60_000);
 const preflight = coalescedTask(
   async () => {
     if (!stopping) await reconcilePreflights(db, env, sync);
@@ -250,6 +259,7 @@ async function shutdown() {
   clearInterval(provenanceTimer);
   clearInterval(blockedChecksTimer);
   clearInterval(preflightTimer);
+  clearInterval(scalingTimer);
   clearInterval(cacheTimer);
   clearInterval(failureTimer);
   clearInterval(taskTimer);
@@ -270,6 +280,7 @@ async function shutdown() {
     provenance.busy ||
     blockedChecks.busy ||
     preflight.busy ||
+    scaling.busy ||
     automation.busy
   )
     await new Promise((r) => setTimeout(r, 100));
