@@ -14,10 +14,12 @@ import {
   Failure,
   KeyValues,
   Loading,
+  MoreActions,
   Stat,
   Tabs,
   keepOpen,
   timeAgo,
+  useSettingTarget,
   value,
 } from "../ui";
 
@@ -352,13 +354,7 @@ const allowed: Record<string, string[]> = {
   maintenance: ["leave-maintenance", "decommission"],
   revoked: ["decommission"],
 };
-export function ServerActions({
-  server,
-  compact,
-}: {
-  server: any;
-  compact?: boolean;
-}) {
+function ServerActions({ server }: { server: any }) {
   const actions = lifecycle.filter(([key]) => {
     if (["revoked", "decommissioned"].includes(server.state))
       return key === "decommission" && server.state === "revoked";
@@ -368,13 +364,42 @@ export function ServerActions({
       return !!server.credential_expires_at;
     return allowed[server.state]?.includes(key);
   });
+  const common = new Set([
+    "pause",
+    "resume",
+    "drain",
+    "maintenance",
+    "leave-maintenance",
+  ]);
+  const actionButton = ([
+    key,
+    label,
+    detail,
+    danger,
+  ]: (typeof lifecycle)[number]) => (
+    <Confirm
+      key={key}
+      label={label}
+      detail={detail}
+      danger={danger}
+      confirmText={
+        key === "decommission" || key === "revoke" ? server.name : undefined
+      }
+      run={() =>
+        request(`servers/${server.id}/action`, "POST", { action: key })
+      }
+    />
+  );
+  const more = actions.filter(([key]) => !common.has(key));
   return (
-    <div className="actions">
-      {server.state !== "active" &&
-        !["revoked", "decommissioned"].includes(server.state) &&
-        server.credential_expires_at && <SwitchDialog server={server} />}
-      {!compact && (
+    <>
+      <div className="actions">
+        {server.state !== "active" &&
+          !["revoked", "decommissioned"].includes(server.state) &&
+          server.credential_expires_at && <SwitchDialog server={server} />}
         <Editor
+          label="Edit server"
+          reviewChanges
           title="Server configuration"
           initial={{
             name: server.name,
@@ -384,26 +409,19 @@ export function ServerActions({
           }}
           submit={(v) => request(`servers/${server.id}`, "PATCH", v)}
         />
+        {actions.filter(([key]) => common.has(key)).map(actionButton)}
+        {!server.credential_expires_at &&
+          !["revoked", "decommissioned"].includes(server.state) && (
+            <RenewEnrollment server={server} />
+          )}
+      </div>
+      {!!more.length && (
+        <details className="secondary-actions">
+          <summary>More server actions</summary>
+          <div className="actions">{more.map(actionButton)}</div>
+        </details>
       )}
-      {actions.map(([key, label, detail, danger]) => (
-        <Confirm
-          key={key}
-          label={label}
-          detail={detail}
-          danger={danger}
-          confirmText={
-            key === "decommission" || key === "revoke" ? server.name : undefined
-          }
-          run={() =>
-            request(`servers/${server.id}/action`, "POST", { action: key })
-          }
-        />
-      ))}
-      {!server.credential_expires_at &&
-        !["revoked", "decommissioned"].includes(server.state) && (
-          <RenewEnrollment server={server} />
-        )}
-    </div>
+    </>
   );
 }
 function RenewEnrollment({ server }: { server: any }) {
@@ -475,6 +493,7 @@ export function AddServer() {
     <>
       <Editor
         title="Add server"
+        primary
         label="Add server"
         description="Shared mode reserves capacity for production workloads on the same host. Dedicated mode is for CI-only servers."
         initial={{ name: "", mode: "shared", provider: null, priority: 100 }}
@@ -760,13 +779,52 @@ function ForceSwitch({ op }: { op: any }) {
   );
 }
 export function WorkerRollout() {
+  useSettingTarget("worker-rollout");
   const { data } = useQuery({
     queryKey: ["worker-rollout"],
     queryFn: () => request("worker-rollout"),
     refetchInterval: 5000,
   });
+  const canApprove = !data?.current && data?.status !== "running";
+  const promoteApproval =
+    canApprove &&
+    !(data?.status === "paused" && (!data.failure || data.failedWorker));
+  const approveRelease = (
+    <Editor
+      title="Approve signed worker release"
+      label="Approve release"
+      primary={promoteApproval}
+      description="Paste a JSON array of signed envelopes and enter worker IDs in rollout order. The first worker is the canary."
+      initial={{
+        signedManifests: "",
+        workers: [],
+        drainMinutes: 30,
+        concurrency: 1,
+        windowStartUtc: "",
+        windowEndUtc: "",
+      }}
+      submit={({
+        signedManifests,
+        workers,
+        drainMinutes,
+        concurrency,
+        windowStartUtc,
+        windowEndUtc,
+      }) =>
+        request("worker-rollout/approve", "POST", {
+          manifests: JSON.parse(signedManifests),
+          workers,
+          drainMinutes,
+          concurrency,
+          ...(windowStartUtc || windowEndUtc
+            ? { window: { start: windowStartUtc, end: windowEndUtc } }
+            : {}),
+        })
+      }
+    />
+  );
   return (
-    <section>
+    <section id="worker-rollout" tabIndex={-1}>
       <h3>Worker release rollout</h3>
       {data && (
         <KeyValues
@@ -809,69 +867,11 @@ export function WorkerRollout() {
         />
       )}
       <div className="actions">
-        {!data?.current && data?.status !== "running" && (
-          <Editor
-            title="Approve signed worker release"
-            label="Approve release"
-            description="Paste a JSON array of signed envelopes and enter worker IDs in rollout order. The first worker is the canary."
-            initial={{
-              signedManifests: "",
-              workers: [],
-              drainMinutes: 30,
-              concurrency: 1,
-              windowStartUtc: "",
-              windowEndUtc: "",
-            }}
-            submit={({
-              signedManifests,
-              workers,
-              drainMinutes,
-              concurrency,
-              windowStartUtc,
-              windowEndUtc,
-            }) =>
-              request("worker-rollout/approve", "POST", {
-                manifests: JSON.parse(signedManifests),
-                workers,
-                drainMinutes,
-                concurrency,
-                ...(windowStartUtc || windowEndUtc
-                  ? { window: { start: windowStartUtc, end: windowEndUtc } }
-                  : {}),
-              })
-            }
-          />
-        )}
-        {!data?.current && data?.status !== "running" && (
-          <Editor
-            title="Roll back a worker"
-            label="Roll back worker"
-            description="Enter the worker ID and the signed manifest for an older compatible release. The worker drains before installation."
-            initial={{
-              worker: "",
-              signedManifest: "",
-              windowStartUtc: "",
-              windowEndUtc: "",
-            }}
-            submit={({
-              worker,
-              signedManifest,
-              windowStartUtc,
-              windowEndUtc,
-            }) =>
-              request("worker-rollout/rollback", "POST", {
-                worker,
-                manifest: JSON.parse(signedManifest),
-                ...(windowStartUtc || windowEndUtc
-                  ? { window: { start: windowStartUtc, end: windowEndUtc } }
-                  : {}),
-              })
-            }
-          />
-        )}
+        {promoteApproval && approveRelease}
         {data?.status === "paused" && !data.failure && (
           <Confirm
             label="Start or resume rollout"
+            primary
             detail="Drain and verify the canary first, then apply the configured concurrency and maintenance window."
             run={() =>
               request("worker-rollout", "PATCH", { status: "running" })
@@ -881,6 +881,7 @@ export function WorkerRollout() {
         {data?.status === "paused" && data.failedWorker && (
           <Confirm
             label="Retry failed worker"
+            primary
             detail="Issue a new command after the prior authorization expires. The worker stays drained during retry."
             run={() => request("worker-rollout", "PATCH", { status: "retry" })}
           />
@@ -888,28 +889,62 @@ export function WorkerRollout() {
         {data?.status === "running" && (
           <Confirm
             label="Pause rollout"
+            primary
             detail="Pause further installation commands. An installation already authorized may finish."
             run={() => request("worker-rollout", "PATCH", { status: "paused" })}
           />
         )}
-        {data && data.status !== "revoked" && (
-          <Confirm
-            danger
-            label="Revoke release"
-            detail="Deny new installations of these signed manifests."
-            run={() =>
-              request("worker-rollout", "PATCH", { status: "revoked" })
-            }
-          />
-        )}
-        {["running", "paused"].includes(data?.status) && (
-          <Confirm
-            label="Cancel rollout"
-            detail="Cancel remaining upgrades. Check scheduling on any worker already draining."
-            run={() =>
-              request("worker-rollout", "PATCH", { status: "cancelled" })
-            }
-          />
+        {(canApprove || (data && data.status !== "revoked")) && (
+          <MoreActions>
+            {canApprove && !promoteApproval && approveRelease}
+            {canApprove && (
+              <Editor
+                title="Roll back a worker"
+                label="Roll back worker"
+                description="Enter the worker ID and the signed manifest for an older compatible release. The worker drains before installation."
+                initial={{
+                  worker: "",
+                  signedManifest: "",
+                  windowStartUtc: "",
+                  windowEndUtc: "",
+                }}
+                submit={({
+                  worker,
+                  signedManifest,
+                  windowStartUtc,
+                  windowEndUtc,
+                }) =>
+                  request("worker-rollout/rollback", "POST", {
+                    worker,
+                    manifest: JSON.parse(signedManifest),
+                    ...(windowStartUtc || windowEndUtc
+                      ? { window: { start: windowStartUtc, end: windowEndUtc } }
+                      : {}),
+                  })
+                }
+              />
+            )}
+            {data && data.status !== "revoked" && (
+              <Confirm
+                danger
+                label="Revoke release"
+                detail="Deny new installations of these signed manifests."
+                run={() =>
+                  request("worker-rollout", "PATCH", { status: "revoked" })
+                }
+              />
+            )}
+            {["running", "paused"].includes(data?.status) && (
+              <Confirm
+                label="Cancel rollout"
+                danger
+                detail="Cancel remaining upgrades. Check scheduling on any worker already draining."
+                run={() =>
+                  request("worker-rollout", "PATCH", { status: "cancelled" })
+                }
+              />
+            )}
+          </MoreActions>
         )}
       </div>
     </section>

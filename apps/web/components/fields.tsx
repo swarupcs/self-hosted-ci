@@ -66,32 +66,24 @@ export function Fields({
   value,
   onChange,
   options = {},
-  jsonFields = [],
+  labels: fieldLabels = {},
+  numberFields = [],
+  optionalGroups = [],
 }: {
   value: Record<string, any>;
   onChange: (next: Record<string, any>) => void;
   options?: Options;
-  jsonFields?: string[];
+  labels?: Record<string, string>;
+  numberFields?: string[];
+  optionalGroups?: string[];
 }) {
   const all = { ...builtIn, ...options };
   return (
     <div className="form-fields">
       {Object.entries(value).map(([key, item]) => {
-        const label = fieldLabel(key),
+        const label = fieldLabels[key] ?? fieldLabel(key),
           set = (v: unknown) => onChange({ ...value, [key]: v });
         const choices = all[key];
-        if (jsonFields.includes(key))
-          return (
-            <label key={key}>
-              {label}
-              <textarea
-                aria-label={label}
-                value={item}
-                rows={8}
-                onChange={(event) => set(event.target.value)}
-              />
-            </label>
-          );
         if (key === "inputs")
           return (
             <fieldset key={key}>
@@ -139,13 +131,29 @@ export function Fields({
               </button>
             </fieldset>
           );
-        if (item && typeof item === "object" && !Array.isArray(item))
-          return (
+        if (item && typeof item === "object" && !Array.isArray(item)) {
+          const fields = (
+            <Fields
+              value={item}
+              onChange={set}
+              options={options}
+              labels={fieldLabels}
+              numberFields={numberFields}
+              optionalGroups={optionalGroups}
+            />
+          );
+          return optionalGroups.includes(key) ? (
+            <details key={key} className="form-disclosure">
+              <summary>{label}</summary>
+              {fields}
+            </details>
+          ) : (
             <fieldset key={key}>
               <legend>{label}</legend>
-              <Fields value={item} onChange={set} options={options} />
+              {fields}
             </fieldset>
           );
+        }
         if (typeof item === "boolean")
           return (
             <label key={key} className="check-field">
@@ -213,6 +221,9 @@ export function Fields({
               "serverId",
               "fallbackServerId",
               "profile",
+              "repositoryId",
+              "worker",
+              "dedicatedProfile",
               "defaultProfile",
             ].includes(key);
           return (
@@ -224,7 +235,9 @@ export function Fields({
                   set(e.target.value === "" && nullable ? null : e.target.value)
                 }
               >
-                {nullable && <option value="">None</option>}
+                {nullable && !select.some(({ value }) => value === "") && (
+                  <option value="">None</option>
+                )}
                 {select.map((v) => (
                   <option key={v.value} value={v.value}>
                     {v.label}
@@ -234,7 +247,8 @@ export function Fields({
             </label>
           );
         }
-        const nullableNumber = ["timeoutMinutes"].includes(key),
+        const nullableNumber =
+            key === "timeoutMinutes" || numberFields.includes(key),
           numeric = typeof item === "number" || nullableNumber;
         return (
           <label key={key}>
@@ -248,7 +262,11 @@ export function Fields({
                     ? "datetime-local"
                     : "text"
               }
-              step={numeric && /cpu/i.test(key) ? 0.25 : 1}
+              step={
+                numeric && (/cpu/i.test(key) || numberFields.includes(key))
+                  ? "any"
+                  : 1
+              }
               min={numeric ? 0 : undefined}
               maxLength={numeric ? undefined : 2048}
               required={

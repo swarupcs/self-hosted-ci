@@ -7,6 +7,7 @@ import { request } from "../../lib/api";
 import {
   Badge,
   Confirm,
+  Disclosure,
   Editor,
   Empty,
   Failure,
@@ -16,6 +17,7 @@ import {
   timeAgo,
   type Options,
 } from "../ui";
+import { explainWait } from "../job-waiting";
 import { EffectiveRepositoryPolicy } from "./repository-policy";
 import { AuditFor } from "./servers";
 
@@ -67,19 +69,27 @@ export function policyDefaults(p: any) {
     timeoutMinutes: p?.timeoutMinutes ?? null,
   };
 }
-export function RepositoryActions({ row }: { row: any }) {
+export function RepositoryActions({
+  row,
+  detail = false,
+}: {
+  row: any;
+  detail?: boolean;
+}) {
   const options = useServerOptions();
   return (
     <div className="actions">
       <Editor
         title={"Policy: " + row.name}
         label="Edit policy"
+        primary={detail}
+        reviewChanges
         description="Trust allows this repository's same-repository runs to use your servers. Strict single-active mode ignores repository server assignment."
         initial={policyDefaults(row.policy)}
         options={options}
         submit={(v) => request(`repositories/${row.id}/policy`, "PATCH", v)}
       />
-      <Link href={`/repositories/${row.id}`}>Details</Link>
+      {!detail && <Link href={`/repositories/${row.id}`}>Open repository</Link>}
     </div>
   );
 }
@@ -257,135 +267,183 @@ export function RepositoryDetail({ id }: { id: string }) {
           )}
         </p>
       </div>
-      <RepositoryActions row={r} />
-      <EffectiveRepositoryPolicy id={id} />
       <Tabs
+        label="Repository sections"
+        aliases={{
+          overview: "summary",
+          workflows: "runs",
+          jobs: "runs",
+          "runner-history": "runs",
+          caches: "settings",
+          onboarding: "settings",
+          configuration: "settings",
+          "policy-history": "settings",
+          audit: "settings",
+        }}
         tabs={[
           [
-            "Overview",
-            <KeyValues
-              key="o"
-              entries={[
-                ["Queued jobs", d.counts.queued],
-                ["Running jobs", d.counts.running],
-                [
-                  "Eligibility",
-                  r.eligible
-                    ? "Eligible"
-                    : (r.metadata?.eligibility ?? []).join("; ") ||
-                      "Not eligible",
-                ],
-                ["Default branch", r.metadata?.default_branch],
-                ["Last synchronized", timeAgo(r.updated_at)],
-                ["Server assignment", p.assignment],
-                ["Runner profile", p.profile ?? "From workflow labels"],
-                ["Concurrency", p.maximum],
-              ]}
-            />,
-          ],
-          ["Runner routing", <RepositoryRouting key="routing" id={id} />],
-          [
-            "Caches",
-            <div className="grid" key="cache">
-              <BuildCacheSettings id={id} />
-              <RepositoryCache id={id} />
-            </div>,
-          ],
-          ["Onboarding", <Onboarding key="b" id={id} />],
-          [
-            "Workflows",
-            d.workflows.length ? (
-              <ul className="list" key="w">
-                {d.workflows.map((w: any) => (
-                  <li key={w.id}>
-                    <Link href={`/workflows/${w.id}`}>{w.name}</Link>{" "}
-                    <Badge value={w.state} /> <code>{w.path}</code>
-                  </li>
-                ))}
-              </ul>
-            ) : (
-              <Empty key="w" title="No workflows" />
-            ),
+            "Summary",
+            <>
+              <section className="panel">
+                <h3>Repository status</h3>
+                <KeyValues
+                  entries={[
+                    ["Queued jobs", d.counts.queued],
+                    ["Running jobs", d.counts.running],
+                    [
+                      "Eligibility",
+                      r.eligible
+                        ? "Eligible"
+                        : (r.metadata?.eligibility ?? []).join(" · ") ||
+                          "Not eligible",
+                    ],
+                    ["Default branch", r.metadata?.default_branch],
+                    ["Last synchronized", timeAgo(r.updated_at)],
+                    ["Runner profile", p.profile ?? "From workflow labels"],
+                  ]}
+                />
+                <Link href={`/repositories/${id}?tab=runs`}>
+                  View runs and jobs
+                </Link>
+              </section>
+              <EffectiveRepositoryPolicy id={id} />
+            </>,
           ],
           [
             "Runs",
-            d.runs.length ? (
-              <ul className="list" key="r">
-                {d.runs.map((x: any) => (
-                  <li key={x.id}>
-                    <Link href={`/runs/${x.id}`}>
-                      {x.metadata?.name ?? x.id}
-                    </Link>{" "}
-                    <Badge value={x.conclusion ?? x.status} />{" "}
-                    <span className="muted">
-                      {x.branch} · {x.event} · {timeAgo(x.updated_at)}
-                    </span>
-                  </li>
-                ))}
-              </ul>
-            ) : (
-              <Empty key="r" title="No runs" />
-            ),
+            <>
+              <section className="panel">
+                <h3>Recent runs</h3>
+                {d.runs.length ? (
+                  <ul className="list">
+                    {d.runs.map((run: any) => (
+                      <li key={run.id}>
+                        <Link href={`/runs/${run.id}`}>
+                          {run.metadata?.name ?? run.id}
+                        </Link>{" "}
+                        <Badge value={run.conclusion ?? run.status} />{" "}
+                        <span className="muted">
+                          {run.branch} · {timeAgo(run.updated_at)}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                ) : (
+                  <Empty title="No runs yet">
+                    Trigger a workflow on GitHub and check back after
+                    synchronization.
+                  </Empty>
+                )}
+              </section>
+              <section className="panel">
+                <h3>Recent jobs</h3>
+                {d.jobs.length ? (
+                  <ul className="list">
+                    {d.jobs.map((job: any) => (
+                      <li key={job.id}>
+                        <Link href={`/jobs/${job.id}`}>
+                          {job.metadata?.name ?? job.id}
+                        </Link>{" "}
+                        <Badge value={job.conclusion ?? job.status} />
+                        {job.status === "queued" && job.waiting_reason && (
+                          <p className="muted">
+                            {explainWait(job.waiting_reason, id).text}
+                          </p>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                ) : (
+                  <p className="muted">
+                    Jobs appear here after GitHub reports them.
+                  </p>
+                )}
+              </section>
+              <Disclosure title={`Workflows (${d.workflows.length})`}>
+                {d.workflows.length ? (
+                  <ul className="list">
+                    {d.workflows.map((workflow: any) => (
+                      <li key={workflow.id}>
+                        <Link href={`/workflows/${workflow.id}`}>
+                          {workflow.name}
+                        </Link>{" "}
+                        <Badge value={workflow.state} />
+                      </li>
+                    ))}
+                  </ul>
+                ) : (
+                  <p className="muted">
+                    Add a workflow under .github/workflows and sync the
+                    repository.
+                  </p>
+                )}
+              </Disclosure>
+              <Disclosure title="Runner history">
+                {d.runners.length ? (
+                  <ul className="list">
+                    {d.runners.map((runner: any) => (
+                      <li key={runner.name}>
+                        <Link
+                          href={`/runners/${encodeURIComponent(runner.name)}`}
+                        >
+                          {runner.name}
+                        </Link>{" "}
+                        <Badge value={runner.state} /> {runner.failure_reason}
+                      </li>
+                    ))}
+                  </ul>
+                ) : (
+                  <p className="muted">
+                    Runner history appears after a job uses a self-hosted
+                    runner.
+                  </p>
+                )}
+              </Disclosure>
+            </>,
           ],
+          ["Runner routing", <RepositoryRouting id={id} />],
           [
-            "Jobs",
-            d.jobs.length ? (
-              <ul className="list" key="j">
-                {d.jobs.map((x: any) => (
-                  <li key={x.id}>
-                    <Link href={`/jobs/${x.id}`}>
-                      {x.metadata?.name ?? x.id}
-                    </Link>{" "}
-                    <Badge value={x.conclusion ?? x.status} />{" "}
-                    {x.waiting_reason && (
-                      <span className="muted">Waiting: {x.waiting_reason}</span>
-                    )}
-                  </li>
-                ))}
-              </ul>
-            ) : (
-              <Empty key="j" title="No jobs" />
-            ),
+            "Settings",
+            <>
+              <section className="panel">
+                <h3>Execution policy</h3>
+                <KeyValues
+                  entries={[
+                    ["Server assignment", p.assignment],
+                    ["Concurrent jobs", p.maximum],
+                  ]}
+                />
+                <RepositoryActions row={r} detail />
+              </section>
+              <Disclosure title="Onboarding">
+                <Onboarding id={id} />
+              </Disclosure>
+              <Disclosure title="Build cache">
+                <BuildCacheSettings id={id} />
+                <RepositoryCache id={id} />
+              </Disclosure>
+              <Disclosure title="Advanced configuration and history">
+                <h3>Raw configuration</h3>
+                <pre>{JSON.stringify(r.policy, null, 2)}</pre>
+                <h3>Policy history</h3>
+                {d.policyHistory.length ? (
+                  <ul className="list">
+                    {d.policyHistory.map((entry: any, index: number) => (
+                      <li key={index}>
+                        {new Date(entry.created_at).toLocaleString()} ·{" "}
+                        {entry.policy.trusted ? "Trusted" : "Untrusted"} ·{" "}
+                        {entry.policy.enabled ? "CI enabled" : "CI disabled"} ·{" "}
+                        {entry.policy.assignment ?? "global"}
+                      </li>
+                    ))}
+                  </ul>
+                ) : (
+                  <p className="muted">Policy changes will appear here.</p>
+                )}
+                <AuditFor target={String(r.id)} />
+              </Disclosure>
+            </>,
           ],
-          [
-            "Runner history",
-            d.runners.length ? (
-              <ul className="list" key="h">
-                {d.runners.map((x: any) => (
-                  <li key={x.name}>
-                    <Link href={`/runners/${encodeURIComponent(x.name)}`}>
-                      {x.name}
-                    </Link>{" "}
-                    <Badge value={x.state} />{" "}
-                    {x.failure_reason && (
-                      <span className="muted">{x.failure_reason}</span>
-                    )}
-                  </li>
-                ))}
-              </ul>
-            ) : (
-              <Empty key="h" title="No runners" />
-            ),
-          ],
-          [
-            "Configuration",
-            <pre key="c">{JSON.stringify(r.policy, null, 2)}</pre>,
-          ],
-          [
-            "Policy history",
-            <ul className="list" key="p">
-              {d.policyHistory.map((h: any, i: number) => (
-                <li key={i}>
-                  <span className="muted">
-                    {new Date(h.created_at).toLocaleString()}
-                  </span>{" "}
-                  trusted {String(h.policy.trusted)} · enabled{" "}
-                  {String(h.policy.enabled)} · {h.policy.assignment ?? "global"}
-                </li>
-              ))}
-            </ul>,
-          ],
-          ["Audit", <AuditFor key="a" target={String(r.id)} />],
         ]}
       />
     </>

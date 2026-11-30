@@ -1,8 +1,10 @@
 "use client";
 import Link from "next/link";
+import { ArrowUpRight } from "lucide-react";
 import dynamic from "next/dynamic";
 import { useQuery } from "@tanstack/react-query";
 import { request } from "../../lib/api";
+import { explainWait } from "../job-waiting";
 import { Badge, Failure, Loading, Stat, timeAgo, value } from "../ui";
 
 const Chart = dynamic(() => import("../chart"), {
@@ -21,19 +23,109 @@ export function Overview() {
   const d = q.data;
   return (
     <>
+      <nav className="quick-links" aria-label="Common tasks">
+        <Link className="button" href="/runs">
+          View workflow runs <ArrowUpRight size={15} aria-hidden />
+        </Link>
+        <Link className="button" href="/repositories">
+          Manage repositories <ArrowUpRight size={15} aria-hidden />
+        </Link>
+        <Link className="button" href="/servers">
+          Manage servers <ArrowUpRight size={15} aria-hidden />
+        </Link>
+      </nav>
+      {d.attention && (
+        <section className="panel" aria-labelledby="attention-title">
+          <h2 id="attention-title">Needs attention</h2>
+          {!d.attention.blockedJobs.length &&
+            !d.attention.workers.length &&
+            !d.attention.policyReviews.length && (
+              <p className="muted">
+                No blocked jobs, unhealthy workers, or pending policy reviews.
+              </p>
+            )}
+          <div className="attention-groups">
+            {!!d.attention.blockedJobs.length && (
+              <section>
+                <h3>Blocked jobs</h3>
+                <ul className="list">
+                  {d.attention.blockedJobs.map(
+                    (job: {
+                      id: string;
+                      repository: string;
+                      name: string | null;
+                      reason: string;
+                    }) => (
+                      <li key={job.id}>
+                        <Link href={`/jobs/${job.id}`}>
+                          {job.repository} · {job.name ?? job.id}
+                        </Link>
+                        <p>{explainWait(job.reason).text}</p>
+                      </li>
+                    ),
+                  )}
+                </ul>
+                <Link href="/scheduling?tab=queue&queue=blocked">
+                  View blocked jobs
+                </Link>
+              </section>
+            )}
+            {!!d.attention.workers.length && (
+              <section>
+                <h3>Unhealthy workers</h3>
+                <ul className="list">
+                  {d.attention.workers.map(
+                    (worker: {
+                      id: string;
+                      name: string;
+                      issues: string[];
+                    }) => (
+                      <li key={worker.id}>
+                        <Link href={`/servers/${worker.id}?tab=health`}>
+                          {worker.name}
+                        </Link>
+                        <p>{worker.issues[0]}</p>
+                      </li>
+                    ),
+                  )}
+                </ul>
+                <Link href="/servers">View all servers</Link>
+              </section>
+            )}
+            {!!d.attention.policyReviews.length && (
+              <section>
+                <h3>Policy changes awaiting review</h3>
+                <ul className="list">
+                  {d.attention.policyReviews.map(
+                    (proposal: { id: string; reason: string }) => (
+                      <li key={proposal.id}>
+                        <Link
+                          href={`/planning?tab=policy-reviews&proposal=${encodeURIComponent(proposal.id)}`}
+                        >
+                          {proposal.reason}
+                        </Link>
+                      </li>
+                    ),
+                  )}
+                </ul>
+                <Link href="/planning?tab=policy-reviews">
+                  View policy reviews
+                </Link>
+              </section>
+            )}
+          </div>
+        </section>
+      )}
       <div className="stats">
         <Stat
           label="Repositories"
-          hint={`${d.repositories.eligible} eligible · ${d.repositories.needs_review} need review`}
+          hint={`${d.repositories.eligible} eligible · ${d.repositories.needs_review} need review · ${d.repositories.enabled} enabled`}
         >
           {d.repositories.total}
         </Stat>
-        <Stat label="Trusted / enabled" hint="Repositories allowed to run">
-          {d.repositories.trusted} / {d.repositories.enabled}
-        </Stat>
         <Stat
           label="Servers online"
-          hint={`${d.servers.total} enrolled · ${d.servers.standby} standby`}
+          hint={`${d.servers.total} enrolled · ${d.servers.standby} standby · ${d.runners.active} active runners`}
         >
           {d.servers.online}
         </Stat>
@@ -42,12 +134,6 @@ export function Overview() {
         </Stat>
         <Stat label="Failed (24h)" hint={`${d.jobs.succeeded_24h} succeeded`}>
           {d.jobs.failed_24h}
-        </Stat>
-        <Stat
-          label="Active runners"
-          hint={`${d.capacity.available} slots available of ${d.capacity.globalMaximum}`}
-        >
-          {d.runners.active}
         </Stat>
       </div>
       <div className="grid">
@@ -71,7 +157,11 @@ export function Overview() {
             {d.scheduler.mode} mode · maximum {d.scheduler.maximum} concurrent
             runners
           </p>
-          <Link href="/servers">Manage servers</Link>
+          <p className="muted">
+            {d.capacity.available} of {d.capacity.globalMaximum} runner slots
+            available
+          </p>
+          <Link href="/scheduling">View scheduling</Link>
         </article>
         <article className="panel">
           <h2>Health</h2>

@@ -1,11 +1,43 @@
 "use client";
 
+import Link from "next/link";
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { request } from "../../lib/api";
-import { Confirm, Editor } from "../ui";
+import { useViewParams } from "../../lib/view-params";
+import { Badge, Confirm, Editor, Empty, Loading } from "../ui";
+import { useServerOptions } from "./repositories";
 
-type Settings = Record<string, unknown>;
+type Settings = Record<string, unknown> & {
+  activeServerId: string | null;
+  paused: boolean;
+  mode: string;
+  maximum: number;
+  placementStrategy?: string;
+  defaultProfile: string | null;
+  maxQueueAgeHours: number;
+  failover: { enabled: boolean; fallbackServerId: string | null };
+};
+const policyLabels: Record<string, string> = {
+  mode: "Scheduling mode",
+  placementStrategy: "Placement strategy",
+  maximum: "Maximum concurrent runners",
+  paused: "Pause new jobs",
+  failover: "Automatic failover",
+  enabled: "Enable failover",
+  fallbackServerId: "Backup server",
+  maxQueueAgeHours: "Maximum queue age (hours)",
+};
+const modes = [
+  { value: "single", label: "Single active server" },
+  { value: "automatic", label: "Automatic placement" },
+  { value: "repository", label: "Repository assignments" },
+];
+const strategies = [
+  { value: "priority", label: "Worker priority" },
+  { value: "least-loaded", label: "Least loaded" },
+  { value: "headroom", label: "Most available capacity" },
+];
 type Proposal = {
   id: string;
   proposer: string;
@@ -31,44 +63,78 @@ type Preview = {
 
 export function SchedulerPolicy() {
   const [preview, setPreview] = useState<Preview>();
+  const options = useServerOptions();
+  const proposalId = useViewParams().get("proposal");
+  const selected =
+    proposalId &&
+    /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(proposalId)
+      ? proposalId
+      : null;
   const query = useQuery({
-    queryKey: ["scheduler-policy-proposals"],
+    queryKey: ["scheduler-policy-proposals", selected],
     queryFn: () =>
       request<{
         enforced: boolean;
         user: string;
         current: Settings;
         proposals: Proposal[];
-      }>("planning/policies"),
+      }>(
+        selected
+          ? `planning/policies?proposal=${encodeURIComponent(selected)}`
+          : "planning/policies",
+      ),
     refetchInterval: 20_000,
   });
+  const proposals = query.data?.proposals.filter(
+    (proposal) => !selected || proposal.id === selected,
+  );
   return (
     <section className="panel">
-      <h2>Scheduler policy reviews</h2>
-      <p>
-        Preview a policy change against the current fleet. A second
-        administrator must approve each proposal, including rollbacks.
-      </p>
-      {query.error && <p role="alert">{query.error.message}</p>}
-      {query.data && (
-        <>
+      <div className="section-intro">
+        <div>
+          <h2>Scheduler policy reviews</h2>
           <p>
-            {query.data.enforced
-              ? "Direct scheduler edits are disabled."
-              : "Direct scheduler edits are enabled."}
+            A second administrator approves proposed policy changes and
+            rollbacks.
           </p>
+        </div>
+        {query.data && !selected && (
           <Editor
             title="Preview a scheduler policy"
             label="Preview change"
-            jsonFields={["change"]}
-            initial={{ change: {} }}
-            description='Enter the scheduler settings to change as JSON, for example {"maximum":4}.'
-            submit={async ({ change }) =>
+            submitLabel="Preview changes"
+            primary={!preview}
+            initial={{
+              mode: query.data.current.mode,
+              placementStrategy:
+                query.data.current.placementStrategy ?? "priority",
+              maximum: query.data.current.maximum,
+              paused: query.data.current.paused,
+              defaultProfile: query.data.current.defaultProfile,
+              maxQueueAgeHours: query.data.current.maxQueueAgeHours,
+              failover: query.data.current.failover,
+            }}
+            fieldLabels={policyLabels}
+            optionalGroups={["failover"]}
+            options={{ ...options, mode: modes, placementStrategy: strategies }}
+            description="Adjust the settings you want to change. The next screen shows the effect on eligible repositories and workers."
+            submit={async (change) =>
               setPreview(
                 await request("planning/policies/preview", "POST", change),
               )
             }
           />
+        )}
+      </div>
+      {query.error && <p role="alert">{query.error.message}</p>}
+      {query.isLoading && <Loading label="Loading policy reviews" />}
+      {query.data && (
+        <>
+          <p className="muted">
+            {query.data.enforced
+              ? "Approval is required for scheduler changes."
+              : "Direct scheduler edits are also available."}
+          </p>
           {preview && (
             <>
               <p>
@@ -98,6 +164,7 @@ export function SchedulerPolicy() {
               <Editor
                 title="Request scheduler policy review"
                 label="Request review"
+                primary
                 initial={{ reason: "" }}
                 submit={async ({ reason }) => {
                   const change = Object.fromEntries(
@@ -123,10 +190,35 @@ export function SchedulerPolicy() {
               />
             </>
           )}
+          {selected && (
+            <p>
+              <Link href="/planning?tab=policy-reviews">
+                All policy proposals
+              </Link>
+            </p>
+          )}
+          {proposals?.length === 0 && !preview && (
+            <Empty
+              title={
+                selected ? "Policy proposal not found" : "No policy proposals"
+              }
+            >
+              {selected
+                ? "Check the link or return to all policy proposals."
+                : "Preview a change to start a review."}
+            </Empty>
+          )}
           <ul className="list">
-            {query.data.proposals.map((proposal) => (
+            {proposals?.map((proposal) => (
               <li key={proposal.id}>
-                <strong>{proposal.reason}</strong> · {proposal.status}
+                <strong>{proposal.reason}</strong>{" "}
+                <Badge
+                  value={
+                    proposal.status === "pending"
+                      ? "Awaiting review"
+                      : proposal.status
+                  }
+                />
                 {proposal.reverts && (
                   <span> · Rollback of {proposal.reverts}</span>
                 )}
@@ -141,6 +233,7 @@ export function SchedulerPolicy() {
                     {proposal.proposer !== query.data?.user && (
                       <Confirm
                         label="Approve and apply"
+                        primary={!!selected}
                         detail="Apply the reviewed settings to the scheduler immediately."
                         run={() =>
                           request(
@@ -198,7 +291,12 @@ function PolicyDiff({ before, after }: { before: Settings; after: Settings }) {
             ? []
             : [
                 <div key={key}>
-                  <dt>{key}</dt>
+                  <dt>
+                    {policyLabels[key] ??
+                      (key === "defaultProfile"
+                        ? "Default runner profile"
+                        : key)}
+                  </dt>
                   <dd>
                     {previous ?? "Default"} → {next ?? "Default"}
                   </dd>

@@ -31,13 +31,20 @@ export function Operators() {
       <h2>Repository operators</h2>
       <Editor
         title="Grant repository access"
+        label="Add operator"
+        primary
+        fieldLabels={{
+          githubId: "GitHub account ID",
+          repositories: "Repository IDs",
+          canRetry: "Can retry eligible jobs",
+        }}
         initial={{
           githubId: "",
           repositories: [],
           canRetry: false,
           enabled: true,
         }}
-        description="Enter the immutable GitHub account ID and a JSON array of repository ID strings. The operator signs in with GitHub."
+        description="Enter the numeric GitHub account ID and separate repository IDs with commas. The operator signs in with GitHub."
         submit={save}
       />
       {q.isLoading && <Loading />}
@@ -53,6 +60,11 @@ export function Operators() {
             </p>
             <Editor
               title="Edit operator access"
+              label="Edit access"
+              fieldLabels={{
+                repositories: "Repository IDs",
+                canRetry: "Can retry eligible jobs",
+              }}
               initial={{
                 repositories: account.repositories,
                 canRetry: account.canRetry,
@@ -147,7 +159,7 @@ export function OperatorConsole({ logout }: { logout: () => Promise<void> }) {
     refetchInterval: 30_000,
   });
   return (
-    <main id="content">
+    <main className="content operator-console" id="content">
       <div className="page-subheading">
         <h1>Repository CI</h1>
         <button onClick={() => void logout()}>Sign out</button>

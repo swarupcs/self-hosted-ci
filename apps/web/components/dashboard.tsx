@@ -1,5 +1,13 @@
 "use client";
-import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  Fragment,
+  useId,
+  Suspense,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import {
@@ -35,7 +43,6 @@ import {
   Search,
   RefreshCw,
   Terminal,
-  Box,
   Database,
   X,
   Bell,
@@ -50,8 +57,12 @@ import {
   ScrollText,
   BarChart3,
   ClipboardList,
+  ChevronDown,
+  Plus,
 } from "lucide-react";
 import { toast, Toaster } from "sonner";
+import { findSettings } from "../lib/settings-search";
+import { updateViewParams, useViewParams } from "../lib/view-params";
 import { api, ApiError, onReauthenticate, request, setCsrf } from "../lib/api";
 import {
   Badge,
@@ -60,11 +71,13 @@ import {
   Empty,
   Failure,
   Loading,
+  Tabs,
   keepOpen,
   timeAgo,
 } from "./ui";
+import { explainWait } from "./job-waiting";
 import { Overview } from "./views/overview";
-import { AddServer, ServerActions, ServerDetail } from "./views/servers";
+import { AddServer, ServerDetail } from "./views/servers";
 import {
   BulkRepositories,
   RepositoryActions,
@@ -88,24 +101,39 @@ import { FailureIntelligence } from "./views/failures";
 import { Analytics, Metrics, Security } from "./views/insights";
 import { Backups, Settings } from "./views/settings";
 
-const groups: { label: string; items: [string, string, LucideIcon][] }[] = [
-  { label: "Overview", items: [["overview", "Overview", LayoutDashboard]] },
+type NavigationGroup = { label: string; items: [string, string, LucideIcon][] };
+const groups: NavigationGroup[] = [
+  { label: "Workspace", items: [["overview", "Overview", LayoutDashboard]] },
   {
-    label: "GitHub",
+    label: "CI activity",
     items: [
       ["repositories", "Repositories", GitBranch],
-      ["workflows", "Workflows", Workflow],
       ["runs", "Workflow runs", History],
       ["jobs", "Jobs", ListChecks],
+      ["failures", "Failure intelligence", Activity],
     ],
   },
   {
-    label: "Infrastructure",
+    label: "Workers",
     items: [
       ["servers", "Servers", Server],
-      ["runners", "Runners", Boxes],
-      ["scheduling", "Scheduling", CalendarClock],
+      ["scheduling", "Scheduling", Gauge],
       ["planning", "Planning", CalendarClock],
+    ],
+  },
+];
+const toolGroups: NavigationGroup[] = [
+  {
+    label: "GitHub",
+    items: [
+      ["workflows", "Workflows", Workflow],
+      ["workflow-drift", "Workflow drift", ClipboardList],
+    ],
+  },
+  {
+    label: "Runner setup",
+    items: [
+      ["runners", "Runners", Boxes],
       ["profiles", "Runner profiles", SlidersHorizontal],
       ["images", "Runner images", Layers],
     ],
@@ -116,7 +144,6 @@ const groups: { label: string; items: [string, string, LucideIcon][] }[] = [
       ["activity", "Live activity", Activity],
       ["metrics", "Metrics", Gauge],
       ["logs", "Logs", ScrollText],
-      ["failures", "Failure intelligence", ScrollText],
       ["analytics", "Analytics", BarChart3],
     ],
   },
@@ -124,14 +151,30 @@ const groups: { label: string; items: [string, string, LucideIcon][] }[] = [
     label: "Administration",
     items: [
       ["security", "Security", Shield],
-      ["backups", "Backups", Database],
-      ["audit", "Audit logs", ClipboardList],
-      ["workflow-drift", "Workflow drift", ClipboardList],
       ["operators", "Operators", Shield],
+      ["audit", "Audit logs", ClipboardList],
+      ["backups", "Backups", Database],
       ["settings", "Settings", SettingsIcon],
     ],
   },
 ];
+const pages = [...groups, ...toolGroups].flatMap((group) => group.items);
+const primaryPages = new Set(
+  groups.flatMap((group) => group.items.map(([key]) => key)),
+);
+const descriptions: Record<string, string> = {
+  overview: "Check CI health, queued work, and available runner capacity.",
+  repositories: "Manage access and runner routing for GitHub repositories.",
+  runs: "See the status and results of GitHub Actions runs.",
+  jobs: "Find a job and see where it ran or why it is waiting.",
+  servers: "Connect workers, check their health, and manage capacity.",
+  scheduling: "See how queued jobs are assigned to workers.",
+  planning:
+    "Compare scheduling scenarios, set latency targets, and review policy changes.",
+  profiles: "Configure the image and resources each runner profile uses.",
+  images: "See which runner images are verified on your workers.",
+  failures: "Find failing jobs and inspect the available diagnostics.",
+};
 /** Status filters offered per list; values match the API's filter expression. */
 const filters: Record<string, string[]> = {
   repositories: [
@@ -215,27 +258,9 @@ function Login({ onLogin }: { onLogin: () => void }) {
           Self-Hosted CI
         </div>
         <div>
-          <h1>
-            Your infrastructure.
-            <br />
-            One control plane.
-          </h1>
-          <p>
-            Run private GitHub Actions workloads on servers you own, and see
-            every job, runner and decision in one place.
-          </p>
+          <h1>Self-hosted GitHub Actions</h1>
+          <p>Manage your repositories, workflow runs, and workers.</p>
         </div>
-        <ul>
-          <li>
-            <Box size={17} /> A fresh, single-use runner for every job
-          </li>
-          <li>
-            <Server size={17} /> Workers connect outbound, with no open ports
-          </li>
-          <li>
-            <Shield size={17} /> Trusted repositories only, with an audit trail
-          </li>
-        </ul>
       </section>
       <div className="login-panel">
         {challenge ? (
@@ -503,7 +528,6 @@ function detail(section: string, r: any) {
           {r.effectivePolicy?.override ?? "inherit"} ·{" "}
           {r.policy?.assignment ??
             (r.policy?.serverId ? "dedicated" : "global")}{" "}
-          · {r.queued} queued · {r.running} running{" "}
           {r.latest_conclusion && (
             <>
               · last <Badge value={r.latest_conclusion} />
@@ -531,7 +555,7 @@ function detail(section: string, r: any) {
           {r.server_name
             ? `on ${r.server_name}`
             : r.waiting_reason
-              ? `Waiting: ${r.waiting_reason}`
+              ? explainWait(r.waiting_reason).text
               : JSON.stringify(r.labels)}{" "}
           · {timeAgo(r.updated_at)}
         </span>
@@ -591,12 +615,7 @@ function detail(section: string, r: any) {
 function RowActions({ section, row }: { section: string; row: any }) {
   if (section === "repositories") return <RepositoryActions row={row} />;
   if (section === "servers")
-    return (
-      <div className="actions">
-        <Link href={`/servers/${row.id}`}>Details</Link>
-        <ServerActions server={row} compact />
-      </div>
-    );
+    return <Link href={`/servers/${row.id}`}>Manage server</Link>;
   if (section === "workflows") return <WorkflowActions row={row} />;
   if (section === "runs") return <RunActions row={row} />;
   if (section === "jobs") return <Link href={`/jobs/${row.id}`}>Details</Link>;
@@ -658,32 +677,40 @@ function Table({
   onSelect?: (ids: Set<string>) => void;
 }) {
   const [sorting, setSorting] = useState<SortingState>([]);
+  const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+  const tableId = useId();
   // Column definitions must keep their identity across refreshes. New cell functions would
   // remount every cell, closing any dialog opened from a row. Changing values go through meta.
-  const selectable = !!onSelect;
+  const selectable = section === "repositories";
   const columns = useMemo<ColumnDef<any>[]>(() => {
     const base: ColumnDef<any>[] = [
       {
         id: "identity",
         accessorFn: (r) => identity(section, r),
         header: "Name",
-        cell: (i) => <strong>{String(i.getValue())}</strong>,
+        cell: (i) => {
+          const record = i.row.original;
+          return (
+            <div className="record-name">
+              <strong>{String(i.getValue())}</strong>
+              {section === "repositories" && (
+                <small className="muted">
+                  {record.queued} queued · {record.running} running
+                </small>
+              )}
+            </div>
+          );
+        },
       },
       {
         id: "state",
         accessorFn: (r) => stateOf(section, r),
-        header: "State",
+        header: "Status",
         cell: (i) => <Badge value={i.getValue()} />,
       },
       {
-        id: "detail",
-        header: "Details",
-        enableSorting: false,
-        cell: ({ row }) => detail(section, row.original),
-      },
-      {
         id: "actions",
-        header: "Operations",
+        header: "Next action",
         enableSorting: false,
         cell: ({ row }) => <RowActions section={section} row={row.original} />,
       },
@@ -699,6 +726,7 @@ function Table({
             <input
               type="checkbox"
               aria-label="Select all on this page"
+              disabled={!m.onSelect}
               checked={
                 m.items.length > 0 &&
                 m.items.every((r) => m.selected?.has(String(r.id)))
@@ -719,6 +747,7 @@ function Table({
             <input
               type="checkbox"
               aria-label={"Select " + row.original.name}
+              disabled={!m.onSelect}
               checked={!!m.selected?.has(String(row.original.id))}
               onChange={(e) => {
                 const next = new Set(m.selected);
@@ -745,7 +774,7 @@ function Table({
     getSortedRowModel: getSortedRowModel(),
   });
   return (
-    <div className="table-wrap">
+    <div className="table-wrap records-table">
       <table>
         <thead>
           {table.getHeaderGroups().map((g) => (
@@ -779,32 +808,104 @@ function Table({
           ))}
         </thead>
         <tbody>
-          {table.getRowModel().rows.map((r) => (
-            <tr key={r.id}>
-              {r.getVisibleCells().map((c) => (
-                <td key={c.id}>
-                  {flexRender(c.column.columnDef.cell, c.getContext())}
-                </td>
-              ))}
-            </tr>
-          ))}
+          {table.getRowModel().rows.map((row) => {
+            const id = `${tableId}-${encodeURIComponent(row.id)}`;
+            const open = !!expanded[row.id];
+            return (
+              <Fragment key={row.id}>
+                <tr>
+                  {row.getVisibleCells().map((cell) => (
+                    <td key={cell.id}>
+                      {flexRender(
+                        cell.column.columnDef.cell,
+                        cell.getContext(),
+                      )}
+                      {cell.column.id === "actions" && (
+                        <button
+                          className="record-details"
+                          type="button"
+                          aria-expanded={open}
+                          aria-controls={id}
+                          aria-label={`${open ? "Hide" : "Show"} details for ${identity(section, row.original)}`}
+                          onClick={() =>
+                            setExpanded((previous) => ({
+                              ...previous,
+                              [row.id]: !open,
+                            }))
+                          }
+                        >
+                          {open ? "Hide details" : "Details"}
+                        </button>
+                      )}
+                    </td>
+                  ))}
+                </tr>
+                <tr id={id} hidden={!open} className="record-details-row">
+                  <td colSpan={row.getVisibleCells().length}>
+                    {open && (
+                      <div>
+                        {detail(section, row.original)}
+                        {row.original.id != null && (
+                          <p className="muted">
+                            ID <code>{row.original.id}</code>
+                          </p>
+                        )}
+                      </div>
+                    )}
+                  </td>
+                </tr>
+              </Fragment>
+            );
+          })}
         </tbody>
       </table>
-      {!items.length && <Empty />}
     </div>
   );
 }
+const emptyListHints: Record<string, string> = {
+  repositories: "Use Sync GitHub to discover your repositories.",
+  servers: "Use Add server to connect your first worker.",
+  workflows:
+    "Add a GitHub Actions workflow to a connected repository, then sync GitHub.",
+  runs: "Run a workflow on GitHub. Its results appear after synchronization.",
+  jobs: "Job status appears after a workflow starts on GitHub.",
+  runners: "Runner records appear when a self-hosted job is scheduled.",
+  profiles: "Use Add profile to configure a runner image and resource limits.",
+  images:
+    "Add a runner profile to see its image and which workers have verified it.",
+  logs: "Worker events appear when an enrolled worker reports activity.",
+  activity: "Recent CI and worker activity appears here.",
+  audit: "Administrative changes appear here after they are recorded.",
+};
+
 function List({ section }: { section: string }) {
-  const [page, setPage] = useState(0),
-    [input, setInput] = useState(""),
-    [query, setQuery] = useState(""),
-    [filter, setFilter] = useState(""),
-    [selected, setSelected] = useState<Set<string>>(new Set());
+  const params = useViewParams();
+  const rawPage = Number(params.get("page") ?? 0);
+  const page =
+    Number.isInteger(rawPage) && rawPage > 0 && rawPage <= 100000 ? rawPage : 0;
+  const input = (params.get("q") ?? "").slice(0, 100);
+  const activeFilter = params.get("filter") ?? "";
+  const filter = filters[section]?.includes(activeFilter) ? activeFilter : "";
+  const [query, setQuery] = useState(input);
+  const [searchField, setSearchField] = useState(input);
+  const [selection, setSelection] = useState<{
+    key: string;
+    ids: Set<string>;
+  }>();
+  const selectionKey = JSON.stringify([page, input, filter]);
+  if (selection && selection.key !== selectionKey) setSelection(undefined);
+  const selected =
+    selection?.key === selectionKey ? selection.ids : new Set<string>();
+  const setSelected = (ids: Set<string>) =>
+    setSelection({ key: selectionKey, ids });
   useEffect(() => {
-    const t = setTimeout(() => {
-      setQuery(input);
-      setPage(0);
-    }, 300);
+    setSearchField(
+      (new URLSearchParams(window.location.search).get("q") ?? "").slice(
+        0,
+        100,
+      ),
+    );
+    const t = setTimeout(() => setQuery(input), 300);
     return () => clearTimeout(t);
   }, [input]);
   const q = useQuery({
@@ -823,9 +924,13 @@ function List({ section }: { section: string }) {
           <Search size={17} />
           <input
             aria-label="Search all records"
-            placeholder="Search all records…"
-            value={input}
-            onChange={(e) => setInput(e.target.value)}
+            placeholder={`Search ${pages.find(([key]) => key === section)?.[1].toLowerCase() ?? "records"}…`}
+            value={searchField}
+            maxLength={100}
+            onChange={(e) => {
+              setSearchField(e.target.value);
+              updateViewParams({ q: e.target.value, page: null }, true);
+            }}
           />
         </label>
         {filters[section] && (
@@ -834,15 +939,23 @@ function List({ section }: { section: string }) {
             <select
               aria-label="Filter by state"
               value={filter}
-              onChange={(e) => {
-                setFilter(e.target.value);
-                setPage(0);
-              }}
+              onChange={(e) =>
+                updateViewParams({ filter: e.target.value, page: null })
+              }
             >
-              <option value="">All states</option>
+              <option value="">
+                {["profiles", "images"].includes(section)
+                  ? "All architectures"
+                  : "All states"}
+              </option>
               {filters[section]!.map((f) => (
                 <option key={f} value={f}>
-                  {f.replaceAll("_", " ").replaceAll("-", " ")}
+                  {f.startsWith("visibility:")
+                    ? `${f.slice(11).replace(/^./, (letter) => letter.toUpperCase())} visibility`
+                    : f
+                        .replaceAll("_", " ")
+                        .replaceAll("-", " ")
+                        .replace(/^./, (letter) => letter.toUpperCase())}
                 </option>
               ))}
             </select>
@@ -853,12 +966,14 @@ function List({ section }: { section: string }) {
           {section === "repositories" && (
             <Confirm
               label="Sync GitHub"
+              primary
               detail="Discover repositories and refresh workflow activity using the configured GitHub App."
               run={() => request("github/sync", "POST", {})}
             />
           )}
           {section === "profiles" && (
             <Editor
+              primary
               title="Add approved profile"
               label="Add profile"
               initial={{
@@ -894,7 +1009,7 @@ function List({ section }: { section: string }) {
             </button>
           )}
           <button aria-label="Refresh records" onClick={() => q.refetch()}>
-            <RefreshCw size={16} />
+            <RefreshCw size={16} aria-hidden /> Refresh
           </button>
         </div>
       </div>
@@ -921,24 +1036,62 @@ function List({ section }: { section: string }) {
         <Failure error={q.error} retry={() => q.refetch()} />
       ) : (
         <>
-          <Table
-            section={section}
-            items={q.data.items ?? []}
-            selected={section === "repositories" ? selected : undefined}
-            onSelect={section === "repositories" ? setSelected : undefined}
-          />
-          <div className="pagination">
-            <button disabled={page === 0} onClick={() => setPage((p) => p - 1)}>
-              Previous
-            </button>
-            <span>Page {page + 1}</span>
-            <button
-              disabled={!q.data.hasMore}
-              onClick={() => setPage((p) => p + 1)}
-            >
-              Next
-            </button>
-          </div>
+          {q.data.items?.length ? (
+            <Table
+              section={section}
+              items={q.data.items ?? []}
+              selected={section === "repositories" ? selected : undefined}
+              onSelect={
+                section === "repositories" &&
+                !q.isPlaceholderData &&
+                input === query
+                  ? setSelected
+                  : undefined
+              }
+            />
+          ) : (
+            <div className="records-empty">
+              <Empty
+                title={
+                  query || filter ? "No matching records" : "No records yet"
+                }
+              >
+                {query || filter
+                  ? "Try a different search or clear the current filters."
+                  : (emptyListHints[section] ??
+                    "Records appear here after activity is recorded.")}
+              </Empty>
+              {(query || filter) && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    updateViewParams({ q: null, filter: null, page: null })
+                  }
+                >
+                  Clear filters
+                </button>
+              )}
+            </div>
+          )}
+          {(page > 0 || q.data.hasMore) && (
+            <div className="pagination">
+              <button
+                disabled={page === 0}
+                onClick={() =>
+                  updateViewParams({ page: page > 1 ? String(page - 1) : null })
+                }
+              >
+                Previous
+              </button>
+              <span>Page {page + 1}</span>
+              <button
+                disabled={!q.data.hasMore || page === 100000}
+                onClick={() => updateViewParams({ page: String(page + 1) })}
+              >
+                Next
+              </button>
+            </div>
+          )}
         </>
       )}
     </>
@@ -961,11 +1114,15 @@ function Content({ section, id }: { section: string; id?: string }) {
       return <Overview />;
     case "planning":
       return (
-        <>
-          <Planning />
-          <ServiceTargets />
-          <SchedulerPolicy />
-        </>
+        <Tabs
+          label="Planning tools"
+          keepMounted
+          tabs={[
+            ["Replay and cost", <Planning key="replay" />],
+            ["Latency targets", <ServiceTargets key="targets" />],
+            ["Policy reviews", <SchedulerPolicy key="policy" />],
+          ]}
+        />
       );
     case "scheduling":
       return <Scheduling />;
@@ -1012,13 +1169,17 @@ function CommandPalette() {
     queryFn: () => request("search?q=" + encodeURIComponent(term)),
     enabled: open && term.length >= 2,
   });
+  const settings = findSettings(input);
   const href = (r: any) => `/${r.kind}/${encodeURIComponent(r.id)}`;
   return (
     <Dialog.Root open={open} onOpenChange={setOpen}>
       <Dialog.Trigger asChild>
-        <button aria-label="Search platform">
+        <button
+          aria-label="Search platform"
+          title="Search pages, settings, and records"
+        >
           <Search size={16} />
-          Search <kbd>Ctrl K</kbd>
+          <span className="header-action-label">Search</span> <kbd>Ctrl K</kbd>
         </button>
       </Dialog.Trigger>
       <Dialog.Portal>
@@ -1026,19 +1187,34 @@ function CommandPalette() {
         <Dialog.Content className="dialog" onInteractOutside={keepOpen}>
           <Dialog.Title>Search your CI platform</Dialog.Title>
           <Dialog.Description>
-            Find repositories, workflows, servers and runners, or jump to a
-            page.
+            Find a repository, workflow, worker, page, or setting.
           </Dialog.Description>
           <input
             aria-label="Search platform records"
             autoFocus
             value={input}
             onChange={(e) => setInput(e.target.value)}
-            placeholder="Repository, server, workflow…"
+            placeholder="Repository, server, or setting…"
+            maxLength={100}
           />
+          {!!settings.length && (
+            <nav aria-label="Matching settings" className="settings-results">
+              <h3>Settings</h3>
+              {settings.map(([label, href, location]) => (
+                <Dialog.Close asChild key={label}>
+                  <Link className="search-result" href={href}>
+                    <span>{label}</span>
+                    <small>{location}</small>
+                  </Link>
+                </Dialog.Close>
+              ))}
+            </nav>
+          )}
           <nav className="palette-results" aria-label="Pages">
-            {groups
-              .flatMap((g) => g.items)
+            {(input.trim()
+              ? pages
+              : pages.filter(([key]) => primaryPages.has(key))
+            )
               .filter((i) => i[1].toLowerCase().includes(input.toLowerCase()))
               .map((i) => (
                 <Dialog.Close asChild key={i[0]}>
@@ -1055,9 +1231,10 @@ function CommandPalette() {
               </Link>
             </Dialog.Close>
           ))}
-          {term.length >= 2 && !q.isFetching && q.data?.items?.length === 0 && (
-            <p>No matching records.</p>
-          )}
+          {term.length >= 2 &&
+            !settings.length &&
+            !q.isFetching &&
+            q.data?.items?.length === 0 && <p>No matching records.</p>}
           <Dialog.Close asChild>
             <button>Close</button>
           </Dialog.Close>
@@ -1078,8 +1255,9 @@ function Notifications() {
   return (
     <Dialog.Root open={open} onOpenChange={setOpen}>
       <Dialog.Trigger asChild>
-        <button aria-label="Notifications">
-          <Bell size={16} />{" "}
+        <button aria-label="Notifications" title="Notifications">
+          <Bell size={16} />
+          <span className="header-action-label">Alerts</span>
           {unread > 0 && <span className="badge">{unread}</span>}
         </button>
       </Dialog.Trigger>
@@ -1117,11 +1295,63 @@ function Notifications() {
     </Dialog.Root>
   );
 }
+function NavigationLinks({
+  groups,
+  section,
+  onNavigate,
+}: {
+  groups: NavigationGroup[];
+  section: string;
+  onNavigate: () => void;
+}) {
+  return groups.map((group) => (
+    <div className="nav-group" key={group.label}>
+      {group.label !== "Workspace" && <p>{group.label}</p>}
+      {group.items.map(([key, label, Icon]) => (
+        <Link
+          key={key}
+          href={"/" + key}
+          aria-current={section === key ? "page" : undefined}
+          className={section === key ? "selected" : ""}
+          onClick={onNavigate}
+        >
+          <Icon size={17} aria-hidden />
+          {label}
+        </Link>
+      ))}
+    </div>
+  ));
+}
 function Shell({ section, id }: { section: string; id?: string }) {
   const [session, setSession] = useState<any | null | false>(null),
     [menu, setMenu] = useState(false),
+    [toolsOverride, setToolsOverride] = useState<{
+      section: string;
+      open: boolean;
+    }>(),
     [dark, setDark] = useState<boolean | null>(null),
     [live, setLive] = useState(false);
+  const menuButton = useRef<HTMLButtonElement>(null);
+  const toolsOpen =
+    toolsOverride?.section === section
+      ? toolsOverride.open
+      : !primaryPages.has(section);
+  const closeMenu = () => setMenu(false);
+  useEffect(() => {
+    if (!menu) return;
+    document
+      .querySelector<HTMLElement>(
+        "#sidebar [aria-current=page], #sidebar .brand",
+      )
+      ?.focus();
+    const handleEscape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+      setMenu(false);
+      menuButton.current?.focus();
+    };
+    window.addEventListener("keydown", handleEscape);
+    return () => window.removeEventListener("keydown", handleEscape);
+  }, [menu]);
   const client = useQueryClient();
   useEffect(() => {
     const expire = () => {
@@ -1191,8 +1421,7 @@ function Shell({ section, id }: { section: string; id?: string }) {
       events.close();
     };
   }, [session, client]);
-  const all = groups.flatMap((g) => g.items),
-    current = all.find((i) => i[0] === section);
+  const current = pages.find((i) => i[0] === section);
   if (session === null)
     return (
       <main className="session-check">
@@ -1224,52 +1453,55 @@ function Shell({ section, id }: { section: string; id?: string }) {
       <a className="skip" href="#content">
         Skip to content
       </a>
-      <aside className={menu ? "open" : ""}>
-        <Link href="/" className="brand">
+      {menu && <div className="nav-backdrop" aria-hidden onClick={closeMenu} />}
+      <aside className={menu ? "open" : ""} id="sidebar">
+        <Link href="/" className="brand" onClick={closeMenu}>
           <span className="brand-icon">
-            <Terminal size={22} />
+            <Terminal size={20} aria-hidden />
           </span>
           Self-Hosted CI
         </Link>
-        <div className="workspace">
-          Personal infrastructure <span>PRIVATE</span>
-        </div>
-        <nav aria-label="Main navigation">
-          {groups.map((g) => (
-            <div className="nav-group" key={g.label}>
-              <p>{g.label}</p>
-              {g.items.map(([key, label, Icon]) => (
-                <Link
-                  aria-current={section === key ? "page" : undefined}
-                  className={section === key ? "selected" : ""}
-                  onClick={() => setMenu(false)}
-                  key={key}
-                  href={"/" + key}
-                >
-                  <Icon size={17} />
-                  {label}
-                </Link>
-              ))}
-            </div>
-          ))}
+        <nav aria-label="Main navigation" className="main-navigation">
+          <NavigationLinks
+            groups={groups}
+            section={section}
+            onNavigate={closeMenu}
+          />
+          <button
+            type="button"
+            className="nav-disclosure"
+            aria-expanded={toolsOpen}
+            aria-controls="advanced-navigation"
+            onClick={() => setToolsOverride({ section, open: !toolsOpen })}
+          >
+            <Plus size={17} aria-hidden /> More tools{" "}
+            <ChevronDown size={16} aria-hidden />
+          </button>
+          <div id="advanced-navigation" hidden={!toolsOpen}>
+            <NavigationLinks
+              groups={toolGroups}
+              section={section}
+              onNavigate={closeMenu}
+            />
+          </div>
         </nav>
-        <div className="sidebar-foot">
-          <Shield size={16} /> Private control plane
-        </div>
       </aside>
       <div className="main">
         <header>
           <div className="actions">
             <button
+              ref={menuButton}
               className="mobile"
               aria-label="Toggle navigation"
+              aria-expanded={menu}
+              aria-controls="sidebar"
               onClick={() => setMenu(!menu)}
             >
               {menu ? <X /> : <Menu />}
             </button>
             <nav aria-label="Breadcrumb" className="breadcrumbs">
-              <Link href="/">Workspace</Link>
-              <span>/</span>
+              {id && <Link href="/">Home</Link>}
+              {id && <span aria-hidden>/</span>}
               {id ? (
                 <Link href={"/" + section}>{current?.[1]}</Link>
               ) : (
@@ -1295,11 +1527,16 @@ function Shell({ section, id }: { section: string; id?: string }) {
             />
             <CommandPalette />
             <Notifications />
-            <button aria-label="Toggle theme" onClick={() => setDark(!dark)}>
+            <button
+              aria-label="Toggle theme"
+              title={dark ? "Use light theme" : "Use dark theme"}
+              onClick={() => setDark(!dark)}
+            >
               {dark ? <Sun size={18} /> : <Moon size={18} />}
             </button>
             <button
               aria-label="Sign out"
+              title="Sign out"
               onClick={async () => {
                 await request("auth/logout", "POST", {});
                 client.clear();
@@ -1313,30 +1550,20 @@ function Shell({ section, id }: { section: string; id?: string }) {
         <main className="content" id="content">
           <div className="page-heading">
             <div>
-              <p className="eyebrow">SELF-HOSTED CI / CONTROL PLANE</p>
               <h1>{current?.[1] ?? "Page not found"}</h1>
-              <p className="muted">
-                {section === "overview"
-                  ? "Your repositories, runners and execution infrastructure at a glance."
-                  : "Manage " +
-                    (current?.[1].toLowerCase() ?? "infrastructure") +
-                    " across your CI platform."}
-              </p>
+              {!id && descriptions[section] && (
+                <p className="muted">{descriptions[section]}</p>
+              )}
             </div>
-            <span className="private-label">
-              <Shield size={15} /> Administrator
-            </span>
           </div>
           {current ? (
-            <Content key={section + (id ?? "")} section={section} id={id} />
+            <Suspense fallback={<Loading />}>
+              <Content key={section + (id ?? "")} section={section} id={id} />
+            </Suspense>
           ) : (
             <Link href="/">Return to overview</Link>
           )}
         </main>
-        <footer>
-          Self-Hosted CI{" "}
-          <span>PostgreSQL backed · Outbound worker protocol v1</span>
-        </footer>
       </div>
       <Reauthenticate method={session.method} twoStep={!!session.twoStep} />
     </div>

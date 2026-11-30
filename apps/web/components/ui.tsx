@@ -1,9 +1,16 @@
 "use client";
-import { useState, useId, type ReactNode } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useState,
+  useId,
+  type ReactNode,
+} from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import { useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { Box } from "lucide-react";
+import { updateViewParams, useViewParams } from "../lib/view-params";
 import { fieldLabel, Fields } from "./fields";
 
 /**
@@ -105,40 +112,127 @@ export function Failure({
 export function Loading({ label = "Loading records" }: { label?: string }) {
   return <div className="skeleton" aria-label={label} role="status" />;
 }
-export function Tabs({ tabs }: { tabs: [string, ReactNode][] }) {
-  const [selected, setSelected] = useState(0),
-    id = useId();
+const openDrafts = new Set<() => void>();
+export function Disclosure({
+  title,
+  children,
+}: {
+  title: string;
+  children: ReactNode;
+}) {
+  const [visited, setVisited] = useState(false);
+  return (
+    <details
+      className="panel detail-disclosure"
+      onToggle={(event) => {
+        if (event.currentTarget.open) setVisited(true);
+      }}
+    >
+      <summary>{title}</summary>
+      {visited && <div className="disclosure-content">{children}</div>}
+    </details>
+  );
+}
+
+export function useSettingTarget(id?: string) {
+  const target = useViewParams().get("setting");
+  useEffect(() => {
+    if (!id || target !== id) return;
+    const control = document.getElementById(id);
+    control?.focus({ preventScroll: true });
+    control?.scrollIntoView({ block: "center" });
+  }, [id, target]);
+}
+
+export function Tabs({
+  tabs,
+  label = "Sections",
+  keepMounted = false,
+  aliases,
+}: {
+  tabs: [string, ReactNode, string?][];
+  label?: string;
+  keepMounted?: boolean;
+  aliases?: Record<string, string>;
+}) {
+  const params = useViewParams();
+  const slugs = tabs.map(
+    ([name, , slug]) =>
+      slug ??
+      name
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "-")
+        .replace(/-$/, ""),
+  );
+  const tab = params.get("tab") ?? "";
+  const requested = Math.max(0, slugs.indexOf(aliases?.[tab] ?? tab));
+  const [selected, setSelected] = useState(requested);
+  const selectedTab = slugs[selected] ?? null;
+  useLayoutEffect(() => {
+    if (requested === selected) return;
+    if (
+      openDrafts.size &&
+      !window.confirm("Discard unsaved changes and switch tabs?")
+    ) {
+      updateViewParams({ tab: selectedTab }, true);
+      return;
+    }
+    for (const discard of openDrafts) discard();
+    setSelected(requested);
+  }, [requested, selected, selectedTab]);
+  const [visited, setVisited] = useState(() => new Set([selected]));
+  if (keepMounted && !visited.has(selected))
+    setVisited(new Set([...visited, selected]));
+  const id = useId();
+  const activate = (index: number) => {
+    if (selected !== index)
+      updateViewParams({ tab: slugs[index] ?? null, setting: null });
+  };
   return (
     <div className="tabs">
-      <div role="tablist" aria-label="Sections" className="tablist">
-        {tabs.map(([label], i) => (
+      <div role="tablist" aria-label={label} className="tablist">
+        {tabs.map(([name], index) => (
           <button
-            key={label}
+            type="button"
+            key={name}
             role="tab"
-            id={`${id}-tab-${i}`}
-            aria-selected={selected === i}
-            aria-controls={`${id}-panel-${i}`}
-            tabIndex={selected === i ? 0 : -1}
-            className={selected === i ? "selected" : ""}
-            onClick={() => setSelected(i)}
-            onKeyDown={(e) => {
-              if (e.key === "ArrowRight")
-                setSelected((selected + 1) % tabs.length);
-              if (e.key === "ArrowLeft")
-                setSelected((selected - 1 + tabs.length) % tabs.length);
+            id={`${id}-tab-${index}`}
+            aria-selected={selected === index}
+            aria-controls={`${id}-panel-${index}`}
+            tabIndex={selected === index ? 0 : -1}
+            className={selected === index ? "selected" : ""}
+            onClick={() => activate(index)}
+            onKeyDown={(event) => {
+              const keys: Record<string, number> = {
+                ArrowRight: (index + 1) % tabs.length,
+                ArrowLeft: (index - 1 + tabs.length) % tabs.length,
+                Home: 0,
+                End: tabs.length - 1,
+              };
+              const next = keys[event.key];
+              if (next === undefined) return;
+              event.preventDefault();
+              activate(next);
+              document.getElementById(`${id}-tab-${next}`)?.focus();
             }}
           >
-            {label}
+            {name}
           </button>
         ))}
       </div>
-      <div
-        role="tabpanel"
-        id={`${id}-panel-${selected}`}
-        aria-labelledby={`${id}-tab-${selected}`}
-      >
-        {tabs[selected]?.[1]}
-      </div>
+      {tabs.map(([name, content], index) => (
+        <div
+          key={name}
+          role="tabpanel"
+          id={`${id}-panel-${index}`}
+          aria-labelledby={`${id}-tab-${index}`}
+          tabIndex={0}
+          hidden={selected !== index}
+        >
+          {(selected === index || (keepMounted && visited.has(index))) &&
+            content}
+        </div>
+      ))}
     </div>
   );
 }
@@ -148,19 +242,22 @@ export function Confirm({
   run,
   danger,
   confirmText,
+  primary,
   children,
 }: {
   label: string;
   detail: string;
   run: () => Promise<unknown>;
   danger?: boolean;
+  primary?: boolean;
   /** When set, the administrator must type this exact text to confirm. */
   confirmText?: string;
   children?: ReactNode;
 }) {
   const [open, setOpen] = useState(false),
     [busy, setBusy] = useState(false),
-    [typed, setTyped] = useState("");
+    [typed, setTyped] = useState(""),
+    [error, setError] = useState("");
   const client = useQueryClient();
   return (
     <Dialog.Root
@@ -168,10 +265,13 @@ export function Confirm({
       onOpenChange={(v) => {
         setOpen(v);
         setTyped("");
+        setError("");
       }}
     >
       <Dialog.Trigger asChild>
-        <button className={danger ? "danger" : undefined}>{label}</button>
+        <button className={danger ? "danger" : primary ? "primary" : undefined}>
+          {label}
+        </button>
       </Dialog.Trigger>
       <Dialog.Portal>
         <Dialog.Overlay className="overlay" />
@@ -189,6 +289,11 @@ export function Confirm({
               />
             </label>
           )}
+          {error && (
+            <p className="form-error" role="alert">
+              {error}
+            </p>
+          )}
           <div className="actions">
             <Dialog.Close asChild>
               <button>Cancel</button>
@@ -197,6 +302,7 @@ export function Confirm({
               className={danger ? "danger primary" : "primary"}
               disabled={busy || (!!confirmText && typed !== confirmText)}
               onClick={async () => {
+                setError("");
                 setBusy(true);
                 try {
                   await run();
@@ -204,13 +310,13 @@ export function Confirm({
                   toast.success("Request accepted");
                   setOpen(false);
                 } catch (e) {
-                  toast.error((e as Error).message);
+                  setError((e as Error).message);
                 } finally {
                   setBusy(false);
                 }
               }}
             >
-              Confirm
+              {busy ? "Working…" : label}
             </button>
           </div>
         </Dialog.Content>
@@ -218,7 +324,62 @@ export function Confirm({
     </Dialog.Root>
   );
 }
+export function MoreActions({ children }: { children: ReactNode }) {
+  return (
+    <details className="more-actions">
+      <summary>More actions</summary>
+      <div className="actions">{children}</div>
+    </details>
+  );
+}
 export type Options = Record<string, { value: string; label: string }[]>;
+type Change = { key: string; path: string[]; before: unknown; after: unknown };
+
+function editChanges(
+  before: Record<string, unknown>,
+  after: Record<string, unknown>,
+  prefix: string[] = [],
+): Change[] {
+  return [...new Set([...Object.keys(before), ...Object.keys(after)])].flatMap(
+    (key) => {
+      const previous = before[key],
+        next = after[key];
+      const path = [...prefix, key];
+      if (JSON.stringify(previous) === JSON.stringify(next)) return [];
+      if (
+        previous &&
+        next &&
+        typeof previous === "object" &&
+        typeof next === "object" &&
+        !Array.isArray(previous) &&
+        !Array.isArray(next)
+      ) {
+        return editChanges(
+          previous as Record<string, unknown>,
+          next as Record<string, unknown>,
+          path,
+        );
+      }
+      return [{ key, path, before: previous, after: next }];
+    },
+  );
+}
+
+function displayEditValue(
+  value: unknown,
+  options: Options[string] | undefined,
+): string {
+  if (Array.isArray(value))
+    return value.length
+      ? value.map((item) => displayEditValue(item, options)).join(", ")
+      : "None";
+  if (value == null || value === "") return "None";
+  if (typeof value === "boolean") return value ? "Yes" : "No";
+  return (
+    options?.find((option) => option.value === value)?.label ??
+    (typeof value === "object" ? JSON.stringify(value) : String(value))
+  );
+}
 export function Editor({
   title,
   initial,
@@ -227,7 +388,13 @@ export function Editor({
   options,
   description,
   onDone,
-  jsonFields = [],
+  primary,
+  submitLabel = "Save changes",
+  fieldLabels,
+  numberFields,
+  optionalGroups,
+  controlId,
+  reviewChanges = false,
 }: {
   title: string;
   initial: Record<string, any>;
@@ -236,31 +403,66 @@ export function Editor({
   options?: Options;
   description?: string;
   onDone?: (result: unknown) => void;
-  jsonFields?: string[];
+  primary?: boolean;
+  submitLabel?: string;
+  fieldLabels?: Record<string, string>;
+  numberFields?: string[];
+  optionalGroups?: string[];
+  controlId?: string;
+  reviewChanges?: boolean;
 }) {
   const [open, setOpen] = useState(false),
     [values, setValues] = useState(initial),
-    [busy, setBusy] = useState(false);
+    [baseline, setBaseline] = useState(initial),
+    [busy, setBusy] = useState(false),
+    [error, setError] = useState(""),
+    [reviewing, setReviewing] = useState(false),
+    [discarding, setDiscarding] = useState(false);
   const client = useQueryClient();
+  useSettingTarget(controlId);
+  const changes = open ? editChanges(baseline, values) : [];
+  const dirty = changes.length > 0;
+  useEffect(() => {
+    if (!dirty) return;
+    const discard = () => setOpen(false);
+    const warn = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = "";
+    };
+    openDrafts.add(discard);
+    window.addEventListener("beforeunload", warn);
+    return () => {
+      openDrafts.delete(discard);
+      window.removeEventListener("beforeunload", warn);
+    };
+  }, [dirty]);
   return (
     <Dialog.Root
       open={open}
       onOpenChange={(next) => {
+        if (!next && busy) return;
+        if (!next && dirty) {
+          setDiscarding(true);
+          return;
+        }
         setOpen(next);
-        if (next)
-          setValues({
-            ...initial,
-            ...Object.fromEntries(
-              jsonFields.map((key) => [
-                key,
-                JSON.stringify(initial[key], null, 2),
-              ]),
-            ),
-          });
+        setError("");
+        if (next) {
+          setValues(initial);
+          setBaseline(initial);
+          setReviewing(false);
+          setDiscarding(false);
+        }
       }}
     >
       <Dialog.Trigger asChild>
-        <button>{label}</button>
+        <button
+          id={controlId}
+          type="button"
+          className={primary ? "primary" : undefined}
+        >
+          {label}
+        </button>
       </Dialog.Trigger>
       <Dialog.Portal>
         <Dialog.Overlay className="overlay" />
@@ -273,44 +475,110 @@ export function Editor({
           <form
             onSubmit={async (e) => {
               e.preventDefault();
+              if (discarding || busy) return;
+              setError("");
+              if (reviewChanges && !reviewing) {
+                if (dirty) setReviewing(true);
+                return;
+              }
               setBusy(true);
               try {
-                const parsed = { ...values };
-                for (const key of jsonFields) {
-                  try {
-                    parsed[key] = JSON.parse(values[key]);
-                  } catch {
-                    throw new Error(
-                      `${fieldLabel(key)} must contain valid JSON`,
-                    );
-                  }
-                }
-                const result = await submit(parsed);
+                const result = await submit(values);
                 await client.invalidateQueries();
                 toast.success("Saved");
                 setOpen(false);
                 onDone?.(result);
               } catch (error) {
-                toast.error((error as Error).message);
+                setError((error as Error).message);
               } finally {
                 setBusy(false);
               }
             }}
           >
-            <Fields
-              value={values}
-              onChange={setValues}
-              options={options}
-              jsonFields={jsonFields}
-            />
-            <div className="actions">
-              <Dialog.Close asChild>
-                <button type="button">Cancel</button>
-              </Dialog.Close>
-              <button type="submit" className="primary" disabled={busy}>
-                Save changes
-              </button>
-            </div>
+            {reviewing ? (
+              <section className="change-review" aria-label="Review changes">
+                <h3>Review changes</h3>
+                <dl className="kv">
+                  {changes.map(({ key, path, before, after }) => (
+                    <div key={path.join(".")}>
+                      <dt>
+                        {path
+                          .map(
+                            (part) => fieldLabels?.[part] ?? fieldLabel(part),
+                          )
+                          .join(" · ")}
+                      </dt>
+                      <dd>
+                        {displayEditValue(before, options?.[key])} →{" "}
+                        {displayEditValue(after, options?.[key])}
+                      </dd>
+                    </div>
+                  ))}
+                </dl>
+              </section>
+            ) : (
+              <Fields
+                value={values}
+                onChange={setValues}
+                options={options}
+                labels={fieldLabels}
+                numberFields={numberFields}
+                optionalGroups={optionalGroups}
+              />
+            )}
+            {error && (
+              <p className="form-error" role="alert">
+                {error}
+              </p>
+            )}
+            {discarding ? (
+              <div className="notice" role="alert">
+                <p>Discard your unsaved changes?</p>
+                <div className="actions">
+                  <button type="button" onClick={() => setDiscarding(false)}>
+                    Keep editing
+                  </button>
+                  <button
+                    className="danger"
+                    type="button"
+                    onClick={() => {
+                      setDiscarding(false);
+                      setOpen(false);
+                    }}
+                  >
+                    Discard changes
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="actions">
+                <Dialog.Close asChild>
+                  <button type="button" disabled={busy}>
+                    Cancel
+                  </button>
+                </Dialog.Close>
+                {reviewing && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => setReviewing(false)}
+                  >
+                    Back to edit
+                  </button>
+                )}
+                <button
+                  type="submit"
+                  className="primary"
+                  disabled={busy || (reviewChanges && !dirty)}
+                >
+                  {busy
+                    ? "Working…"
+                    : reviewChanges && !reviewing
+                      ? "Review changes"
+                      : submitLabel}
+                </button>
+              </div>
+            )}
           </form>
         </Dialog.Content>
       </Dialog.Portal>

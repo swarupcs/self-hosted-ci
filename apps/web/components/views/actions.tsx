@@ -12,11 +12,13 @@ import {
   Failure,
   KeyValues,
   Loading,
+  MoreActions,
   Tabs,
   duration,
   timeAgo,
 } from "../ui";
 
+import { explainWait, JobWaiting } from "../job-waiting";
 import { CiObservations } from "./ci-observations";
 import { JobIntelligence } from "./failures";
 import { BuildProvenance } from "./provenance";
@@ -59,33 +61,43 @@ function PermissionNotice({ operation }: { operation: string }) {
     </p>
   ) : null;
 }
-export function WorkflowActions({ row }: { row: any }) {
+export function WorkflowActions({
+  row,
+  prominent,
+}: {
+  row: any;
+  prominent?: boolean;
+}) {
   return (
     <div className="actions">
       <Editor
         title="Dispatch workflow"
-        label="Dispatch"
+        label="Run workflow"
+        primary={prominent}
         description="Only workflows with a workflow_dispatch trigger accept dispatch. Inputs must match the workflow definition."
         initial={{ ref: "main", inputs: {} }}
         submit={(v) => request(`workflows/${row.id}/dispatch`, "POST", v)}
       />
-      {row.state === "active" ? (
-        <Confirm
-          label="Disable"
-          detail="Disable this workflow on GitHub. Scheduled and push triggers stop until it is enabled again."
-          run={() =>
-            request(`workflows/${row.id}/state`, "POST", { enabled: false })
-          }
-        />
-      ) : (
-        <Confirm
-          label="Enable"
-          detail="Enable this workflow on GitHub."
-          run={() =>
-            request(`workflows/${row.id}/state`, "POST", { enabled: true })
-          }
-        />
-      )}
+      <MoreActions>
+        {row.state === "active" ? (
+          <Confirm
+            label="Disable workflow"
+            danger
+            detail="Disable this workflow on GitHub. Scheduled and push triggers stop until it is enabled again."
+            run={() =>
+              request(`workflows/${row.id}/state`, "POST", { enabled: false })
+            }
+          />
+        ) : (
+          <Confirm
+            label="Enable workflow"
+            detail="Enable this workflow on GitHub."
+            run={() =>
+              request(`workflows/${row.id}/state`, "POST", { enabled: true })
+            }
+          />
+        )}
+      </MoreActions>
       <Link href={`/workflows/${row.id}`}>Details</Link>
     </div>
   );
@@ -116,7 +128,7 @@ export function WorkflowDetail({ id }: { id: string }) {
           <Badge value={w.state} /> <code>{w.path}</code>
         </p>
       </div>
-      <WorkflowActions row={w} />
+      <WorkflowActions row={w} prominent />
       <PermissionNotice operation="dispatch" />
       <OperationStates target={String(id)} />
       <Tabs
@@ -188,7 +200,13 @@ export function WorkflowDetail({ id }: { id: string }) {
     </>
   );
 }
-export function RunActions({ row }: { row: any }) {
+export function RunActions({
+  row,
+  prominent,
+}: {
+  row: any;
+  prominent?: boolean;
+}) {
   const running = [
     "queued",
     "in_progress",
@@ -196,36 +214,45 @@ export function RunActions({ row }: { row: any }) {
     "requested",
     "pending",
   ].includes(row.status);
+  const rerun = (
+    <Confirm
+      label="Rerun all jobs"
+      primary={prominent && row.conclusion !== "failure"}
+      detail="Ask GitHub to rerun every job in this run."
+      run={() => request(`runs/${row.id}/action`, "POST", { action: "rerun" })}
+    />
+  );
   return (
     <div className="actions">
-      {running && (
-        <Confirm
-          label="Cancel run"
-          detail="Ask GitHub to cancel this run. The run shows as cancelled only after GitHub reports it."
-          run={() =>
-            request(`runs/${row.id}/action`, "POST", { action: "cancel" })
-          }
-        />
+      {!prominent && <Link href={`/runs/${row.id}`}>View run</Link>}
+      {running ? (
+        <MoreActions>
+          <Confirm
+            label="Cancel run"
+            danger
+            detail="Ask GitHub to cancel this run. The run shows as cancelled only after GitHub reports it."
+            run={() =>
+              request(`runs/${row.id}/action`, "POST", { action: "cancel" })
+            }
+          />
+        </MoreActions>
+      ) : row.conclusion === "failure" ? (
+        <>
+          <Confirm
+            label="Rerun failed jobs"
+            primary={prominent}
+            detail="Ask GitHub to rerun only the failed jobs."
+            run={() =>
+              request(`runs/${row.id}/action`, "POST", {
+                action: "rerun-failed",
+              })
+            }
+          />
+          <MoreActions>{rerun}</MoreActions>
+        </>
+      ) : (
+        rerun
       )}
-      {!running && (
-        <Confirm
-          label="Rerun"
-          detail="Ask GitHub to rerun every job in this run."
-          run={() =>
-            request(`runs/${row.id}/action`, "POST", { action: "rerun" })
-          }
-        />
-      )}
-      {!running && row.conclusion === "failure" && (
-        <Confirm
-          label="Rerun failed jobs"
-          detail="Ask GitHub to rerun only the failed jobs."
-          run={() =>
-            request(`runs/${row.id}/action`, "POST", { action: "rerun-failed" })
-          }
-        />
-      )}
-      <Link href={`/runs/${row.id}`}>Details</Link>
     </div>
   );
 }
@@ -268,7 +295,7 @@ export function RunDetail({ id }: { id: string }) {
           )}
         </p>
       </div>
-      <RunActions row={r} />
+      <RunActions row={r} prominent />
       <OperationStates target={String(id)} />
       {m.head_sha && <AffectedProjects id={id} />}
       <CiObservations
@@ -408,6 +435,17 @@ export function JobDetail({ id }: { id: string }) {
   const j = q.data.record,
     m = j.metadata ?? {},
     row = q.data.related?.[0];
+  const waitingReason = timing.data?.reason ?? row?.waiting_reason;
+  const hasNextStep =
+    !!waitingReason && !!explainWait(waitingReason, j.repo_id).next;
+  const retry = (
+    <Confirm
+      label="Retry provisioning"
+      primary={!hasNextStep}
+      detail="Reset bounded infrastructure retries after previous reservations are fully reconciled."
+      run={() => request(`jobs/${id}/retry-provision`, "POST", {})}
+    />
+  );
   const started = m.started_at ? new Date(m.started_at).getTime() : null,
     completed = m.completed_at ? new Date(m.completed_at).getTime() : null;
   return (
@@ -430,33 +468,41 @@ export function JobDetail({ id }: { id: string }) {
         {j.status === "completed" && (
           <Confirm
             label="Rerun job"
+            primary
             detail="Ask GitHub to rerun this job."
             run={() => request(`jobs/${id}/rerun`, "POST", {})}
           />
         )}
         {j.status === "completed" && (
-          <button
-            onClick={() =>
-              download(`jobs/${id}/logs`).catch((e) => toast.error(e.message))
-            }
-          >
-            Download job log
-          </button>
+          <MoreActions>
+            <button
+              onClick={() =>
+                download(`jobs/${id}/logs`).catch((e) => toast.error(e.message))
+              }
+            >
+              Download job log
+            </button>
+          </MoreActions>
         )}
-        {j.status === "queued" && (
-          <Confirm
-            label="Retry provisioning"
-            detail="Reset bounded infrastructure retries after previous reservations are fully reconciled."
-            run={() => request(`jobs/${id}/retry-provision`, "POST", {})}
-          />
-        )}
+        {j.status === "queued" &&
+          (hasNextStep ? <MoreActions>{retry}</MoreActions> : retry)}
         <Link href={`/runs/${j.run_id}`}>Workflow run</Link>
       </div>
       <OperationStates target={String(j.run_id)} />
+      {j.status === "queued" && waitingReason && (
+        <section className="panel" aria-label="Why this job is waiting">
+          <h3>Why this job is waiting</h3>
+          <JobWaiting
+            reason={waitingReason}
+            repositoryId={j.repo_id}
+            technical
+            primary
+          />
+        </section>
+      )}
       <KeyValues
         entries={[
           ["Labels", <code key="l">{JSON.stringify(j.labels)}</code>],
-          ["Waiting reason", timing.data?.reason ?? row?.waiting_reason],
           ["Assigned server", row?.server_name],
           [
             "Runner",

@@ -35,7 +35,7 @@ const requestSchema = z.strictObject({
   expectedBefore: schedulerSettingsSchema,
   reason: z.string().trim().min(8).max(500),
 });
-const keyPrefix = "scheduler-proposal:";
+export const schedulerProposalPrefix = "scheduler-proposal:";
 type Proposal = {
   id: string;
   createdAt: string;
@@ -190,7 +190,7 @@ async function impact(
 async function find(c: PoolClient, id: string) {
   const result = await c.query<{ value: Proposal }>(
     "SELECT value FROM system_settings WHERE key=$1 FOR UPDATE",
-    [keyPrefix + id],
+    [schedulerProposalPrefix + id],
   );
   if (!result.rows[0]) throw notFound("Scheduler proposal not found");
   return result.rows[0].value;
@@ -233,7 +233,7 @@ async function propose(
     ...(reverts ? { reverts } : {}),
   };
   await c.query("INSERT INTO system_settings(key,value) VALUES($1,$2)", [
-    keyPrefix + proposal.id,
+    schedulerProposalPrefix + proposal.id,
     JSON.stringify(proposal),
   ]);
   await audit(c, actor, "scheduling.proposed", proposal.id, {
@@ -249,10 +249,16 @@ export function schedulerPolicyRoutes(
 ): express.Router {
   const router = express.Router();
   const recent = recentAuth(env);
-  router.get("/planning/policies", async (_req, res) => {
+  router.get("/planning/policies", async (req, res) => {
+    const id = z.uuid().optional().parse(req.query.proposal);
     const [proposals, settings] = await Promise.all([
       db.pool.query(
-        "SELECT value FROM system_settings WHERE key LIKE 'scheduler-proposal:%' ORDER BY coalesce(value->>'reviewedAt',value->>'createdAt') DESC,key LIMIT 100",
+        `SELECT value FROM system_settings WHERE key LIKE $1
+         ORDER BY (key = $2) DESC NULLS LAST, coalesce(value->>'reviewedAt',value->>'createdAt') DESC,key LIMIT 100`,
+        [
+          schedulerProposalPrefix + "%",
+          id ? schedulerProposalPrefix + id : null,
+        ],
       ),
       db.pool.query("SELECT value FROM system_settings WHERE key='scheduler'"),
     ]);
@@ -325,7 +331,7 @@ export function schedulerPolicyRoutes(
       proposal.reviewedBy = actor;
       proposal.reviewedAt = new Date().toISOString();
       await c.query("UPDATE system_settings SET value=$2 WHERE key=$1", [
-        keyPrefix + id,
+        schedulerProposalPrefix + id,
         JSON.stringify(proposal),
       ]);
       await audit(c, actor, `scheduling.${proposal.status}`, id);

@@ -14,6 +14,7 @@ import {
   KeyValues,
   Loading,
   Stat,
+  Tabs,
   duration,
   timeAgo,
   value,
@@ -439,160 +440,196 @@ export function Security() {
           {d.enrollmentTokens.usable}
         </Stat>
       </div>
-      <article className="panel">
-        <h2>Isolation and credential health</h2>
-        <p>{d.credentialIsolation}</p>
-        {d.limitations.map((v: string) => (
-          <p className="notice" key={v}>
-            {v}
-          </p>
-        ))}
-        <KeyValues
-          entries={Object.entries(d.credentialConfigured).map(([k, v]) => [
-            k.replace(/([A-Z])/g, " $1"),
-            v ? "Configured" : "Not configured",
-          ])}
-        />
-      </article>
-      <article className="panel">
-        <h2>GitHub App permissions</h2>
-        {d.github.installation?.suspended && (
-          <p className="notice error">
-            The GitHub App installation is suspended.
-          </p>
-        )}
-        {d.github.missing === null ? (
-          <p className="muted">
-            Permissions are reported after the first synchronization.
-          </p>
-        ) : d.github.missing.length ? (
-          <ul className="list">
-            {d.github.missing.map((m: any) => (
-              <li key={m.operation}>
-                <code>{m.operation}</code> requires {m.permission}:{m.level}
-              </li>
-            ))}
-          </ul>
-        ) : (
-          <p>All dashboard operations are permitted.</p>
-        )}
-        <p className="muted">
-          Contents write and Workflows write are never requested by default. See
-          docs/github-app-setup.md.
-        </p>
-      </article>
-      <article className="panel">
-        <h2>Workers</h2>
-        <div className="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>Server</th>
-                <th>Connection</th>
-                <th>Runtime</th>
-                <th>Images</th>
-                <th>Credential</th>
-              </tr>
-            </thead>
-            <tbody>
-              {d.servers.map((s: any) => (
-                <tr key={s.id}>
-                  <td>
-                    <Link href={`/servers/${s.id}`}>{s.name}</Link>{" "}
-                    <Badge value={s.state} />
-                  </td>
-                  <td>
-                    <Badge value={s.connection} />{" "}
-                    <span className="muted">{timeAgo(s.lastHeartbeat)}</span>
-                  </td>
-                  <td>
-                    <Badge
-                      value={s.runtimeVerified ? "verified" : "unverified"}
-                    />
-                  </td>
-                  <td>
-                    {s.imagesVerified} / {s.imagesTotal}
-                  </td>
-                  <td>
-                    {s.credentialExpiresAt
-                      ? new Date(s.credentialExpiresAt).toLocaleDateString()
-                      : "—"}{" "}
-                    {s.credentialExpiresSoon && (
-                      <Badge value="expires soon" tone="draining" />
-                    )}{" "}
-                    {s.rotationRequested && (
-                      <Badge value="rotation pending" tone="draining" />
-                    )}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      </article>
-      <article className="panel">
-        <h2>Enrollment tokens</h2>
-        {tokens.data?.items?.length ? (
-          <ul className="list">
-            {tokens.data.items.map((t: any) => (
-              <li key={t.server_id}>
-                {t.name}{" "}
-                <Badge
-                  value={t.usable ? "usable" : t.used_at ? "used" : "expired"}
-                />{" "}
-                <span className="muted">
-                  expires {new Date(t.expires_at).toLocaleString()}
-                </span>{" "}
-                {t.usable && (
-                  <Confirm
-                    label="Revoke token"
-                    detail="The pending enrollment token stops working immediately."
-                    run={() =>
-                      request(`enrollment/tokens/${t.server_id}`, "DELETE")
-                    }
-                  />
+      <Tabs
+        label="Security sections"
+        tabs={[
+          [
+            "Credentials & permissions",
+            <>
+              <article className="panel">
+                <h2>Isolation and credential health</h2>
+                <p>{d.credentialIsolation}</p>
+                {d.limitations.map((v: string) => (
+                  <p className="notice" key={v}>
+                    {v}
+                  </p>
+                ))}
+                <KeyValues
+                  entries={Object.entries(d.credentialConfigured).map(
+                    ([k, v]) => [
+                      k.replace(/([A-Z])/g, " $1"),
+                      v ? "Configured" : "Not configured",
+                    ],
+                  )}
+                />
+              </article>
+              <article className="panel">
+                <h2>GitHub App permissions</h2>
+                {d.github.installation?.suspended && (
+                  <p className="notice error">
+                    The GitHub App installation is suspended.
+                  </p>
                 )}
-              </li>
-            ))}
-          </ul>
-        ) : (
-          <p className="muted">No enrollment tokens.</p>
-        )}
-      </article>
-      <article className="panel">
-        <h2>Unsafe workflow events (30 days)</h2>
-        {d.unsafeEvents.length ? (
-          <ul className="list">
-            {d.unsafeEvents.map((e: any) => (
-              <li key={e.name + e.event}>
-                {e.name}: <code>{e.event}</code> × {e.runs}
-              </li>
-            ))}
-          </ul>
-        ) : (
-          <p className="muted">
-            No risky triggers observed on trusted repositories.
-          </p>
-        )}
-      </article>
-      <article className="panel">
-        <h2>Recent security failures</h2>
-        {d.recentFailures.length ? (
-          <ul className="list">
-            {d.recentFailures.map((f: any) => (
-              <li key={f.id}>
-                <code>{f.action}</code>{" "}
-                <span className="muted">
-                  {f.actor} · {timeAgo(f.created_at)}
-                </span>
-              </li>
-            ))}
-          </ul>
-        ) : (
-          <Empty title="No failures recorded" />
-        )}
-        <p className="muted">Documentation: {d.documentation.join(", ")}</p>
-      </article>
+                {d.github.missing === null ? (
+                  <p className="muted">
+                    Permissions are reported after the first synchronization.
+                  </p>
+                ) : d.github.missing.length ? (
+                  <ul className="list">
+                    {d.github.missing.map((m: any) => (
+                      <li key={m.operation}>
+                        <code>{m.operation}</code> requires {m.permission}:
+                        {m.level}
+                      </li>
+                    ))}
+                  </ul>
+                ) : (
+                  <p>All dashboard operations are permitted.</p>
+                )}
+                <p className="muted">
+                  Contents write and Workflows write are never requested by
+                  default. See docs/github-app-setup.md.
+                </p>
+              </article>
+            </>,
+          ],
+          [
+            "Workers & tokens",
+            <>
+              <article className="panel">
+                <h2>Workers</h2>
+                <div className="table-wrap">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>Server</th>
+                        <th>Connection</th>
+                        <th>Runtime</th>
+                        <th>Images</th>
+                        <th>Credential</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {d.servers.map((s: any) => (
+                        <tr key={s.id}>
+                          <td>
+                            <Link href={`/servers/${s.id}`}>{s.name}</Link>{" "}
+                            <Badge value={s.state} />
+                          </td>
+                          <td>
+                            <Badge value={s.connection} />{" "}
+                            <span className="muted">
+                              {timeAgo(s.lastHeartbeat)}
+                            </span>
+                          </td>
+                          <td>
+                            <Badge
+                              value={
+                                s.runtimeVerified ? "verified" : "unverified"
+                              }
+                            />
+                          </td>
+                          <td>
+                            {s.imagesVerified} / {s.imagesTotal}
+                          </td>
+                          <td>
+                            {s.credentialExpiresAt
+                              ? new Date(
+                                  s.credentialExpiresAt,
+                                ).toLocaleDateString()
+                              : "—"}{" "}
+                            {s.credentialExpiresSoon && (
+                              <Badge value="expires soon" tone="draining" />
+                            )}{" "}
+                            {s.rotationRequested && (
+                              <Badge value="rotation pending" tone="draining" />
+                            )}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </article>
+              <article className="panel">
+                <h2>Enrollment tokens</h2>
+                {tokens.data?.items?.length ? (
+                  <ul className="list">
+                    {tokens.data.items.map((t: any) => (
+                      <li key={t.server_id}>
+                        {t.name}{" "}
+                        <Badge
+                          value={
+                            t.usable ? "usable" : t.used_at ? "used" : "expired"
+                          }
+                        />{" "}
+                        <span className="muted">
+                          expires {new Date(t.expires_at).toLocaleString()}
+                        </span>{" "}
+                        {t.usable && (
+                          <Confirm
+                            label="Revoke token"
+                            detail="The pending enrollment token stops working immediately."
+                            run={() =>
+                              request(
+                                `enrollment/tokens/${t.server_id}`,
+                                "DELETE",
+                              )
+                            }
+                          />
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                ) : (
+                  <p className="muted">No enrollment tokens.</p>
+                )}
+              </article>
+            </>,
+          ],
+          [
+            "Workflows & failures",
+            <>
+              <article className="panel">
+                <h2>Unsafe workflow events (30 days)</h2>
+                {d.unsafeEvents.length ? (
+                  <ul className="list">
+                    {d.unsafeEvents.map((e: any) => (
+                      <li key={e.name + e.event}>
+                        {e.name}: <code>{e.event}</code> × {e.runs}
+                      </li>
+                    ))}
+                  </ul>
+                ) : (
+                  <p className="muted">
+                    No risky triggers observed on trusted repositories.
+                  </p>
+                )}
+              </article>
+              <article className="panel">
+                <h2>Recent security failures</h2>
+                {d.recentFailures.length ? (
+                  <ul className="list">
+                    {d.recentFailures.map((f: any) => (
+                      <li key={f.id}>
+                        <code>{f.action}</code>{" "}
+                        <span className="muted">
+                          {f.actor} · {timeAgo(f.created_at)}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                ) : (
+                  <Empty title="No failures recorded" />
+                )}
+                <p className="muted">
+                  Documentation: {d.documentation.join(", ")}
+                </p>
+              </article>
+            </>,
+          ],
+        ]}
+      />
     </>
   );
 }
