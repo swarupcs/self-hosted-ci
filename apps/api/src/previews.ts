@@ -173,19 +173,20 @@ export async function reconcilePreviews(
           deployments: z.array(
             z.object({
               uid: deployment.shape.id,
+              target: z.string().nullable().optional(),
               meta: z.record(z.string(), z.unknown()).optional(),
             }),
           ),
         })
         .parse(
-          await provider("/v6/deployments", "GET", p.teamId, undefined, {
+          await provider("/v7/deployments", "GET", p.teamId, undefined, {
             projectId: p.projectId,
-            "meta-ciPreviewKey": metadata(p),
+            sha: p.head,
             limit: "20",
           }),
         );
       return result.deployments
-        .filter((d) => d.meta?.ciPreviewKey === metadata(p))
+        .filter((d) => !d.target && d.meta?.ciPreviewKey === metadata(p))
         .map((d) => d.uid);
     };
     const remove = async (p: Preview, state: "closed" | "expired") => {
@@ -278,6 +279,43 @@ export async function reconcilePreviews(
               ).toISOString(),
               state: "requested",
             };
+      if (!preview.providerId) {
+        const protection = z
+          .object({
+            deploymentType: z.enum([
+              "all",
+              "all_except_custom_domains",
+              "preview",
+              "prod_deployment_urls_and_all_previews",
+            ]),
+          })
+          .nullish();
+        const details = z
+          .object({
+            id: project.shape.projectId,
+            link: z.object({
+              type: z.literal("github"),
+              repoId: z.union([z.number(), z.string()]),
+            }),
+            ssoProtection: protection,
+            passwordProtection: protection,
+          })
+          .parse(
+            await provider(
+              "/v9/projects/" + preview.projectId,
+              "GET",
+              preview.teamId,
+            ),
+          );
+        if (
+          details.id !== preview.projectId ||
+          String(details.link.repoId) !== repo ||
+          (!details.ssoProtection && !details.passwordProtection)
+        )
+          throw new Error(
+            "Preview project must be linked to the repository and protected",
+          );
+      }
       let remote;
       if (preview.providerId)
         remote = await provider(
@@ -294,17 +332,23 @@ export async function reconcilePreviews(
               "GET",
               preview.teamId,
             )
-          : await provider("/v13/deployments", "POST", preview.teamId, {
-              name: destination.name,
-              project: destination.projectId,
-              gitSource: {
-                type: "github",
-                repoId: Number(repo),
-                ref: pr.head.ref,
-                sha: preview.head,
+          : await provider(
+              "/v13/deployments",
+              "POST",
+              preview.teamId,
+              {
+                name: destination.name,
+                project: destination.projectId,
+                gitSource: {
+                  type: "github",
+                  repoId: repo,
+                  ref: pr.head.ref,
+                  sha: preview.head,
+                },
+                meta: { ciPreviewKey: metadata(preview) },
               },
-              meta: { ciPreviewKey: metadata(preview) },
-            });
+              { forceNew: "1" },
+            );
       }
       const d = deployment.parse(remote);
       const status = d.readyState ?? d.state;
@@ -321,6 +365,11 @@ export async function reconcilePreviews(
       });
       await finish();
     } catch {
+      if (item.key !== key)
+        await c.query(
+          "UPDATE scheduler_state SET updated_at=now()+interval '2 minutes' WHERE key=$1 AND value->>'state'='requested'",
+          [key],
+        );
       await c.query(
         "UPDATE scheduler_state SET updated_at=now()+interval '2 minutes' WHERE key=$1 AND updated_at=$2::timestamptz",
         [item.key, item.version],

@@ -187,12 +187,21 @@ it.skipIf(!url)(
           c.release();
         }
       };
+      let protectedProject = false;
       const provider = vi.fn(
         async (input: URL | string | Request, init?: RequestInit) => {
           const request = new URL(String(input));
           if (init?.method === "DELETE")
             return new Response(null, { status: 204 });
-          if (request.pathname === "/v6/deployments")
+          if (request.pathname === "/v9/projects/prj_demo")
+            return Response.json({
+              id: "prj_demo",
+              link: { type: "github", repoId: 10 },
+              ssoProtection: protectedProject
+                ? { deploymentType: "preview" }
+                : null,
+            });
+          if (request.pathname === "/v7/deployments")
             return Response.json({ deployments: [] });
           expect(JSON.parse(String(init?.body)).gitSource.sha).toBe(head);
           return Response.json({
@@ -207,8 +216,18 @@ it.skipIf(!url)(
       expect(provider).not.toHaveBeenCalled();
       pr.head.repo.id = 10;
       await enqueue();
+      await expect(reconcilePreviews(db, env, sync, provider)).rejects.toThrow(
+        "deferred",
+      );
+      expect(provider.mock.calls.map(([, init]) => init?.method)).toEqual([
+        "GET",
+      ]);
+      provider.mockClear();
+      protectedProject = true;
+      await enqueue();
       await reconcilePreviews(db, env, sync, provider);
       expect(provider.mock.calls.map(([, init]) => init?.method)).toEqual([
+        "GET",
         "GET",
         "POST",
       ]);
