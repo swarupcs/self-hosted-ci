@@ -1,3 +1,5 @@
+import { savedRunRoutes } from "./saved-runs.js";
+import { runComparisonRoutes } from "./run-comparison.js";
 import { readinessRoutes } from "./ci-readiness.js";
 import { ownerAlertRoutes } from "./owner-alerts.js";
 import { queuePreview, previewRoutes } from "./previews.js";
@@ -1295,6 +1297,8 @@ export function createApp(
   admin.use(preflightRoutes(db, sync));
   admin.use(regressionRoutes(db, sync));
   admin.use(shardRoutes(db));
+  admin.use(runComparisonRoutes(db));
+  admin.use(savedRunRoutes(db));
   admin.use(previewRoutes(db, env));
   admin.use(ownerAlertRoutes(db, env));
   admin.use(autoscaleRoutes(db, env));

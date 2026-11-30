@@ -1,4 +1,5 @@
 "use client";
+import { RunComparison, SavedRunButton } from "./run-investigation";
 import Link from "next/link";
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
@@ -297,7 +298,13 @@ export function RunDetail({ id }: { id: string }) {
           )}
         </p>
       </div>
-      <RunActions row={r} prominent />
+      <div className="actions">
+        <RunActions row={r} prominent />
+        {r.head_repo_id != null &&
+          String(r.head_repo_id) === String(r.repo_id) && (
+            <SavedRunButton id={id} />
+          )}
+      </div>
       <OperationStates target={String(id)} />
       {m.head_sha && <AffectedProjects id={id} />}
       <CiObservations
@@ -330,6 +337,19 @@ export function RunDetail({ id }: { id: string }) {
             ),
           ],
           ["Regression report", <RegressionReport id={id} />],
+          ...(r.head_repo_id != null &&
+          String(r.head_repo_id) === String(r.repo_id)
+            ? [
+                [
+                  "Compare runs",
+                  <RunComparison
+                    key={id + ":" + r.attempt}
+                    id={id}
+                    attempt={r.attempt}
+                  />,
+                ] as [string, React.ReactNode],
+              ]
+            : []),
           ["Test shards", <TestShards id={id} />],
           ["Release verification", <ReleaseVerification id={id} />],
           [
