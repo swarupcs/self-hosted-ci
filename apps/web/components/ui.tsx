@@ -4,7 +4,7 @@ import * as Dialog from "@radix-ui/react-dialog";
 import { useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { Box } from "lucide-react";
-import { Fields } from "./fields";
+import { fieldLabel, Fields } from "./fields";
 
 /**
  * Passed to every dialog: clicking outside (or on a toast) must not discard what was typed.
@@ -227,6 +227,7 @@ export function Editor({
   options,
   description,
   onDone,
+  jsonFields = [],
 }: {
   title: string;
   initial: Record<string, any>;
@@ -235,6 +236,7 @@ export function Editor({
   options?: Options;
   description?: string;
   onDone?: (result: unknown) => void;
+  jsonFields?: string[];
 }) {
   const [open, setOpen] = useState(false),
     [values, setValues] = useState(initial),
@@ -245,7 +247,16 @@ export function Editor({
       open={open}
       onOpenChange={(next) => {
         setOpen(next);
-        if (next) setValues(initial);
+        if (next)
+          setValues({
+            ...initial,
+            ...Object.fromEntries(
+              jsonFields.map((key) => [
+                key,
+                JSON.stringify(initial[key], null, 2),
+              ]),
+            ),
+          });
       }}
     >
       <Dialog.Trigger asChild>
@@ -264,7 +275,17 @@ export function Editor({
               e.preventDefault();
               setBusy(true);
               try {
-                const result = await submit(values);
+                const parsed = { ...values };
+                for (const key of jsonFields) {
+                  try {
+                    parsed[key] = JSON.parse(values[key]);
+                  } catch {
+                    throw new Error(
+                      `${fieldLabel(key)} must contain valid JSON`,
+                    );
+                  }
+                }
+                const result = await submit(parsed);
                 await client.invalidateQueries();
                 toast.success("Saved");
                 setOpen(false);
@@ -276,7 +297,12 @@ export function Editor({
               }
             }}
           >
-            <Fields value={values} onChange={setValues} options={options} />
+            <Fields
+              value={values}
+              onChange={setValues}
+              options={options}
+              jsonFields={jsonFields}
+            />
             <div className="actions">
               <Dialog.Close asChild>
                 <button type="button">Cancel</button>

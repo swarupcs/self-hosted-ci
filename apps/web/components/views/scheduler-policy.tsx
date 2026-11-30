@@ -60,6 +60,7 @@ export function SchedulerPolicy() {
           <Editor
             title="Preview a scheduler policy"
             label="Preview change"
+            jsonFields={["change"]}
             initial={{ change: {} }}
             description='Enter the scheduler settings to change as JSON, for example {"maximum":4}.'
             submit={async ({ change }) =>

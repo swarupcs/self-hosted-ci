@@ -51,6 +51,7 @@ export function ServiceTargets() {
         <>
           <Editor
             title="Edit latency targets"
+            jsonFields={["targets"]}
             initial={{
               targets: query.data.targets.length
                 ? query.data.targets

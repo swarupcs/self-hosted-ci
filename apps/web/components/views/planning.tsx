@@ -61,6 +61,7 @@ export function Planning() {
           dedicatedProfile: null,
           hourlyRates: {},
         }}
+        jsonFields={["hourlyRates"]}
         options={{
           ...serverOptions,
           worker: serverOptions.serverId ?? [],
@@ -69,17 +70,46 @@ export function Planning() {
         }}
         description="Enter hourly rates as a JSON object keyed by worker ID in one currency. To model a new dedicated worker, select a template worker, enable the additional worker and enter its profile name. Use automatic mode when comparing a larger fleet."
         submit={async (values) => {
-          const { mode, strategy, maximum, ...scenario } = values;
+          const {
+            mode,
+            strategy,
+            maximum,
+            cpu,
+            memoryMb,
+            slots,
+            worker,
+            dedicatedProfile,
+            ...scenario
+          } = values;
+          const parseNumber = (value: unknown) =>
+            value === null || value === "" ? null : Number(value);
           setReport(
             await request("planning/replay", "POST", {
               ...scenario,
               mode: mode || undefined,
               strategy: strategy || undefined,
-              maximum: maximum ?? undefined,
+              maximum: parseNumber(maximum) ?? undefined,
+              cpu: parseNumber(cpu),
+              memoryMb: parseNumber(memoryMb),
+              slots: parseNumber(slots),
+              worker: worker || null,
+              dedicatedProfile: dedicatedProfile || null,
             }),
           );
         }}
       />
+      {!!serverOptions.serverId?.length && (
+        <details>
+          <summary>Worker IDs for hourly rates</summary>
+          <ul className="list">
+            {serverOptions.serverId.map(({ value, label }) => (
+              <li key={value}>
+                {label} · <code>{value}</code>
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
       {report && (
         <>
           <p>

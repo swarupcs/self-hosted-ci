@@ -106,7 +106,7 @@ async function samples(c: PoolClient, target: Target, end: Date) {
     )
     SELECT CASE WHEN measured >= finish-span THEN 0 ELSE 1 END AS period,metric,
       count(*)::int AS count,percentile_cont(0.95) WITHIN GROUP (ORDER BY seconds) AS p95
-    FROM observations CROSS JOIN bounds WHERE seconds>=0 GROUP BY 1,2`,
+    FROM observations CROSS JOIN bounds WHERE seconds>=0 AND seconds < 604800 GROUP BY 1,2`,
       [end, target.windowMinutes, target.repositoryId, target.profile],
     )
   ).rows;
