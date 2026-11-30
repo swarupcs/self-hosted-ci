@@ -1,4 +1,5 @@
 "use client";
+import { QueueTriage } from "./ci-readiness";
 import Link from "next/link";
 import { useQuery } from "@tanstack/react-query";
 import { request } from "../../lib/api";
@@ -70,6 +71,7 @@ export function Scheduling() {
           [
             "Job queue",
             <>
+              <QueueTriage />
               <article className="panel">
                 <div className="section-intro">
                   <div>

@@ -1,3 +1,4 @@
+import { readinessRoutes } from "./ci-readiness.js";
 import { ownerAlertRoutes } from "./owner-alerts.js";
 import { queuePreview, previewRoutes } from "./previews.js";
 import { autoscaleRoutes } from "./autoscaling.js";
@@ -1282,6 +1283,7 @@ export function createApp(
   });
   admin.use(actions(db, sync));
   admin.use(insights(db, env));
+  admin.use(readinessRoutes(db, env, sync));
   admin.use(serviceTargetRoutes(db));
   admin.use(cacheAdministration(db, buildCache, recentAuth(env)));
   admin.use(failureRoutes(db, sync));
