@@ -19,6 +19,7 @@ import {
 
 import { CiObservations } from "./ci-observations";
 import { JobIntelligence } from "./failures";
+import { BuildProvenance } from "./provenance";
 import { RepositoryRouting } from "./repositories";
 
 function useOperations(target: string) {
@@ -509,6 +510,7 @@ export function JobDetail({ id }: { id: string }) {
         </section>
       )}
       <JobIntelligence id={id} status={j.status} />
+      <BuildProvenance id={id} />
       <h3>Status history</h3>
       <ul className="list">
         {q.data.history.map((h: any) => (

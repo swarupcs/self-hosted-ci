@@ -517,7 +517,7 @@ export class Scheduler {
         if (denied) return denied;
       }
       await c.query(
-        `INSERT INTO runner_instances(name,server_id,repo_id,job_id,profile_id,state,cpu,memory_mb,disk_gb) VALUES($1,$2,$3,$4,$5,'registration_pending',$6,$7,$8)`,
+        `INSERT INTO runner_instances(name,server_id,repo_id,job_id,profile_id,state,cpu,memory_mb,disk_gb,image_reference) VALUES($1,$2,$3,$4,$5,'registration_pending',$6,$7,$8,$9)`,
         [
           name,
           s.id,
@@ -527,6 +527,7 @@ export class Scheduler {
           request.cpu,
           request.memoryMb,
           request.diskGb,
+          p.image,
         ],
       );
       await c.query("INSERT INTO job_reservations VALUES($1,$2,$3)", [

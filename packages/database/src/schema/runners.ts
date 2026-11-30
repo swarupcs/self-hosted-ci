@@ -99,6 +99,7 @@ export const runnerInstances = pgTable(
     actualJobId: int8("actual_job_id"),
     profileId: uuid("profile_id").notNull(),
     githubId: int8("github_id"),
+    imageReference: text("image_reference"),
     state: text("state", { enum: runnerStates }).notNull(),
     cpu: real("cpu").notNull(),
     memoryMb: integer("memory_mb").notNull(),

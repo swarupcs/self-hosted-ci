@@ -123,6 +123,21 @@ export const workflowRunAttempts = pgTable(
   ],
 );
 
+/** Metadata observed through the GitHub App at a specific run attempt. */
+export const runProvenance = pgTable(
+  "run_provenance",
+  {
+    runId: int8("run_id").notNull(),
+    attempt: integer("attempt").notNull(),
+    evidence: jsonb("evidence").$type<Json>().notNull(),
+    collectedAt: tz("collected_at").notNull().defaultNow(),
+  },
+  (t) => [
+    primaryKey({ name: "run_provenance_pkey", columns: [t.runId, t.attempt] }),
+    fkey(t.runId, workflowRuns.id).onDelete("cascade"),
+  ],
+);
+
 export const jobs = pgTable(
   "jobs",
   {

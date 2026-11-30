@@ -4,7 +4,7 @@
 - [x] Add read-only scheduler replay and cost and capacity scenarios.
 - [x] Add queue and provisioning service targets with alerts.
 - [x] Add reviewed policy changes and rollback.
-- [ ] Record and expose build provenance.
+- [x] Record and expose build provenance.
 - [ ] Run integration, security, and rollout validation.
 
 Publish each milestone to the draft pull request. Production configuration changes and deployment are separate from this implementation.
@@ -24,3 +24,9 @@ Set fleet, repository, or profile targets in Planning. Queue latency uses comple
 Preview and propose fleet scheduler changes from Planning. The preview applies current repository admission, routing and worker health rules to compare candidate sets. It does not predict per-job fit, approval-time topology, or queue contention. Each proposal freezes its previous settings, requires a recent sign-in from a second administrator for approval, and compares its previous settings with the live settings at apply time. A rollback is a new proposal that requires a second administrator's approval.
 
 Set `SCHEDULER_APPROVALS_REQUIRED=true` on all API replicas to enforce approval for direct scheduler settings edits. The default preserves the existing direct-edit workflow so installations with one administrator can continue operating. Server cutover and repository trust retain their dedicated controls. Provision a separate administrator from the trusted control-plane environment with `pnpm setup-admin --add reviewer@example.com`, passing the password on standard input. The default bootstrap command only creates the first account.
+
+## Build provenance
+
+Private repository job details show the run attempt, source commit, and digest-pinned image reference recorded at reservation for the runner that actually executed the job. The administrator can collect GitHub evidence once the job and workflow attempt finish. Configure `BUILD_PROVENANCE_REPOS` as a comma-separated list of numeric repository IDs to collect automatically for recent completed runs. The GitHub App needs Actions read and Contents read to fetch all available fields. Records captured before artifact expiry retain GitHub's reported SHA-256 values.
+
+A workflow blob is resolved at the source commit for same-repository push and workflow dispatch runs when GitHub provides the workflow path. GitHub artifact metadata covers the workflow run, including reruns, and has no job-level attribution. The panel shows up to 100 artifacts and marks missing checksums. Runner image digests are available for new self-hosted reservations. Hosted runners and older reservations may have no image evidence. The records contain observed metadata and do not attest to artifact contents.

@@ -88,7 +88,7 @@ describe.skipIf(!url)("extended PostgreSQL operations", () => {
   it("upgrades, records checksums and refuses migration tampering", async () => {
     expect(
       (await db.pool.query("SELECT * FROM schema_migrations")).rows,
-    ).toHaveLength(12); // Three legacy migrations and nine Drizzle migrations.
+    ).toHaveLength(13); // Three legacy migrations and ten Drizzle migrations.
     await migrate(db);
     await db.pool.query(
       "UPDATE schema_migrations SET checksum='tampered' WHERE version=2",

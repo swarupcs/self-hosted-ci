@@ -101,6 +101,10 @@ export const envSchema = z.object({
     .min(100)
     .max(1000)
     .default(100),
+  BUILD_PROVENANCE_REPOS: z
+    .string()
+    .regex(/^\d{1,18}(,\d{1,18})*$/)
+    .optional(),
   CI_AUTO_AI_REPOS: z
     .string()
     .regex(/^\d{1,18}(,\d{1,18})*$/)

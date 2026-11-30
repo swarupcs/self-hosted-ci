@@ -99,10 +99,9 @@ export async function storeScheduler(
   actor: string,
   detail: unknown,
 ) {
-  await c.query(
-    "UPDATE system_settings SET value=$1,updated_at=now() WHERE key='scheduler'",
-    [JSON.stringify(next)],
-  );
+  await c.query("UPDATE system_settings SET value=$1 WHERE key='scheduler'", [
+    JSON.stringify(next),
+  ]);
   await audit(c, actor, "scheduling.updated", undefined, detail);
   await notifyQueue(c, "scheduler");
 }
@@ -253,7 +252,7 @@ export function schedulerPolicyRoutes(
   router.get("/planning/policies", async (_req, res) => {
     const [proposals, settings] = await Promise.all([
       db.pool.query(
-        "SELECT value FROM system_settings WHERE key LIKE 'scheduler-proposal:%' ORDER BY updated_at DESC,key LIMIT 100",
+        "SELECT value FROM system_settings WHERE key LIKE 'scheduler-proposal:%' ORDER BY coalesce(value->>'reviewedAt',value->>'createdAt') DESC,key LIMIT 100",
       ),
       db.pool.query("SELECT value FROM system_settings WHERE key='scheduler'"),
     ]);
@@ -325,10 +324,10 @@ export function schedulerPolicyRoutes(
       proposal.status = approve ? "applied" : "rejected";
       proposal.reviewedBy = actor;
       proposal.reviewedAt = new Date().toISOString();
-      await c.query(
-        "UPDATE system_settings SET value=$2,updated_at=now() WHERE key=$1",
-        [keyPrefix + id, JSON.stringify(proposal)],
-      );
+      await c.query("UPDATE system_settings SET value=$2 WHERE key=$1", [
+        keyPrefix + id,
+        JSON.stringify(proposal),
+      ]);
       await audit(c, actor, `scheduling.${proposal.status}`, id);
     });
     res.sendStatus(204);

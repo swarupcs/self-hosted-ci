@@ -73,7 +73,7 @@ async function setting(c: DB["pool"] | PoolClient, key: string) {
 
 async function save(c: PoolClient, key: string, value: unknown) {
   await c.query(
-    "INSERT INTO system_settings(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=now()",
+    "INSERT INTO system_settings(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
     [key, JSON.stringify(value)],
   );
 }
