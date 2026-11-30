@@ -88,7 +88,9 @@ export function replaySchedule(
       )
         continue;
       const base =
-        settings.paused || !job.eligible
+        settings.paused ||
+        !job.eligible ||
+        now - job.queued >= settings.maxQueueAgeHours * 3_600_000
           ? []
           : selectCandidates(
               settings,
@@ -108,7 +110,7 @@ export function replaySchedule(
                       worker.capacity.memoryMb,
                     (worker.capacity.diskGb -
                       worker.configuration.minimumFreeDiskGb) /
-                      worker.configuration.minimumFreeDiskGb,
+                      Math.max(1, worker.configuration.minimumFreeDiskGb),
                   ),
                 };
               }),
@@ -239,6 +241,19 @@ export function planningRoutes(
   const router = express.Router();
   router.post("/planning/replay", async (req, res) => {
     const input = scenarioSchema.parse(req.body);
+    if (
+      !input.worker &&
+      (input.cpu ||
+        input.memoryMb ||
+        input.slots ||
+        input.extraWorker ||
+        input.dedicatedProfile)
+    )
+      throw conflict("Select a worker before changing capacity");
+    if (input.dedicatedProfile && !input.extraWorker)
+      throw conflict(
+        "Enable the additional worker to select its dedicated profile",
+      );
     const [settings, fleet, profiles, history, costs] = await Promise.all([
       db.pool.query("SELECT value FROM system_settings WHERE key='scheduler'"),
       db.pool.query(

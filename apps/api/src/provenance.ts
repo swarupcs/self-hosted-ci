@@ -17,6 +17,7 @@ type Job = Run & {
   sourceCommit: string | null;
   image: string | null;
   status: string;
+  workflowStatus: string | null;
 };
 type Artifact = {
   id: string;
@@ -41,7 +42,7 @@ export function githubChecksum(value: unknown) {
 async function lookup(db: DB, id: string, attempt?: number) {
   const { rows } = await db.pool.query<Job>(
     `SELECT j.run_id::text AS "runId",ja.attempt,r.id::text AS "repoId",r.name AS repo,
-      ja.status, wa.metadata->>'head_sha' AS "sourceCommit", ri.image_reference AS image
+      ja.status, wa.status AS "workflowStatus", wa.metadata->>'head_sha' AS "sourceCommit", ri.image_reference AS image
     FROM jobs j
     JOIN job_attempts ja ON ja.job_id=j.id AND ja.attempt=coalesce($2::int,j.attempt)
     JOIN repositories r ON r.id=j.repo_id
@@ -227,8 +228,14 @@ export async function autoCollectProvenance(
       WHERE wr.status='completed' AND wr.updated_at>now()-interval '48 hours'
         AND r.id=ANY($1::bigint[]) AND ${privateAdmission}
         AND NOT EXISTS (SELECT 1 FROM run_provenance p WHERE p.run_id=wr.id AND p.attempt=wr.attempt)
+      AND NOT EXISTS (SELECT 1 FROM scheduler_state retry
+        WHERE retry.key='provenance-retry:'||wr.id||':'||wr.attempt
+          AND retry.updated_at>now()-interval '15 minutes')
       ORDER BY wr.updated_at DESC,wr.id DESC LIMIT 3`,
       [env.BUILD_PROVENANCE_REPOS.split(",")],
+    );
+    await c.query(
+      "DELETE FROM scheduler_state WHERE key LIKE 'provenance-retry:%' AND updated_at < now()-interval '48 hours'",
     );
     let unsuccessful = false;
     for (const run of runs.rows) {
@@ -236,6 +243,10 @@ export async function autoCollectProvenance(
       try {
         await collect(db, sync, run, "scheduler");
       } catch {
+        await c.query(
+          "INSERT INTO scheduler_state(key,value) VALUES($1,'{}') ON CONFLICT(key) DO UPDATE SET updated_at=now()",
+          [`provenance-retry:${run.runId}:${run.attempt}`],
+        );
         unsuccessful = true;
       }
     }
@@ -296,7 +307,10 @@ export function provenanceRoutes(db: DB, sync?: GitHubSync): express.Router {
       artifacts: record?.evidence.artifacts ?? [],
       artifactStatus: record?.evidence.artifactStatus ?? "unavailable",
       collectedAt: record?.collected_at ?? null,
-      canCollect: !!sync && job.status === "completed",
+      canCollect:
+        !!sync &&
+        job.status === "completed" &&
+        job.workflowStatus === "completed",
     });
   });
   router.post("/jobs/:id/provenance", async (req, res) => {
@@ -306,7 +320,7 @@ export function provenanceRoutes(db: DB, sync?: GitHubSync): express.Router {
       .strictObject({ attempt: z.number().int().positive().max(2147483647) })
       .parse(req.body);
     const job = await lookup(db, id, attempt);
-    if (job.status !== "completed")
+    if (job.status !== "completed" || job.workflowStatus !== "completed")
       throw conflict("Wait for the job and workflow to complete");
     await collect(db, sync, job, res.locals.session.userId);
     res.sendStatus(204);

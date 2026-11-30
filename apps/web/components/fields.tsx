@@ -85,6 +85,7 @@ export function Fields({
             <label key={key}>
               {label}
               <textarea
+                aria-label={label}
                 value={item}
                 rows={8}
                 onChange={(event) => set(event.target.value)}

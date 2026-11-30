@@ -81,17 +81,22 @@ export function Planning() {
             dedicatedProfile,
             ...scenario
           } = values;
-          const parseNumber = (value: unknown) =>
-            value === null || value === "" ? null : Number(value);
+          const parseNumber = (value: unknown, label: string) => {
+            if (value === null || value === "") return null;
+            const number = Number(value);
+            if (!Number.isFinite(number))
+              throw new Error(`${label} must be a number`);
+            return number;
+          };
           setReport(
             await request("planning/replay", "POST", {
               ...scenario,
               mode: mode || undefined,
               strategy: strategy || undefined,
-              maximum: parseNumber(maximum) ?? undefined,
-              cpu: parseNumber(cpu),
-              memoryMb: parseNumber(memoryMb),
-              slots: parseNumber(slots),
+              maximum: parseNumber(maximum, "Maximum concurrency") ?? undefined,
+              cpu: parseNumber(cpu, "CPU"),
+              memoryMb: parseNumber(memoryMb, "Memory"),
+              slots: parseNumber(slots, "Slots"),
               worker: worker || null,
               dedicatedProfile: dedicatedProfile || null,
             }),

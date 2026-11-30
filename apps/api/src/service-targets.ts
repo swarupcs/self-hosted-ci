@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import express from "express";
 import { z } from "zod";
 import { transaction, type DB } from "@self-hosted-ci/database";
@@ -46,7 +47,11 @@ type TargetState = {
   current: Sample;
   previous: Sample;
 };
-type Status = { evaluatedAt: Date; targets: Record<string, TargetState[]> };
+type Status = {
+  evaluatedAt: Date;
+  targets: Record<string, TargetState[]>;
+  windows?: Record<string, string>;
+};
 
 export function targetActive(
   active: boolean,
@@ -122,10 +127,20 @@ export async function evaluateTargets(db: DB, now = new Date()) {
     if (!targets.length) return;
     const past = (await setting(c, "service-target-status")) as
       Status | undefined;
-    const status: Status = { evaluatedAt: now, targets: {} };
+    const windows: Record<string, string> = { ...past?.windows };
+    const status: Status = {
+      evaluatedAt: now,
+      targets: { ...past?.targets },
+      windows,
+    };
+    let evaluated = false;
     for (const target of targets) {
       const span = target.windowMinutes * 60_000;
       const end = new Date(Math.floor(+now / span) * span);
+      const boundary = end.toISOString();
+      if (windows[target.id] === boundary) continue;
+      windows[target.id] = boundary;
+      evaluated = true;
       const rows = await samples(c, target, end);
       const states: TargetState[] = [];
       for (const metric of ["queue", "provision"] as const) {
@@ -160,7 +175,7 @@ export async function evaluateTargets(db: DB, now = new Date()) {
       }
       status.targets[target.id] = states;
     }
-    await save(c, "service-target-status", status);
+    if (evaluated) await save(c, "service-target-status", status);
   });
 }
 
@@ -181,24 +196,11 @@ export function serviceTargetRoutes(db: DB): express.Router {
       const status = (await setting(c, "service-target-status")) as
         Status | undefined;
       if (status) {
-        status.targets = Object.fromEntries(
-          previous
-            .filter((old) =>
-              targets.some(
-                (target) =>
-                  target.id === old.id &&
-                  Object.keys(target).every(
-                    (key) =>
-                      target[key as keyof Target] === old[key as keyof Target],
-                  ),
-              ),
-            )
-
-            .flatMap((target) => {
-              const states = status.targets[target.id];
-              return states ? [[target.id, states] as const] : [];
-            }),
-        );
+        for (const target of previous) {
+          if (targets.some((next) => isDeepStrictEqual(target, next))) continue;
+          delete status.targets[target.id];
+          if (status.windows) delete status.windows[target.id];
+        }
         await save(c, "service-target-status", status);
       }
       await save(c, "service-targets", targets);

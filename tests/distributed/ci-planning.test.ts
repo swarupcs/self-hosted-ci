@@ -2,6 +2,8 @@ import { randomUUID } from "node:crypto";
 import { expect, it, vi } from "vitest";
 import { database, migrate } from "../../packages/database/src/index.js";
 import { createApp } from "../../apps/api/src/app.js";
+import { envSchema } from "../../apps/api/src/config.js";
+import { autoCollectProvenance } from "../../apps/api/src/provenance.js";
 import { hash } from "../../apps/api/src/crypto.js";
 import { GitHubSync } from "../../apps/api/src/github.js";
 import { evaluateTargets } from "../../apps/api/src/service-targets.js";
@@ -33,6 +35,7 @@ it.skipIf(!url)(
       },
     }));
     const github = {
+      blockedUntil: 0,
       c: { github: { owner: "example" }, instance: { name: "personal-ci" } },
       api: {
         rest: {
@@ -267,7 +270,22 @@ it.skipIf(!url)(
         runnerImageDigest: digest,
         workflow: null,
       });
-      await send(provenance, { attempt: 1 }).expect(204);
+      const collectorEnv = envSchema.parse({
+        NODE_ENV: "test",
+        DATABASE_URL: scoped.toString(),
+        WEB_ORIGINS: origin,
+        COMMAND_ENCRYPTION_KEY: "ad".repeat(32),
+        BUILD_PROVENANCE_REPOS: "11",
+      });
+      const sync = new GitHubSync(db, github);
+      await autoCollectProvenance(db, collectorEnv, sync);
+      expect(getContent).not.toHaveBeenCalled();
+      await autoCollectProvenance(
+        db,
+        { ...collectorEnv, BUILD_PROVENANCE_REPOS: "10" },
+        sync,
+      );
+      expect(getContent).toHaveBeenCalledTimes(1);
       listArtifacts.mockResolvedValueOnce({
         data: { total_count: 0, artifacts: [] },
       });

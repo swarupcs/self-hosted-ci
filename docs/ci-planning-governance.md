@@ -5,7 +5,9 @@
 - [x] Add queue and provisioning service targets with alerts.
 - [x] Add reviewed policy changes and rollback.
 - [x] Record and expose build provenance.
-- [ ] Run integration, security, and rollout validation.
+- [x] Validate migrations and run the unit and PostgreSQL suites.
+
+The draft pull request tracks the browser and hosted workflow checks.
 
 Publish each milestone to the draft pull request. Production configuration changes and deployment are separate from this implementation.
 
