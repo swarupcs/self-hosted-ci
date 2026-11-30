@@ -101,6 +101,10 @@ export const envSchema = z.object({
     .min(100)
     .max(1000)
     .default(100),
+  WORKFLOW_PREFLIGHT_REPOS: z
+    .string()
+    .regex(/^\d{1,18}(,\d{1,18})*$/)
+    .optional(),
   BLOCKED_CHECKS_REPOS: z
     .string()
     .regex(/^\d{1,18}(,\d{1,18})*$/)

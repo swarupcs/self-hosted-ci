@@ -76,6 +76,7 @@ import {
   timeAgo,
 } from "./ui";
 import { explainWait } from "./job-waiting";
+import { Incidents, IncidentTimeline } from "./views/github-insights";
 import { Overview } from "./views/overview";
 import { AddServer, ServerDetail } from "./views/servers";
 import {
@@ -145,6 +146,7 @@ const toolGroups: NavigationGroup[] = [
       ["metrics", "Metrics", Gauge],
       ["logs", "Logs", ScrollText],
       ["analytics", "Analytics", BarChart3],
+      ["incidents", "Incidents", Activity],
     ],
   },
   {
@@ -1105,6 +1107,7 @@ function Content({ section, id }: { section: string; id?: string }) {
       workflows: <WorkflowDetail id={id} />,
       runs: <RunDetail id={id} />,
       jobs: <JobDetail id={id} />,
+      incidents: <IncidentTimeline id={id} />,
       runners: <RunnerDetail name={decodeURIComponent(id)} />,
     };
     return detailViews[section] ?? <Link href={"/" + section}>Back</Link>;
@@ -1130,6 +1133,8 @@ function Content({ section, id }: { section: string; id?: string }) {
       return <FailureIntelligence />;
     case "analytics":
       return <Analytics />;
+    case "incidents":
+      return <Incidents />;
     case "security":
       return <Security />;
     case "settings":

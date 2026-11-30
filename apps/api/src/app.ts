@@ -1,3 +1,8 @@
+import { regressionRoutes } from "./regressions.js";
+import {
+  preflightRoutes,
+  queueWorkflowPreflight,
+} from "./workflow-preflight.js";
 import { observationIngress, observationViews } from "./ci-observations.js";
 import { configuredBuildCache, type BuildCache } from "./build-cache.js";
 import { cacheAdministration, cacheTransfers } from "./build-cache-routes.js";
@@ -319,6 +324,13 @@ export function createApp(
           sync?.github.c?.github
         ) {
           await recordJobHint(c, req.body, id, sync.github.c.github);
+        } else if (event === "pull_request" && sync?.github.c?.github) {
+          await queueWorkflowPreflight(
+            c,
+            req.body,
+            env,
+            sync.github.c.github.installation_id,
+          );
         } else if (
           ["installation", "installation_repositories", "repository"].includes(
             event,
@@ -1266,6 +1278,8 @@ export function createApp(
   admin.use(scheduling(db, env));
   admin.use(schedulerPolicyRoutes(db, env));
   admin.use(provenanceRoutes(db, sync));
+  admin.use(preflightRoutes(db, sync));
+  admin.use(regressionRoutes(db, sync));
   admin.use(workerInsights(db));
   admin.use(
     planningRoutes(db, env, sync?.github.c.instance?.name ?? "personal-ci"),

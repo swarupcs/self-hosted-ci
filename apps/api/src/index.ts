@@ -1,3 +1,4 @@
+import { reconcilePreflights } from "./workflow-preflight.js";
 import { syncBlockedChecks } from "./blocked-checks.js";
 import { autoCollectProvenance } from "./provenance.js";
 import { evaluateTargets } from "./service-targets.js";
@@ -226,6 +227,13 @@ const blockedChecks = coalescedTask(
   () => log.warn("Blocked GitHub Checks reconciliation deferred"),
 );
 const blockedChecksTimer = setInterval(() => blockedChecks.wake(), 60_000);
+const preflight = coalescedTask(
+  async () => {
+    if (!stopping) await reconcilePreflights(db, env, sync);
+  },
+  () => log.warn("Workflow preflight deferred"),
+);
+const preflightTimer = setInterval(() => preflight.wake(), 60_000);
 const automationTimer = setInterval(() => automation.wake(), 60_000);
 const retention = setInterval(() => {
   void maintain(db).catch(() => log.error("Retention failed"));
@@ -241,6 +249,7 @@ async function shutdown() {
   clearInterval(targetsTimer);
   clearInterval(provenanceTimer);
   clearInterval(blockedChecksTimer);
+  clearInterval(preflightTimer);
   clearInterval(cacheTimer);
   clearInterval(failureTimer);
   clearInterval(taskTimer);
@@ -260,6 +269,7 @@ async function shutdown() {
     targets.busy ||
     provenance.busy ||
     blockedChecks.busy ||
+    preflight.busy ||
     automation.busy
   )
     await new Promise((r) => setTimeout(r, 100));
