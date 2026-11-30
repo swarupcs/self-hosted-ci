@@ -263,8 +263,9 @@ export function releaseVerificationRoutes(
       [reportPrefix + run.id + ":" + run.attempt + ":%"],
     );
     const proofs = new Map(stored.rows.map(({ key, value }) => [key, value]));
+    const trusted = sync ? await trustedKey(env).catch(() => null) : null;
     res.json({
-      configured: !!sync && !!env.RELEASE_ATTESTATION_PUBLIC_KEY_FILE,
+      configured: !!trusted,
       candidate: run.candidate,
       attempt: run.attempt,
       artifacts: run.artifacts.map((artifact) => {
@@ -284,6 +285,13 @@ export function releaseVerificationRoutes(
           proof: proof
             ? {
                 keyId: proof.keyId,
+                usable:
+                  !!signed &&
+                  !!trusted &&
+                  proof.keyId === trusted.keyId &&
+                  proof.digest === signed.digest &&
+                  proof.source === signed.source &&
+                  verifiesRelease(signed, proof.signature, trusted.key),
                 verifiedAt: proof.verifiedAt,
                 promotedAt: proof.promotedAt,
               }

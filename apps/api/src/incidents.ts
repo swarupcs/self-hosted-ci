@@ -55,12 +55,14 @@ export function incidentRoutes(db: DB): express.Router {
         WHERE repo_id=$2 AND (job_id=$1 OR actual_job_id=$1)
           AND created_at<=$5 AND updated_at>=$4
         ORDER BY created_at DESC LIMIT 20
-      ), pressure AS (
-        SELECT server_id,created_at,data->>'pressure' AS value,
-          lag(data->>'pressure') OVER(PARTITION BY server_id ORDER BY created_at,id) AS previous
+      ), telemetry AS (
+        SELECT server_id,created_at,data->>'pressure' AS pressure,
+          lag(data->>'pressure') OVER batch AS previous_pressure,
+          data#>>'{runtimeStatus,recovery,phase}' AS recovery,
+          lag(data#>>'{runtimeStatus,recovery,phase}') OVER batch AS previous_recovery
         FROM server_metrics
         WHERE server_id IN (SELECT server_id FROM related) AND created_at BETWEEN $4 AND $5
-          AND data->>'pressure' IN ('true','false')
+        WINDOW batch AS (PARTITION BY server_id ORDER BY created_at,id)
       ), timeline AS (
         SELECT created_at AS at,'job'::text AS source,coalesce(conclusion,status) AS event,job_id::text AS record
           FROM job_status_events WHERE job_id=$1 AND attempt=$3
@@ -68,12 +70,17 @@ export function incidentRoutes(db: DB): express.Router {
         SELECT created_at,'runner',state,runner_name FROM runner_lifecycle_events WHERE runner_name IN (SELECT name FROM related)
         UNION ALL
         SELECT created_at,'worker',type,server_id::text FROM agent_events
-          WHERE server_id IN (SELECT server_id FROM related)
-            AND ((runner_name IS NOT NULL AND runner_name IN (SELECT name FROM related))
-            OR (runner_name IS NULL AND type IN ('RUNTIME_STATUS','DIAGNOSTICS','RESOURCE_PRESSURE','RESOURCE_RECOVERY','RECOVERY')))
+          WHERE type<>'runner.logs' AND server_id IN (SELECT server_id FROM related)
+            AND (runner_name IN (SELECT name FROM related)
+              OR command_id IN (SELECT id FROM agent_commands WHERE runner_name IN (SELECT name FROM related)))
         UNION ALL
-        SELECT created_at,'worker',CASE WHEN value='true' THEN 'Host resource pressure detected' ELSE 'Host resource pressure cleared' END,server_id::text
-          FROM pressure WHERE previous IS DISTINCT FROM value AND (previous IS NOT NULL OR value='true')
+        SELECT created_at,'worker',CASE WHEN pressure='true' THEN 'Host resource pressure detected' ELSE 'Host resource pressure cleared' END,server_id::text
+          FROM telemetry WHERE pressure IN ('true','false') AND previous_pressure IS DISTINCT FROM pressure
+            AND (previous_pressure IS NOT NULL OR pressure='true')
+        UNION ALL
+        SELECT created_at,'worker','Runtime recovery: '||recovery,server_id::text
+          FROM telemetry WHERE recovery IN ('recovering','recovered','exhausted')
+            AND previous_recovery IS DISTINCT FROM recovery
         UNION ALL
         SELECT created_at,'configuration',action,target FROM audit_logs
           WHERE (action LIKE 'repository.%' AND target=$2::text)

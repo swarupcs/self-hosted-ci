@@ -312,7 +312,13 @@ export async function reconcilePreflights(
           "DELETE FROM scheduler_state WHERE key=$1 AND value->>'head'=$2",
           [task.key, head],
         );
-        if (removed.rowCount) await recordReport(tx, repo, report);
+        if (!removed.rowCount) return;
+        if (report.files.length || report.incomplete)
+          await recordReport(tx, repo, report);
+        else
+          await tx.query("DELETE FROM scheduler_state WHERE key=$1", [
+            reportPrefix + repo + ":" + report.pull,
+          ]);
       });
     } catch (error) {
       if (

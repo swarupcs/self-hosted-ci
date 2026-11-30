@@ -70,12 +70,22 @@ async function comparison(db: DB, id: string) {
   const baseline = run.workflow_id
     ? (
         await db.pool.query<{ id: string }>(
-          `SELECT other.id::text FROM workflow_runs other JOIN workflow_runs current ON current.id=$1
-      WHERE other.repo_id=$2 AND other.workflow_id=$3 AND other.id<>current.id
-        AND other.status='completed' AND other.conclusion='success' AND other.event='push' AND other.branch='main'
-        AND other.head_repo_id=other.repo_id
-        AND other.updated_at <= current.updated_at AND other.updated_at >= current.updated_at - interval '30 days'
-        ORDER BY other.updated_at DESC, other.id DESC LIMIT 10`,
+          `WITH target AS (
+           SELECT id,coalesce(CASE WHEN pg_input_is_valid(metadata->>'created_at','timestamptz')
+             AND metadata->>'created_at' NOT IN ('infinity','-infinity')
+             THEN (metadata->>'created_at')::timestamptz END,updated_at) AS cutoff
+           FROM workflow_runs WHERE id=$1
+         ), candidates AS (
+           SELECT other.id,coalesce(CASE WHEN pg_input_is_valid(other.metadata->>'updated_at','timestamptz')
+             AND other.metadata->>'updated_at' NOT IN ('infinity','-infinity')
+             THEN (other.metadata->>'updated_at')::timestamptz END,other.updated_at) AS finished,target.cutoff
+           FROM workflow_runs other CROSS JOIN target
+           WHERE other.repo_id=$2 AND other.workflow_id=$3 AND other.id<>target.id
+             AND other.status='completed' AND other.conclusion='success' AND other.event='push' AND other.branch='main'
+             AND other.head_repo_id=other.repo_id
+         )
+         SELECT id::text FROM candidates WHERE finished BETWEEN cutoff-interval '30 days' AND cutoff
+         ORDER BY finished DESC,id DESC LIMIT 10`,
           [id, run.repo_id, run.workflow_id],
         )
       ).rows.map((row) => row.id)
@@ -146,30 +156,37 @@ function cacheSummary(jobs: Job[]) {
   return { ...result, rate: total ? result.hits / total : null };
 }
 
+function unambiguous<T>(items: T[], name: (item: T) => string) {
+  const byName = new Map<string, T | null>();
+  for (const item of items) {
+    const key = name(item);
+    if (key) byName.set(key, byName.has(key) ? null : item);
+  }
+  return [...byName].filter((pair): pair is [string, T] => pair[1] !== null);
+}
+
+function indexedSteps(jobs: Job[]) {
+  return new Map(
+    unambiguous(jobs, (job) => job.name).map(([name, job]) => [
+      name,
+      new Map(unambiguous(workflowPerformance(job.steps), (step) => step.name)),
+    ]),
+  );
+}
+
 function stepChanges(current: Job[], reference: Job[][]) {
+  const history = reference.map(indexedSteps);
   const changes = [];
-  for (const job of current) {
-    if (
-      !job.name ||
-      current.filter((item) => item.name === job.name).length !== 1
-    )
-      continue;
-    const comparable = reference.flatMap((run) => {
-      const matches = run.filter((item) => item.name === job.name);
-      return matches.length === 1 ? [matches[0]!] : [];
-    });
-    for (const step of workflowPerformance(job.steps)) {
-      const samples = comparable.map((item) => {
-        const steps = workflowPerformance(item.steps).filter(
-          (candidate) => candidate.name === step.name,
-        );
-        return steps.length === 1 ? steps[0]!.seconds : null;
-      });
+  for (const [job, steps] of indexedSteps(current)) {
+    for (const [name, step] of steps) {
+      const samples = history.map(
+        (run) => run.get(job)?.get(name)?.seconds ?? null,
+      );
       const baseline = median(samples);
       if (baseline !== null && step.seconds > baseline)
         changes.push({
-          job: job.name,
-          step: step.name,
+          job,
+          step: name,
           seconds: step.seconds,
           baseline,
           delta: step.seconds - baseline,

@@ -563,6 +563,23 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
     ).toBeVisible();
     await timing.getByText("Stage timestamps", { exact: true }).click();
     await expect(timing.getByText("reserved", { exact: true })).toBeVisible();
+
+    await page.getByRole("link", { name: "Incident timeline" }).click();
+    await expect(
+      page.getByRole("heading", { name: "private-app · test", exact: true }),
+    ).toBeVisible();
+    await page.goto("/runs/70?tab=regression-report");
+    await expect(
+      page.getByRole("heading", { name: "CI regression report" }),
+    ).toBeVisible();
+    await page.getByRole("tab", { name: "Release verification" }).click();
+    await expect(
+      page.getByRole("heading", { name: "Verified release artifacts" }),
+    ).toBeVisible();
+    await page.goto("/repositories/7?tab=runner-routing");
+    await expect(
+      page.getByRole("heading", { name: "Workflow preflight" }),
+    ).toBeVisible();
     for (const [path, heading] of [
       ["/analytics", "Analytics"],
       ["/backups", "Backups"],

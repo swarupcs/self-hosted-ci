@@ -244,6 +244,7 @@ type Incident = {
   job: { id: string; repo: string; name: string | null; attempt: number };
   from: string;
   to: string;
+  capped: boolean;
   events: {
     at: string;
     source: string;
@@ -260,7 +261,7 @@ export function IncidentTimeline({ id }: { id: string }) {
   if (query.error)
     return <Failure error={query.error} retry={() => query.refetch()} />;
   if (!query.data) return null;
-  const { job, events, from, to } = query.data;
+  const { job, events, from, to, capped } = query.data;
   const target = (source: string, record: string) => {
     const base = (
       { job: "jobs", runner: "runners", worker: "servers" } as Record<
@@ -282,6 +283,9 @@ export function IncidentTimeline({ id }: { id: string }) {
         {new Date(from).toLocaleString()} to {new Date(to).toLocaleString()}.
         Events are related by job, runner, worker, or repository and time.
       </p>
+      {capped && (
+        <p className="muted">Showing the latest 250 related events.</p>
+      )}
       {events.length ? (
         <ol className="list">
           {events.map((event, index) => {
@@ -354,7 +358,12 @@ type ReleaseVerificationData = {
     digest: string | null;
     expired: boolean;
     statement: string | null;
-    proof: { keyId: string; verifiedAt: string; promotedAt?: string } | null;
+    proof: {
+      keyId: string;
+      usable: boolean;
+      verifiedAt: string;
+      promotedAt?: string;
+    } | null;
   }[];
 };
 
@@ -402,7 +411,9 @@ export function ReleaseVerification({ id }: { id: string }) {
                 artifact.proof?.promotedAt
                   ? "Promotion recorded"
                   : artifact.proof
-                    ? "Verified"
+                    ? artifact.proof.usable
+                      ? "Verified"
+                      : "Verification needs refresh"
                     : artifact.expired
                       ? "Expired"
                       : "Awaiting verification"
@@ -442,7 +453,7 @@ export function ReleaseVerification({ id }: { id: string }) {
                     })
                   }
                 />
-                {artifact.proof && !artifact.proof.promotedAt && (
+                {artifact.proof?.usable && !artifact.proof.promotedAt && (
                   <Confirm
                     label="Record promotion"
                     primary

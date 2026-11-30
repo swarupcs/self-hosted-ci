@@ -5,7 +5,7 @@
 - [x] Compare run timings, cache outcomes, and workflow steps with `main`.
 - [x] Correlate job, worker, and configuration events in an incident timeline.
 - [x] Verify signed release artifact evidence before promotion.
-- [ ] Validate the completed feature branch.
+- [x] Add automated coverage for the five features. See [PR #21](https://github.com/swarupcs/self-hosted-ci/pull/21/checks) for validation status.
 
 ## Blocked job checks
 
