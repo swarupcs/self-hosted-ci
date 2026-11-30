@@ -319,14 +319,23 @@ export function autoscaleRoutes(db: DB, env: Environment): express.Router {
   router.get("/planning/autoscaling", async (_req, res) => {
     const row = (
       await db.pool.query(
-        "SELECT value,updated_at FROM scheduler_state WHERE key=$1",
+        `SELECT s.value,s.updated_at,settings.value AS settings FROM system_settings settings
+         LEFT JOIN scheduler_state s ON s.key=$1 WHERE settings.key='scheduler'`,
         [stateKey],
       )
     ).rows[0];
+    const config = parseAutoscaling(env.CI_AUTOSCALE);
+    const state = readSettings(row?.settings);
+    const current =
+      config &&
+      !state.paused &&
+      state.mode === "automatic" &&
+      row?.value?.apply === config.apply &&
+      row.value.budgetCents === config.hourlyBudgetCents;
     res.json({
-      configured: !!parseAutoscaling(env.CI_AUTOSCALE),
-      decision: row?.value ?? null,
-      updatedAt: row?.updated_at ?? null,
+      configured: !!config,
+      decision: current ? row.value : null,
+      updatedAt: current ? row.updated_at : null,
     });
   });
   return router;
