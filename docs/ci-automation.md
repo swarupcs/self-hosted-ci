@@ -1,10 +1,10 @@
 # CI automation
 
 - [x] Validate GitHub merge queue candidates.
-- [ ] Deploy and expire trusted pull request previews.
+- [x] Deploy and expire trusted pull request previews.
 - [x] Add budget-aware runner capacity scaling.
 - [x] Plan test shards from historical durations.
-- [ ] Route grouped alerts to repository owners.
+- [x] Route grouped alerts to repository owners.
 
 ## Merge queue
 
@@ -17,3 +17,15 @@ A workflow run’s **Test shards** tab uses JUnit durations from successful defa
 ## Runner autoscaling
 
 Set `CI_AUTOSCALE` on the API to protected JSON such as `{"hourlyBudgetCents":80,"workerHourlyCents":{"11111111-1111-4111-8111-111111111111":40},"waitSeconds":120,"idleMinutes":20,"apply":false}`. Use the IDs and hourly rates of enrolled dedicated spares in the same currency. In automatic scheduling mode, open Planning to review the recommendation, pool cost and available CPU and memory forecasts. Set `apply` to true to enable changes. The controller can resume a healthy compatible spare for waiting work and park extras it activated after an idle period. The budget covers configured active capacity. Parking stops scheduling on the worker; it does not terminate the VPS or change its hosting bill.
+
+## Pull request previews
+
+Give each allowlisted private repository its own Vercel project with password or team deployment protection enabled, an isolated preview environment and test data. Keep production credentials, production aliases and production data out of the preview project. Disable its independent GitHub automatic deployments so this control plane owns the lifecycle. Connect the repository to the project and give the control-plane API a Vercel token for that team using `VERCEL_PREVIEW_TOKEN`. Set protected `CI_PREVIEW` to JSON such as `{"teamId":"team_example","ttlHours":12,"repositories":{"123":{"name":"demo-preview","projectId":"prj_example"}}}`. Subscribe the GitHub App to pull request events with read access.
+
+Add the `ci-preview` label to an open, ready-for-review, same-repository pull request targeting the default branch and authored by a collaborator, member or owner. The repository Summary shows the build status and the link when ready. A new head replaces the deployment. Closing the pull request, removing the label or reaching the configured expiration deletes the deployment asynchronously. A closed or expired revision needs a new commit to deploy again. Keep the provider token available until managed previews have been cleaned up.
+
+## Repository owner alerts
+
+Set protected `CI_OWNER_ALERTS` on the API to a JSON map from numeric repository IDs to owning team, HTTPS webhook URL and signing secret. An entry has the form `{"123":{"team":"Platform","url":"https://alerts.example.com/ci","secret":"replace-with-at-least-32-random-characters"}}`.
+
+Default-branch push failures on eligible private repositories open one alert per workflow and branch. Additional failures increase the count. A successful rerun or newer successful run sends a recovery with the accumulated failure count. Initial collection includes up to the previous hour, and subsequent collection uses a durable cursor. The receiver verifies `X-CI-Signature` against the raw body using HMAC SHA-256 over `<X-CI-Timestamp>.<body>`. Use the payload's stable `id` to deduplicate webhook retries. The repository Summary displays the owning team and incident history.

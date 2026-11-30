@@ -133,6 +133,10 @@ export async function maintain(db: DB) {
   );
   await db.pool.query(`DELETE FROM scheduler_state WHERE
     (key LIKE 'workflow-preflight-task:%' AND updated_at<now()-interval '1 day')
+    OR (key LIKE 'ci-preview:record:%' AND value->>'state' IN ('expired','closed') AND updated_at<now()-interval '90 days')
+    OR (key LIKE 'ci-owner-alert:seen:%' AND updated_at<now()-interval '90 days')
+    OR (key LIKE 'ci-owner-alert:delivery:%' AND updated_at<now()-interval '30 days')
+    OR (key LIKE 'ci-owner-alert:group:%' AND value->>'open'='false' AND updated_at<now()-interval '90 days')
     OR ((key LIKE 'workflow-preflight-report:%' OR key LIKE 'regression-cache:%')
       AND updated_at<now()-interval '90 days')`);
   const t = schema;

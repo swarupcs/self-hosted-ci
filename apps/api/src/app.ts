@@ -1,3 +1,5 @@
+import { ownerAlertRoutes } from "./owner-alerts.js";
+import { queuePreview, previewRoutes } from "./previews.js";
 import { autoscaleRoutes } from "./autoscaling.js";
 import { shardRoutes } from "./test-shards.js";
 import { releaseVerificationRoutes } from "./release-verification.js";
@@ -329,6 +331,12 @@ export function createApp(
         ) {
           await recordJobHint(c, req.body, id, sync.github.c.github);
         } else if (event === "pull_request" && sync?.github.c?.github) {
+          await queuePreview(
+            c,
+            req.body,
+            env,
+            sync.github.c.github.installation_id,
+          );
           await queueWorkflowPreflight(
             c,
             req.body,
@@ -1285,6 +1293,8 @@ export function createApp(
   admin.use(preflightRoutes(db, sync));
   admin.use(regressionRoutes(db, sync));
   admin.use(shardRoutes(db));
+  admin.use(previewRoutes(db, env));
+  admin.use(ownerAlertRoutes(db, env));
   admin.use(autoscaleRoutes(db, env));
   admin.use(incidentRoutes(db));
   admin.use(releaseVerificationRoutes(db, env, sync));
