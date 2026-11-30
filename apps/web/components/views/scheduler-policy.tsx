@@ -116,6 +116,7 @@ export function SchedulerPolicy() {
                   await request("planning/policies", "POST", {
                     change,
                     reason,
+                    expectedBefore: preview.before,
                   });
                   setPreview(undefined);
                 }}

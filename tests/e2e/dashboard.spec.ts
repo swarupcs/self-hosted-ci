@@ -141,7 +141,13 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
     await dialog.getByRole("button", { name: "Save changes" }).click();
     await page.getByRole("button", { name: "Request review" }).click();
     await dialog.getByLabel("Reason").fill("Review the browser test policy");
+    const proposal = page.waitForResponse(
+      (response) =>
+        response.url().endsWith("/planning/policies") &&
+        response.request().method() === "POST",
+    );
     await dialog.getByRole("button", { name: "Save changes" }).click();
+    expect((await proposal).status()).toBe(201);
     await expect(
       page.getByText("Review the browser test policy", { exact: true }),
     ).toBeVisible();
