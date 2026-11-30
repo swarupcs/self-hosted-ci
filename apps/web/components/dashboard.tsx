@@ -80,6 +80,7 @@ import {
 import { RunnerActions, RunnerDetail } from "./views/runners";
 import { Scheduling } from "./views/scheduling";
 import { Planning } from "./views/planning";
+import { ServiceTargets } from "./views/service-targets";
 import { DriftInbox } from "./views/drift-review";
 import { OperatorConsole, Operators } from "./views/operators";
 import { FailureIntelligence } from "./views/failures";
@@ -958,7 +959,12 @@ function Content({ section, id }: { section: string; id?: string }) {
     case "overview":
       return <Overview />;
     case "planning":
-      return <Planning />;
+      return (
+        <>
+          <Planning />
+          <ServiceTargets />
+        </>
+      );
     case "scheduling":
       return <Scheduling />;
     case "failures":

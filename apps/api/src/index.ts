@@ -1,3 +1,4 @@
+import { evaluateTargets } from "./service-targets.js";
 import { failureAutomation } from "./failure-automation.js";
 import { configuredBuildCache } from "./build-cache.js";
 import { database } from "@self-hosted-ci/database";
@@ -201,6 +202,14 @@ const automation = coalescedTask(
   },
   () => log.warn("Failure automation deferred"),
 );
+const targets = coalescedTask(
+  async () => {
+    if (!stopping) await evaluateTargets(db);
+  },
+  () => log.warn("Service target evaluation deferred"),
+);
+const targetsTimer = setInterval(() => targets.wake(), 60_000);
+targets.wake();
 const automationTimer = setInterval(() => automation.wake(), 60_000);
 const retention = setInterval(() => {
   void maintain(db).catch(() => log.error("Retention failed"));
@@ -213,6 +222,7 @@ async function shutdown() {
   stopSignals?.();
   clearInterval(retention);
   clearInterval(automationTimer);
+  clearInterval(targetsTimer);
   clearInterval(cacheTimer);
   clearInterval(failureTimer);
   clearInterval(taskTimer);
@@ -229,6 +239,7 @@ async function shutdown() {
     hintTask.busy ||
     failureIndex.busy ||
     cacheCleanup.busy ||
+    targets.busy ||
     automation.busy
   )
     await new Promise((r) => setTimeout(r, 100));
