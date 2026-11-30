@@ -1,3 +1,4 @@
+import { incidentRoutes } from "./incidents.js";
 import { regressionRoutes } from "./regressions.js";
 import {
   preflightRoutes,
@@ -1280,6 +1281,7 @@ export function createApp(
   admin.use(provenanceRoutes(db, sync));
   admin.use(preflightRoutes(db, sync));
   admin.use(regressionRoutes(db, sync));
+  admin.use(incidentRoutes(db));
   admin.use(workerInsights(db));
   admin.use(
     planningRoutes(db, env, sync?.github.c.instance?.name ?? "personal-ci"),
