@@ -51,6 +51,7 @@ import { scheduling } from "./routes/scheduling.js";
 import { workerInsights } from "./worker-insights.js";
 import { planningRoutes } from "./planning.js";
 import { serviceTargetRoutes } from "./service-targets.js";
+import { schedulerPolicyRoutes } from "./scheduler-policy.js";
 import { driftReview } from "./drift-review.js";
 import { operatorAccess, operatorAdministration } from "./operator-access.js";
 import {
@@ -1262,6 +1263,7 @@ export function createApp(
   admin.use(observationViews(db));
   admin.use(performanceRoutes(db, sync));
   admin.use(scheduling(db, env));
+  admin.use(schedulerPolicyRoutes(db, env));
   admin.use(workerInsights(db));
   admin.use(
     planningRoutes(db, env, sync?.github.c.instance?.name ?? "personal-ci"),

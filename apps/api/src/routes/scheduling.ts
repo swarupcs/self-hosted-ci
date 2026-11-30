@@ -1,11 +1,7 @@
 import express from "express";
 import { z } from "zod";
 import { transaction, type DB } from "@self-hosted-ci/database";
-import {
-  schedulerSettingsSchema,
-  serverConfigSchema,
-  connectionState,
-} from "@self-hosted-ci/shared";
+import { serverConfigSchema, connectionState } from "@self-hosted-ci/shared";
 import { readSettings } from "../scheduler.js";
 import { audit } from "../queue.js";
 import { notifyQueue } from "../queue-signals.js";
@@ -16,6 +12,12 @@ import {
   queuePriority,
 } from "../job-priority.js";
 import { conflict } from "../errors.js";
+import {
+  lockScheduler,
+  storeScheduler,
+  schedulerChange,
+  validateScheduler,
+} from "../scheduler-policy.js";
 import type { Environment } from "../config.js";
 
 export function scheduling(db: DB, env: Environment): express.Router {
@@ -179,57 +181,14 @@ export function scheduling(db: DB, env: Environment): express.Router {
     res.sendStatus(204);
   });
   router.patch("/scheduling", async (req, res) => {
-    const input = schedulerSettingsSchema
-      .omit({ activeServerId: true })
-      .partial()
-      .strict()
-      .parse(req.body);
+    const input = schedulerChange.parse(req.body);
+    if (env.SCHEDULER_APPROVALS_REQUIRED)
+      throw conflict(
+        "Propose this change in Planning for a second administrator to review",
+      );
     await transaction(db, async (c) => {
-      const current = readSettings(
-        (
-          await c.query(
-            "SELECT value FROM system_settings WHERE key='scheduler' FOR UPDATE",
-          )
-        ).rows[0].value,
-      );
-      const next = schedulerSettingsSchema.parse({ ...current, ...input });
-      if (next.placementStrategy === "priority") delete next.placementStrategy;
-      if (next.failover.enabled) {
-        if (!next.failover.fallbackServerId)
-          throw conflict("Select a fallback server to enable failover");
-        if (next.failover.fallbackServerId === next.activeServerId)
-          throw conflict(
-            "The fallback server must differ from the active server",
-          );
-        const fallback = (
-          await c.query("SELECT state FROM servers WHERE id=$1", [
-            next.failover.fallbackServerId,
-          ])
-        ).rows[0];
-        if (!fallback || ["revoked", "decommissioned"].includes(fallback.state))
-          throw conflict("Fallback server is unavailable");
-      }
-      if (
-        next.defaultProfile &&
-        !(
-          await c.query(
-            "SELECT 1 FROM runner_profiles WHERE name=$1 AND approved",
-            [next.defaultProfile],
-          )
-        ).rowCount
-      )
-        throw conflict("Default profile must be an approved runner profile");
-      await c.query(
-        "UPDATE system_settings SET value=$1 WHERE key='scheduler'",
-        [JSON.stringify(next)],
-      );
-      await audit(
-        c,
-        res.locals.session.userId,
-        "scheduling.updated",
-        undefined,
-        input,
-      );
+      const next = await validateScheduler(c, await lockScheduler(c), input);
+      await storeScheduler(c, next, res.locals.session.userId, input);
     });
     res.json({ ok: true });
   });

@@ -67,6 +67,10 @@ export const envSchema = z.object({
     .default(15),
   /** Sensitive operations require a password or GitHub sign-in within this window. */
   RECENT_AUTH_SECONDS: z.coerce.number().int().min(60).max(86400).default(600),
+  SCHEDULER_APPROVALS_REQUIRED: z
+    .union([z.boolean(), z.enum(["true", "false"])])
+    .default(false)
+    .transform((value) => value === true || value === "true"),
   EVENT_DRIVEN_QUEUE: z
     .union([z.boolean(), z.enum(["true", "false"])])
     .default("true")

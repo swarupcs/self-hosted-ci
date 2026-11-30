@@ -81,6 +81,7 @@ import { RunnerActions, RunnerDetail } from "./views/runners";
 import { Scheduling } from "./views/scheduling";
 import { Planning } from "./views/planning";
 import { ServiceTargets } from "./views/service-targets";
+import { SchedulerPolicy } from "./views/scheduler-policy";
 import { DriftInbox } from "./views/drift-review";
 import { OperatorConsole, Operators } from "./views/operators";
 import { FailureIntelligence } from "./views/failures";
@@ -963,6 +964,7 @@ function Content({ section, id }: { section: string; id?: string }) {
         <>
           <Planning />
           <ServiceTargets />
+          <SchedulerPolicy />
         </>
       );
     case "scheduling":

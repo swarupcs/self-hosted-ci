@@ -3,7 +3,7 @@
 - [x] Branch from the merged CI operations features.
 - [x] Add read-only scheduler replay and cost and capacity scenarios.
 - [x] Add queue and provisioning service targets with alerts.
-- [ ] Add reviewed policy changes and rollback.
+- [x] Add reviewed policy changes and rollback.
 - [ ] Record and expose build provenance.
 - [ ] Run integration, security, and rollout validation.
 
@@ -18,3 +18,9 @@ Enter worker hourly rates in one currency. Estimated job cost uses planned alloc
 ## Latency targets
 
 Set fleet, repository, or profile targets in Planning. Queue latency uses completed jobs matched to the runner that executed them. Provisioning latency measures allocation to runner registration for successful registrations. A p95 breach needs sufficient samples in two consecutive complete windows. The alert recovers after a sufficiently sampled window is within target. Both events are recorded in the audit log. Subscribe to them in Notification preferences for in-app and configured webhook delivery.
+
+## Scheduler policy review
+
+Preview and propose fleet scheduler changes from Planning. The preview applies current repository admission, routing and worker health rules to compare candidate sets. It does not predict per-job fit, approval-time topology, or queue contention. Each proposal freezes its previous settings, requires a recent sign-in from a second administrator for approval, and compares its previous settings with the live settings at apply time. A rollback is a new proposal that requires a second administrator's approval.
+
+Set `SCHEDULER_APPROVALS_REQUIRED=true` on all API replicas to enforce approval for direct scheduler settings edits. The default preserves the existing direct-edit workflow so installations with one administrator can continue operating. Server cutover and repository trust retain their dedicated controls. Provision a separate administrator from the trusted control-plane environment with `pnpm setup-admin --add reviewer@example.com`, passing the password on standard input. The default bootstrap command only creates the first account.
