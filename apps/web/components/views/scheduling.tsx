@@ -210,6 +210,9 @@ export function Scheduling() {
                   primary
                   title="Scheduling policy"
                   label="Edit scheduler settings"
+                  controlId="scheduler-settings"
+                  reviewChanges
+                  fieldLabels={{ maximum: "Maximum concurrent runners" }}
                   optionalGroups={["failover"]}
                   initial={{
                     paused: s.paused,

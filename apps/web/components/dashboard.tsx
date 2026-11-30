@@ -1,5 +1,13 @@
 "use client";
-import { Suspense, useEffect, useMemo, useRef, useState } from "react";
+import {
+  Fragment,
+  useId,
+  Suspense,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import {
@@ -53,6 +61,7 @@ import {
   Plus,
 } from "lucide-react";
 import { toast, Toaster } from "sonner";
+import { findSettings } from "../lib/settings-search";
 import { updateViewParams, useViewParams } from "../lib/view-params";
 import { api, ApiError, onReauthenticate, request, setCsrf } from "../lib/api";
 import {
@@ -519,7 +528,6 @@ function detail(section: string, r: any) {
           {r.effectivePolicy?.override ?? "inherit"} ·{" "}
           {r.policy?.assignment ??
             (r.policy?.serverId ? "dedicated" : "global")}{" "}
-          · {r.queued} queued · {r.running} running{" "}
           {r.latest_conclusion && (
             <>
               · last <Badge value={r.latest_conclusion} />
@@ -669,6 +677,8 @@ function Table({
   onSelect?: (ids: Set<string>) => void;
 }) {
   const [sorting, setSorting] = useState<SortingState>([]);
+  const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+  const tableId = useId();
   // Column definitions must keep their identity across refreshes. New cell functions would
   // remount every cell, closing any dialog opened from a row. Changing values go through meta.
   const selectable = section === "repositories";
@@ -678,29 +688,33 @@ function Table({
         id: "identity",
         accessorFn: (r) => identity(section, r),
         header: "Name",
-        cell: (i) => <strong>{String(i.getValue())}</strong>,
+        cell: (i) => {
+          const record = i.row.original;
+          return (
+            <div className="record-name">
+              <strong>{String(i.getValue())}</strong>
+              {section === "repositories" && (
+                <small className="muted">
+                  {record.queued} queued · {record.running} running
+                </small>
+              )}
+            </div>
+          );
+        },
       },
       {
         id: "state",
         accessorFn: (r) => stateOf(section, r),
-        header: "State",
+        header: "Status",
         cell: (i) => <Badge value={i.getValue()} />,
       },
       {
-        id: "detail",
-        header: "Details",
-        enableSorting: false,
-        cell: ({ row }) => detail(section, row.original),
-      },
-      {
         id: "actions",
-        header: "Actions",
+        header: "Next action",
         enableSorting: false,
         cell: ({ row }) => <RowActions section={section} row={row.original} />,
       },
     ];
-    if (["activity", "audit", "logs"].includes(section))
-      return base.slice(0, -1);
     if (!selectable) return base;
     return [
       {
@@ -760,7 +774,7 @@ function Table({
     getSortedRowModel: getSortedRowModel(),
   });
   return (
-    <div className="table-wrap">
+    <div className="table-wrap records-table">
       <table>
         <thead>
           {table.getHeaderGroups().map((g) => (
@@ -794,15 +808,55 @@ function Table({
           ))}
         </thead>
         <tbody>
-          {table.getRowModel().rows.map((r) => (
-            <tr key={r.id}>
-              {r.getVisibleCells().map((c) => (
-                <td key={c.id}>
-                  {flexRender(c.column.columnDef.cell, c.getContext())}
-                </td>
-              ))}
-            </tr>
-          ))}
+          {table.getRowModel().rows.map((row) => {
+            const id = `${tableId}-${encodeURIComponent(row.id)}`;
+            const open = !!expanded[row.id];
+            return (
+              <Fragment key={row.id}>
+                <tr>
+                  {row.getVisibleCells().map((cell) => (
+                    <td key={cell.id}>
+                      {flexRender(
+                        cell.column.columnDef.cell,
+                        cell.getContext(),
+                      )}
+                      {cell.column.id === "actions" && (
+                        <button
+                          className="record-details"
+                          type="button"
+                          aria-expanded={open}
+                          aria-controls={id}
+                          aria-label={`${open ? "Hide" : "Show"} details for ${identity(section, row.original)}`}
+                          onClick={() =>
+                            setExpanded((previous) => ({
+                              ...previous,
+                              [row.id]: !open,
+                            }))
+                          }
+                        >
+                          {open ? "Hide details" : "Details"}
+                        </button>
+                      )}
+                    </td>
+                  ))}
+                </tr>
+                <tr id={id} hidden={!open} className="record-details-row">
+                  <td colSpan={row.getVisibleCells().length}>
+                    {open && (
+                      <div>
+                        {detail(section, row.original)}
+                        {row.original.id != null && (
+                          <p className="muted">
+                            ID <code>{row.original.id}</code>
+                          </p>
+                        )}
+                      </div>
+                    )}
+                  </td>
+                </tr>
+              </Fragment>
+            );
+          })}
         </tbody>
       </table>
       {!items.length && <Empty />}
@@ -1073,11 +1127,15 @@ function CommandPalette() {
     queryFn: () => request("search?q=" + encodeURIComponent(term)),
     enabled: open && term.length >= 2,
   });
+  const settings = findSettings(input);
   const href = (r: any) => `/${r.kind}/${encodeURIComponent(r.id)}`;
   return (
     <Dialog.Root open={open} onOpenChange={setOpen}>
       <Dialog.Trigger asChild>
-        <button aria-label="Search platform" title="Search pages and records">
+        <button
+          aria-label="Search platform"
+          title="Search pages, settings, and records"
+        >
           <Search size={16} />
           <span className="header-action-label">Search</span> <kbd>Ctrl K</kbd>
         </button>
@@ -1087,16 +1145,29 @@ function CommandPalette() {
         <Dialog.Content className="dialog" onInteractOutside={keepOpen}>
           <Dialog.Title>Search your CI platform</Dialog.Title>
           <Dialog.Description>
-            Find repositories, workflows, servers and runners, or jump to a
-            page.
+            Find a repository, workflow, worker, page, or setting.
           </Dialog.Description>
           <input
             aria-label="Search platform records"
             autoFocus
             value={input}
             onChange={(e) => setInput(e.target.value)}
-            placeholder="Repository, server, workflow…"
+            placeholder="Repository, server, or setting…"
+            maxLength={100}
           />
+          {!!settings.length && (
+            <nav aria-label="Matching settings" className="settings-results">
+              <h3>Settings</h3>
+              {settings.map(([label, href, location]) => (
+                <Dialog.Close asChild key={label}>
+                  <Link className="search-result" href={href}>
+                    <span>{label}</span>
+                    <small>{location}</small>
+                  </Link>
+                </Dialog.Close>
+              ))}
+            </nav>
+          )}
           <nav className="palette-results" aria-label="Pages">
             {(input.trim()
               ? pages
@@ -1118,9 +1189,10 @@ function CommandPalette() {
               </Link>
             </Dialog.Close>
           ))}
-          {term.length >= 2 && !q.isFetching && q.data?.items?.length === 0 && (
-            <p>No matching records.</p>
-          )}
+          {term.length >= 2 &&
+            !settings.length &&
+            !q.isFetching &&
+            q.data?.items?.length === 0 && <p>No matching records.</p>}
           <Dialog.Close asChild>
             <button>Close</button>
           </Dialog.Close>

@@ -85,6 +85,8 @@ export function Settings() {
               <Editor
                 title="Notification preferences"
                 label="Notification preferences"
+                controlId="notification-preferences"
+                reviewChanges
                 initial={prefs.data}
                 options={{
                   events: [
@@ -143,6 +145,8 @@ export function Settings() {
               <Editor
                 title="Retention"
                 label="Edit retention"
+                controlId="data-retention"
+                reviewChanges
                 initial={retention}
                 description="Raw telemetry is aggregated hourly before it is removed."
                 submit={(v) => request("settings/retention", "PATCH", v)}

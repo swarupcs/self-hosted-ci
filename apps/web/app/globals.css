@@ -1482,3 +1482,44 @@ a.button.primary {
 a.button.primary:hover {
   background: var(--accent-hover);
 }
+
+.records-table .record-name small {
+  display: block;
+}
+.records-table .record-details {
+  margin-block-start: 6px;
+  border-color: transparent;
+  padding-inline: 6px;
+}
+.record-details-row td {
+  background: var(--sunken);
+  overflow-wrap: anywhere;
+}
+.record-details-row p {
+  margin: 6px 0 0;
+}
+.detail-disclosure > summary {
+  font-weight: 700;
+  color: var(--text);
+}
+.disclosure-content,
+.settings-results {
+  margin-top: 14px;
+}
+.change-review dd {
+  overflow-wrap: anywhere;
+}
+@media (max-width: 760px) {
+  .records-table td,
+  .records-table th {
+    padding-inline: 8px;
+  }
+  .records-table td:last-child .actions {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+  .records-table td:last-child button {
+    white-space: normal;
+    text-align: left;
+  }
+}

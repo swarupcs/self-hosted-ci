@@ -89,6 +89,7 @@ export function RepositoryPolicySettings() {
           <Editor
             title="Review repository policy"
             label="Edit repository policy"
+            controlId="repository-access-policy"
             description="Stage visibility, runner preferences, and security settings for preview before applying them."
             initial={draft ?? q.data.settings}
             options={{

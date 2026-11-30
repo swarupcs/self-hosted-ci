@@ -19,6 +19,7 @@ import {
   Tabs,
   keepOpen,
   timeAgo,
+  useSettingTarget,
   value,
 } from "../ui";
 
@@ -398,6 +399,7 @@ function ServerActions({ server }: { server: any }) {
           server.credential_expires_at && <SwitchDialog server={server} />}
         <Editor
           label="Edit server"
+          reviewChanges
           title="Server configuration"
           initial={{
             name: server.name,
@@ -777,6 +779,7 @@ function ForceSwitch({ op }: { op: any }) {
   );
 }
 export function WorkerRollout() {
+  useSettingTarget("worker-rollout");
   const { data } = useQuery({
     queryKey: ["worker-rollout"],
     queryFn: () => request("worker-rollout"),
@@ -821,7 +824,7 @@ export function WorkerRollout() {
     />
   );
   return (
-    <section>
+    <section id="worker-rollout" tabIndex={-1}>
       <h3>Worker release rollout</h3>
       {data && (
         <KeyValues

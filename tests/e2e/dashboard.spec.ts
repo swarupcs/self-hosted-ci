@@ -73,6 +73,55 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
       page.getByRole("heading", { name: "Overview", exact: true }),
     ).toBeVisible();
     await expect(page.getByText("No server selected")).toBeVisible();
+    await page.getByRole("link", { name: "Scheduling", exact: true }).click();
+    await page.getByRole("tab", { name: "Capacity" }).click();
+    await page.getByRole("button", { name: "Edit scheduler settings" }).click();
+    const editor = page.getByRole("dialog");
+    const maximum = editor.getByRole("spinbutton", {
+      name: "Maximum concurrent runners",
+    });
+    const previousMaximum = await maximum.inputValue();
+    const nextMaximum = previousMaximum === "11" ? "12" : "11";
+    await maximum.fill(nextMaximum);
+    await editor.getByRole("button", { name: "Review changes" }).click();
+    await expect(
+      editor.getByRole("region", { name: "Review changes" }),
+    ).toContainText(`${previousMaximum} → ${nextMaximum}`);
+    const untouched = await db.pool.query(
+      "SELECT value->>'maximum' AS maximum FROM system_settings WHERE key='scheduler'",
+    );
+    expect(untouched.rows[0].maximum).toBe(previousMaximum);
+    const warn = page.waitForEvent("dialog");
+    const back = page.goBack();
+    const warning = await warn;
+    expect(warning.message()).toContain("Discard unsaved changes");
+    await warning.dismiss();
+    await back;
+    await expect(
+      editor.getByRole("region", { name: "Review changes" }),
+    ).toBeVisible();
+    await editor.getByRole("button", { name: "Save changes" }).click();
+    await expect(editor).toBeHidden();
+    const saved = await db.pool.query(
+      "SELECT value->>'maximum' AS maximum FROM system_settings WHERE key='scheduler'",
+    );
+    expect(saved.rows[0].maximum).toBe(nextMaximum);
+
+    await page.getByRole("button", { name: "Search platform" }).click();
+    await page
+      .getByLabel("Search platform records")
+      .fill("notification preferences");
+    await page
+      .getByRole("navigation", { name: "Matching settings" })
+      .getByRole("link", { name: /Notification preferences/ })
+      .click();
+    await expect(
+      page.getByRole("tab", { name: "Notifications" }),
+    ).toHaveAttribute("aria-selected", "true");
+    await expect(
+      page.getByRole("button", { name: "Notification preferences" }),
+    ).toBeVisible();
+
     await page.getByRole("link", { name: "Servers", exact: true }).click();
     await page.getByRole("button", { name: "Add server", exact: true }).click();
     await page
@@ -464,6 +513,32 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
     await expect(repositoryFilter).toHaveValue("visibility:private");
     await page.goBack();
     await expect(repositoryFilter).toHaveValue("");
+    await page
+      .getByRole("button", { name: "Show details for private-app" })
+      .click();
+    await expect(
+      page
+        .getByText("ID", { exact: false })
+        .filter({ has: page.locator("code", { hasText: /^7$/ }) }),
+    ).toBeVisible();
+    await page.getByRole("link", { name: "Open repository" }).click();
+    const repositoryTabs = page.getByRole("tablist", {
+      name: "Repository sections",
+    });
+    await expect(repositoryTabs.getByRole("tab")).toHaveText([
+      "Summary",
+      "Runs",
+      "Runner routing",
+      "Settings",
+    ]);
+    await repositoryTabs.getByRole("tab", { name: "Runs" }).click();
+    await expect(
+      page.getByRole("heading", { name: "Recent jobs" }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("link", { name: "test", exact: true }),
+    ).toHaveAttribute("href", "/jobs/71");
+
     // Waiting reasons and permission-dependent workflow controls.
     await page.goto("/scheduling");
     await expect(
@@ -576,6 +651,10 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
     await expect(dialog).toBeVisible();
     await expect(branches).toHaveValue("main, release");
     await dialog.getByRole("button", { name: "Cancel" }).click();
+    await expect(
+      dialog.getByText("Discard your unsaved changes?"),
+    ).toBeVisible();
+    await dialog.getByRole("button", { name: "Discard changes" }).click();
     await expect(dialog).toBeHidden();
   });
 
