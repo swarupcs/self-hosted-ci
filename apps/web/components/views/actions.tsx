@@ -300,10 +300,7 @@ export function RunDetail({ id }: { id: string }) {
       </div>
       <div className="actions">
         <RunActions row={r} prominent />
-        {r.head_repo_id != null &&
-          String(r.head_repo_id) === String(r.repo_id) && (
-            <SavedRunButton id={id} />
-          )}
+        {r.investigation_available && <SavedRunButton id={id} />}
       </div>
       <OperationStates target={String(id)} />
       {m.head_sha && <AffectedProjects id={id} />}
@@ -337,8 +334,7 @@ export function RunDetail({ id }: { id: string }) {
             ),
           ],
           ["Regression report", <RegressionReport id={id} />],
-          ...(r.head_repo_id != null &&
-          String(r.head_repo_id) === String(r.repo_id)
+          ...(r.investigation_available
             ? [
                 [
                   "Compare runs",

@@ -19,6 +19,8 @@ const triageSql = `
       least(now(), coalesce(
         CASE WHEN pg_input_is_valid(j.metadata->>'queued_at','timestamptz')
           THEN nullif(nullif(j.metadata->>'queued_at','infinity'),'-infinity')::timestamptz END,
+        CASE WHEN pg_input_is_valid(j.metadata->>'discovered_at','timestamptz')
+          THEN nullif(nullif(j.metadata->>'discovered_at','infinity'),'-infinity')::timestamptz END,
         CASE WHEN pg_input_is_valid(wr.metadata->>'created_at','timestamptz')
           THEN nullif(nullif(wr.metadata->>'created_at','infinity'),'-infinity')::timestamptz END,
         j.updated_at)) AS since,
@@ -134,7 +136,8 @@ export function readinessRoutes(
       if (
         !repo ||
         (desiredRouting(repo, true, undefined, metadata) === "github-hosted" &&
-          !Object.values(repo.workflowRouting ?? {}).includes("self-hosted"))
+          (metadata?.routingOverridesAllowed === false ||
+            !Object.values(repo.workflowRouting ?? {}).includes("self-hosted")))
       )
         return false;
       const eligible = compatible.filter(

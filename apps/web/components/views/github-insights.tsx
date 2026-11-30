@@ -1,8 +1,9 @@
 "use client";
 
 import Link from "next/link";
-import { useQuery } from "@tanstack/react-query";
-import { request } from "../../lib/api";
+import { api, request } from "../../lib/api";
+import { useMutation, useQuery } from "@tanstack/react-query";
+import { toast } from "sonner";
 import {
   Badge,
   Confirm,
@@ -253,6 +254,22 @@ type Incident = {
   }[];
 };
 export function IncidentTimeline({ id }: { id: string }) {
+  const report = useMutation({
+    mutationFn: async () => {
+      const response = await fetch(
+        `${api}/api/v1/incidents/${encodeURIComponent(id)}/report.md`,
+        { credentials: "include", cache: "no-store" },
+      );
+      if (!response.ok) throw new Error("Incident report download failed");
+      const url = URL.createObjectURL(await response.blob());
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `ci-incident-${id}.md`;
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    },
+    onError: (error) => toast.error(error.message),
+  });
   const query = useQuery({
     queryKey: ["incident", id],
     queryFn: () => request<Incident>(`incidents/${id}`),
@@ -277,7 +294,14 @@ export function IncidentTimeline({ id }: { id: string }) {
         {job.repo} · {job.name ?? job.id}
       </h3>
       <p>
-        <Link href={`/jobs/${job.id}`}>View job</Link> · Attempt {job.attempt}
+        <Link href={`/jobs/${job.id}`}>View job</Link> · Attempt {job.attempt}{" "}
+        <button
+          type="button"
+          disabled={report.isPending}
+          onClick={() => report.mutate()}
+        >
+          Download incident report
+        </button>
       </p>
       <p className="muted">
         {new Date(from).toLocaleString()} to {new Date(to).toLocaleString()}.

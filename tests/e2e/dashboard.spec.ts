@@ -73,6 +73,12 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
       page.getByRole("heading", { name: "Overview", exact: true }),
     ).toBeVisible();
     await expect(page.getByText("No server selected")).toBeVisible();
+    await expect(page.getByText(/Setup checklist · .* ready/)).toBeVisible();
+    await expect(
+      page.getByText("Configure the GitHub App on the control plane.", {
+        exact: false,
+      }),
+    ).toBeVisible();
     await page.getByRole("link", { name: "Scheduling", exact: true }).click();
     await page.getByRole("tab", { name: "Capacity" }).click();
     await page.getByRole("button", { name: "Edit scheduler settings" }).click();
@@ -546,6 +552,12 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
         "This repository needs to be trusted before its jobs can run here.",
       ),
     ).toBeVisible();
+    await expect(
+      page.getByRole("heading", { name: "Queue triage" }),
+    ).toBeVisible();
+    await expect(
+      page.getByText(/Repository policy or routing · 1 queued/),
+    ).toBeVisible();
     await page.getByText("Advanced", { exact: true }).click();
     await expect(page.getByText("Repository is not trusted")).toBeVisible();
     await page.goto("/jobs/71");
@@ -568,6 +580,13 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
     await expect(
       page.getByRole("heading", { name: "private-app · test", exact: true }),
     ).toBeVisible();
+    const incidentReport = page.waitForEvent("download");
+    await page
+      .getByRole("button", { name: "Download incident report" })
+      .click();
+    expect((await incidentReport).suggestedFilename()).toBe(
+      "ci-incident-71.md",
+    );
     await page.goto("/runs/70?tab=regression-report");
     await expect(
       page.getByRole("heading", { name: "CI regression report" }),
@@ -605,10 +624,24 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
     expect((await shardDownload).suggestedFilename()).toBe(
       "run-70-shards.json",
     );
+    await page.getByRole("tab", { name: "Compare runs" }).click();
+    await page.getByLabel("Compare with").selectOption("700:1");
+    await expect(
+      page.getByRole("table", { name: "Job changes from baseline to current" }),
+    ).toContainText("added · queued");
+    await page.getByRole("button", { name: "Save run", exact: true }).click();
+    await expect(
+      page.getByRole("button", { name: "Remove saved run" }),
+    ).toBeVisible();
     await page.getByRole("tab", { name: "Release verification" }).click();
     await expect(
       page.getByRole("heading", { name: "Verified release artifacts" }),
     ).toBeVisible();
+    await page.goto("/runs");
+    await page.getByText("Saved runs · 1", { exact: true }).click();
+    await expect(
+      page.getByRole("link", { name: "private-app · CI", exact: true }).first(),
+    ).toHaveAttribute("href", "/runs/70");
     await page.goto("/repositories/7?tab=runner-routing");
     await expect(
       page.getByRole("heading", { name: "Workflow preflight" }),

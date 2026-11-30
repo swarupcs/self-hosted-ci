@@ -2,7 +2,51 @@ import express from "express";
 import { z } from "zod";
 import type { DB } from "@self-hosted-ci/database";
 import { privateAdmission } from "./repository-policy.js";
+import { sanitizeLog } from "./failure-evidence.js";
 import { notFound } from "./errors.js";
+
+type Timeline = {
+  job: { id: string; name: string | null; repo: string; attempt: number };
+  from: Date;
+  to: Date;
+  events: { at: Date; source: string; event: string; record: string | null }[];
+  capped: boolean;
+};
+
+/** Keep workflow-supplied text inert in common Markdown renderers. */
+function text(value: string) {
+  return sanitizeLog(value)
+    .replace(
+      /[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g,
+      " ",
+    )
+    .replace(
+      /[^\p{L}\p{N} _-]/gu,
+      (character) => `&#${character.codePointAt(0)};`,
+    );
+}
+function incidentMarkdown({ job, from, to, events, capped }: Timeline) {
+  const heading =
+    "# CI incident · " + text(job.repo) + " · " + text(job.name ?? job.id);
+  return [
+    heading,
+    "",
+    `Job #${job.id}, attempt ${job.attempt}`,
+    "",
+    `Window (UTC) · ${from.toISOString()} to ${to.toISOString()}`,
+    "",
+    "## Timeline",
+    "",
+    ...(capped ? ["Latest 250 events in the selected window.", ""] : []),
+    ...(events.length
+      ? events.map(
+          (event) =>
+            `- ${event.at.toISOString()} · ${text(event.source)} · ${text(event.event)}`,
+        )
+      : ["No related events were recorded in this window."]),
+    "",
+  ].join("\n");
+}
 
 export function incidentRoutes(db: DB): express.Router {
   const router = express.Router();
@@ -17,40 +61,42 @@ export function incidentRoutes(db: DB): express.Router {
     ).rows;
     res.json({ jobs });
   });
-  router.get("/incidents/:id", async (req, res) => {
-    const id = z
-      .string()
-      .regex(/^[1-9]\d{0,17}$/)
-      .parse(req.params.id);
-    const job = (
-      await db.pool.query<{
-        id: string;
-        name: string | null;
-        repo: string;
-        repo_id: string;
-        attempt: number;
-        anchor: Date;
-        finish: Date;
-      }>(
-        `SELECT j.id::text,j.repo_id::text,j.attempt,j.metadata->>'name' AS name,r.name AS repo,
+  router.get(
+    ["/incidents/:id", "/incidents/:id/report.md"],
+    async (req, res) => {
+      const id = z
+        .string()
+        .regex(/^[1-9]\d{0,17}$/)
+        .parse(req.params.id);
+      const job = (
+        await db.pool.query<{
+          id: string;
+          name: string | null;
+          repo: string;
+          repo_id: string;
+          attempt: number;
+          anchor: Date;
+          finish: Date;
+        }>(
+          `SELECT j.id::text,j.repo_id::text,j.attempt,j.metadata->>'name' AS name,r.name AS repo,
        CASE WHEN pg_input_is_valid(j.metadata->>'queued_at','timestamptz') AND j.metadata->>'queued_at' NOT IN ('infinity','-infinity')
             THEN (j.metadata->>'queued_at')::timestamptz ELSE j.updated_at END AS anchor,
        CASE WHEN pg_input_is_valid(j.metadata->>'completed_at','timestamptz') AND j.metadata->>'completed_at' NOT IN ('infinity','-infinity')
             THEN (j.metadata->>'completed_at')::timestamptz ELSE j.updated_at END AS finish
        FROM jobs j JOIN repositories r ON r.id=j.repo_id WHERE j.id=$1 AND ${privateAdmission}`,
-        [id],
-      )
-    ).rows[0];
-    if (!job) throw notFound("Private job unavailable");
-    const hour = 3_600_000;
-    const finish = Math.min(Date.now(), Math.max(+job.anchor, +job.finish));
-    const to = new Date(Math.min(Date.now(), finish + hour));
-    const from = new Date(
-      Math.min(+to, Math.max(+job.anchor - hour, +to - 72 * hour)),
-    );
-    const events = (
-      await db.pool.query(
-        `WITH related AS (
+          [id],
+        )
+      ).rows[0];
+      if (!job) throw notFound("Private job unavailable");
+      const hour = 3_600_000;
+      const finish = Math.min(Date.now(), Math.max(+job.anchor, +job.finish));
+      const to = new Date(Math.min(Date.now(), finish + hour));
+      const from = new Date(
+        Math.min(+to, Math.max(+job.anchor - hour, +to - 72 * hour)),
+      );
+      const events = (
+        await db.pool.query<Timeline["events"][number]>(
+          `WITH related AS (
         SELECT name,server_id FROM runner_instances
         WHERE repo_id=$2 AND (job_id=$1 OR actual_job_id=$1)
           AND created_at<=$5 AND updated_at>=$4
@@ -91,16 +137,24 @@ export function incidentRoutes(db: DB): express.Router {
       )
       SELECT at,source,event,record FROM timeline WHERE at BETWEEN $4 AND $5
       ORDER BY at DESC,source,event,record LIMIT 250`,
-        [id, job.repo_id, job.attempt, from, to],
-      )
-    ).rows.reverse();
-    res.json({
-      job: { id, name: job.name, repo: job.repo, attempt: job.attempt },
-      from,
-      to,
-      events,
-      capped: events.length === 250,
-    });
-  });
+          [id, job.repo_id, job.attempt, from, to],
+        )
+      ).rows.reverse();
+      const timeline: Timeline = {
+        job: { id, name: job.name, repo: job.repo, attempt: job.attempt },
+        from,
+        to,
+        events,
+        capped: events.length === 250,
+      };
+      if (req.path.endsWith("/report.md")) {
+        res.attachment(`ci-incident-${id}.md`);
+        res.set("Cache-Control", "private, no-store");
+        res.type("text/markdown").send(incidentMarkdown(timeline));
+        return;
+      }
+      res.json(timeline);
+    },
+  );
   return router;
 }
