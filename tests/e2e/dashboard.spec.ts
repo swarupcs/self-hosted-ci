@@ -572,6 +572,39 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
     await expect(
       page.getByRole("heading", { name: "CI regression report" }),
     ).toBeVisible();
+    await page.getByRole("tab", { name: "Test shards" }).click();
+    await expect(
+      page.getByRole("heading", { name: "Plan test shards" }),
+    ).toBeVisible();
+    await expect(
+      page.getByText("Publish JUnit timings", { exact: false }),
+    ).toBeVisible();
+    await db.pool.query("UPDATE workflow_runs SET workflow_id=700 WHERE id=70");
+    await db.pool.query(
+      `INSERT INTO workflow_runs(id,repo_id,workflow_id,attempt,status,conclusion,branch,event,head_repo_id,metadata)
+       VALUES(700,7,700,1,'completed','success','main','push',7,'{}')`,
+    );
+    await db.pool.query(
+      "INSERT INTO ci_observations(run_id,attempt,kind,source,key,payload) VALUES(700,1,'junit','suite','sample',$1)",
+      [
+        {
+          cases: [7, 5, 2].map((seconds, index) => ({
+            id: String(index).repeat(64),
+            name: "spec " + index,
+            seconds,
+            outcome: "passed",
+          })),
+        },
+      ],
+    );
+    await page.reload();
+    await page.getByLabel("Parallel jobs").selectOption("2");
+    await expect(page.getByText("saving 7 s", { exact: false })).toBeVisible();
+    const shardDownload = page.waitForEvent("download");
+    await page.getByRole("button", { name: "Download shard plan" }).click();
+    expect((await shardDownload).suggestedFilename()).toBe(
+      "run-70-shards.json",
+    );
     await page.getByRole("tab", { name: "Release verification" }).click();
     await expect(
       page.getByRole("heading", { name: "Verified release artifacts" }),

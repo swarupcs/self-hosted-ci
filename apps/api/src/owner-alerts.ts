@@ -30,6 +30,12 @@ type Run = {
   conclusion: string;
   finished: string;
 };
+function older(run: Run, previous: Run) {
+  return (
+    BigInt(run.id) < BigInt(previous.id) ||
+    (run.id === previous.id && run.attempt < previous.attempt)
+  );
+}
 type Incident = { first: Run; last: Run; count: number; open: boolean };
 type Alert = {
   event: "ci.failure.opened" | "ci.failure.recovered";
@@ -103,7 +109,7 @@ export async function collectOwnerAlerts(db: DB, env: Environment) {
         // Reject a late completion from an older run once a newer run has recovered.
         if (
           previous &&
-          BigInt(run.id) < BigInt(previous.last.id) &&
+          older(run, previous.last) &&
           (!previous.open || !failed)
         )
           continue;
@@ -116,9 +122,7 @@ export async function collectOwnerAlerts(db: DB, env: Environment) {
         const first =
           previous && (!failed || previous.open) ? previous.first : run;
         const last =
-          previous?.open && BigInt(previous.last.id) > BigInt(run.id)
-            ? previous.last
-            : run;
+          previous?.open && older(run, previous.last) ? previous.last : run;
         const incident: Incident = { first, last, count, open: failed };
         await c.query(
           `INSERT INTO scheduler_state(key,value) VALUES($1,$2)
@@ -181,7 +185,7 @@ export async function deliverOwnerAlerts(
         `
       SELECT s.key,s.value FROM scheduler_state s JOIN repositories r ON r.id=(s.value->'alert'->'run'->>'repo')::bigint
       WHERE s.key LIKE 'ci-owner-alert:delivery:%' AND ${privateAdmission}
-      AND s.value->'alert'->'run'->>'repo'=ANY($1::text[]) AND updated_at <= now()
+      AND s.value->'alert'->'run'->>'repo'=ANY($1::text[]) AND s.updated_at <= now()
       AND (s.value->>'attempts')::int<5 AND NOT (s.value ? 'deliveredAt')
       AND NOT EXISTS (
         SELECT 1 FROM scheduler_state earlier WHERE earlier.key LIKE 'ci-owner-alert:delivery:%'
@@ -189,7 +193,7 @@ export async function deliverOwnerAlerts(
         AND earlier.value->'alert'->>'event'='ci.failure.opened'
         AND s.value->'alert'->>'event'='ci.failure.recovered'
         AND NOT(earlier.value ? 'deliveredAt') AND (earlier.value->>'attempts')::int<5
-      ) ORDER BY updated_at,key LIMIT 2`,
+      ) ORDER BY s.updated_at,s.key LIMIT 2`,
         [ids],
       )
     ).rows;

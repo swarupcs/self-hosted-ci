@@ -5,6 +5,7 @@ import {
   compatible,
   fits,
   policySchema,
+  pendingSwitchStates,
   selectCandidates,
   serverConfigSchema,
 } from "@self-hosted-ci/shared";
@@ -61,17 +62,18 @@ export async function scaleRunnerPool(
     );
     if (settings.paused || settings.mode !== "automatic") return;
     const ids = Object.keys(setup.workerHourlyCents);
-    const [fleet, queued, profiles, history] = await Promise.all([
-      c.query(
-        `SELECT s.*,m.value AS managed,
+    const fleet = await c.query(
+      `SELECT s.*,m.value AS managed,
        (SELECT count(*)::int FROM job_reservations WHERE server_id=s.id) AS reserved,
        (SELECT count(*)::int FROM runner_instances ri WHERE ri.server_id=s.id AND ri.state NOT IN ('destroyed','failed','orphaned')) AS active_runners,
-       (SELECT max(updated_at) FROM runner_instances WHERE server_id=s.id) AS last_work
+       (SELECT max(updated_at) FROM runner_instances WHERE server_id=s.id) AS last_work,
+       EXISTS(SELECT 1 FROM server_switch_operations op WHERE (op.source_id=s.id OR op.target_id=s.id)
+         AND op.state=ANY($3::text[])) AS switching
        FROM servers s LEFT JOIN scheduler_state m ON m.key=$1::text||s.id::text WHERE s.state IN ('active','standby','draining') OR s.id=ANY($2::uuid[]) FOR UPDATE OF s`,
-        [workerKey, ids],
-      ),
-      c.query(
-        `SELECT j.repo_id,j.labels,f.attempts AS failures,(SELECT count(*)::int FROM runner_instances ri WHERE ri.repo_id=j.repo_id AND ri.state NOT IN ('destroyed','failed','orphaned')) AS running,r.policy,r.metadata,wr.workflow_id,wr.branch,wr.event
+      [workerKey, ids, pendingSwitchStates],
+    );
+    const queued = await c.query(
+      `SELECT j.repo_id,j.labels,f.attempts AS failures,(SELECT count(*)::int FROM runner_instances ri WHERE ri.repo_id=j.repo_id AND ri.state NOT IN ('destroyed','failed','orphaned')) AS running,r.policy,r.metadata,wr.workflow_id,wr.branch,wr.event
        FROM jobs j JOIN repositories r ON r.id=j.repo_id JOIN workflow_runs wr ON wr.id=j.run_id
        LEFT JOIN registration_failures f ON f.job_id=j.id
        WHERE j.status='queued' AND j.attempt=wr.attempt AND wr.head_repo_id=r.id
@@ -83,16 +85,15 @@ export async function scaleRunnerPool(
            THEN (j.metadata->>'queued_at')::timestamptz END,j.updated_at)
            BETWEEN now()-$3::int*interval '1 hour' AND now()-$2::int*interval '1 second'
        ORDER BY j.updated_at,j.id LIMIT 100`,
-        [instance, setup.waitSeconds, settings.maxQueueAgeHours],
-      ),
-      c.query(
-        "SELECT name,architecture,image,cpu,memory_mb,disk_gb FROM runner_profiles WHERE approved",
-      ),
-      c.query(
-        "SELECT server_id,hour,cpu,memory FROM server_metrics_hourly WHERE hour>=now()-interval '7 days' AND server_id=ANY($1::uuid[])",
-        [ids],
-      ),
-    ]);
+      [instance, setup.waitSeconds, settings.maxQueueAgeHours],
+    );
+    const profiles = await c.query(
+      "SELECT name,architecture,image,cpu,memory_mb,disk_gb FROM runner_profiles WHERE approved",
+    );
+    const history = await c.query(
+      "SELECT server_id,hour,cpu,memory FROM server_metrics_hourly WHERE hour>=now()-interval '7 days' AND server_id=ANY($1::uuid[])",
+      [ids],
+    );
     const workers = fleet.rows.map((row) => ({
       row,
       cap: workerHealth(row, env.AGENT_OFFLINE_THRESHOLD_SECONDS),
@@ -100,7 +101,9 @@ export async function scaleRunnerPool(
       cents: setup.workerHourlyCents[row.id] ?? 0,
     }));
     const hourlyCents = workers
-      .filter(({ row }) => ["active", "standby"].includes(row.state))
+      .filter(({ row }) =>
+        ["active", "standby", "draining"].includes(row.state),
+      )
       .reduce((sum, worker) => sum + worker.cents, 0);
     const readyJobs = queued.rows.flatMap((job) => {
       const policy = policySchema.safeParse(job.policy).data;
@@ -124,6 +127,7 @@ export async function scaleRunnerPool(
       const { row, cap, config } = worker;
       const resources = cap.capabilities;
       if (
+        row.switching ||
         !config ||
         !resources ||
         cap.issues.length ||
@@ -176,9 +180,8 @@ export async function scaleRunnerPool(
         ),
     );
     const now = new Date();
-    const reserved = online.reduce(
-      (total, worker) => total + Number(worker.row.reserved),
-      0,
+    const reserved = Number(
+      (await c.query("SELECT count(*) FROM job_reservations")).rows[0].count,
     );
     const eligibleSpare = workers
       .filter(
@@ -198,7 +201,10 @@ export async function scaleRunnerPool(
       (worker) => hourlyCents + worker.cents <= setup.hourlyBudgetCents,
     );
     const idle = await c.query(
-      "SELECT 1 FROM jobs WHERE status='queued' LIMIT 1",
+      `SELECT 1 FROM jobs j JOIN repositories r ON r.id=j.repo_id JOIN workflow_runs wr ON wr.id=j.run_id
+       WHERE j.status='queued' AND j.attempt=wr.attempt AND j.labels ? 'self-hosted' AND j.labels ? $1
+       AND wr.head_repo_id=r.id AND ${privateAdmission} AND ${runAfterRepositoryReview} LIMIT 1`,
+      [instance],
     );
     const park = !idle.rowCount
       ? online
@@ -210,6 +216,7 @@ export async function scaleRunnerPool(
               row.managed?.state === "standby" &&
               row.id !== settings.activeServerId &&
               row.id !== settings.failover.fallbackServerId &&
+              !row.switching &&
               !row.active_runners &&
               !row.reserved &&
               now.getTime() -

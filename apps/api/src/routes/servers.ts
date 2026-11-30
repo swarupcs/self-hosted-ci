@@ -528,6 +528,16 @@ export function servers(
             "UPDATE servers SET state=$2,credential_hash=CASE WHEN $2 IN ('revoked','decommissioned') THEN NULL ELSE credential_hash END WHERE id=$1",
             [id, t.to],
           );
+          if (input.action === "pause")
+            await c.query(
+              `INSERT INTO scheduler_state(key,value) VALUES($1,'{"state":"operator"}')
+              ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=now()`,
+              ["ci-autoscale-worker:" + id],
+            );
+          else
+            await c.query("DELETE FROM scheduler_state WHERE key=$1", [
+              "ci-autoscale-worker:" + id,
+            ]);
           if (["revoked", "decommissioned"].includes(t.to)) {
             await c.query("DELETE FROM server_credentials WHERE server_id=$1", [
               id,

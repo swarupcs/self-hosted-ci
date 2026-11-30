@@ -127,6 +127,7 @@ export function shardRoutes(db: DB): express.Router {
       sampleRuns: new Set(samples.map((row) => row.run_id)).size,
       sources: [...new Set(samples.map((row) => row.source))].sort(),
       totalTests: tests.length,
+      requestedShards: query.shards,
       ...balanceTestShards(tests, query.shards),
     });
   });
