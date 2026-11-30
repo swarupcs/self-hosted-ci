@@ -343,3 +343,122 @@ export function Incidents() {
     </section>
   );
 }
+
+type ReleaseVerificationData = {
+  configured: boolean;
+  attempt: number;
+  candidate: boolean;
+  artifacts: {
+    id: string;
+    name: string;
+    digest: string | null;
+    expired: boolean;
+    statement: string | null;
+    proof: { keyId: string; verifiedAt: string; promotedAt?: string } | null;
+  }[];
+};
+
+export function ReleaseVerification({ id }: { id: string }) {
+  const path = `runs/${id}/release-verification`;
+  const query = useQuery({
+    queryKey: ["release-verification", id],
+    queryFn: () => request<ReleaseVerificationData>(path),
+  });
+  if (query.isLoading) return <Loading />;
+  if (query.error)
+    return <Failure error={query.error} retry={() => query.refetch()} />;
+  const data = query.data;
+  if (!data) return null;
+  return (
+    <section className="panel">
+      <h3>Verified release artifacts</h3>
+      <p>
+        Verify the signature, source commit, and downloaded archive before
+        recording a promotion.
+      </p>
+      {!data.configured && (
+        <p className="muted">
+          Configure a trusted release attestation key and connect the GitHub App
+          to verify archives.
+        </p>
+      )}
+      {!data.candidate && (
+        <p className="muted">
+          Choose a successful default-branch run and collect its build
+          provenance from a completed job.
+        </p>
+      )}
+      {!data.artifacts.length && (
+        <Empty title="No recorded artifacts">
+          Collect build provenance to load available GitHub artifacts.
+        </Empty>
+      )}
+      <ul className="list">
+        {data.artifacts.map((artifact) => (
+          <li key={artifact.id}>
+            <strong>{artifact.name}</strong>{" "}
+            <Badge
+              value={
+                artifact.proof?.promotedAt
+                  ? "Promotion recorded"
+                  : artifact.proof
+                    ? "Verified"
+                    : artifact.expired
+                      ? "Expired"
+                      : "Awaiting verification"
+              }
+            />
+            {artifact.digest && (
+              <p>
+                <code>{artifact.digest}</code>
+              </p>
+            )}
+            {artifact.proof && (
+              <p className="muted">
+                Verified {new Date(artifact.proof.verifiedAt).toLocaleString()}{" "}
+                · key {artifact.proof.keyId.slice(0, 12)}
+              </p>
+            )}
+            {artifact.statement && (
+              <details>
+                <summary>Statement to sign</summary>
+                <pre>{artifact.statement}</pre>
+              </details>
+            )}
+            {data.configured && artifact.statement && (
+              <div className="actions">
+                <Editor
+                  title="Verify release archive"
+                  label={artifact.proof ? "Verify again" : "Verify archive"}
+                  initial={{ signature: "" }}
+                  fieldLabels={{ signature: "Base64url Ed25519 signature" }}
+                  submitLabel="Verify signature and archive"
+                  description="Sign the exact statement above with the trusted key. Enter its unpadded base64url signature."
+                  submit={({ signature }) =>
+                    request(path, "POST", {
+                      artifact: artifact.id,
+                      attempt: data.attempt,
+                      signature: signature.trim(),
+                    })
+                  }
+                />
+                {artifact.proof && !artifact.proof.promotedAt && (
+                  <Confirm
+                    label="Record promotion"
+                    primary
+                    detail="Record the verified artifact as promoted for this exact workflow attempt."
+                    run={() =>
+                      request(`${path}/${artifact.id}/promote`, "POST", {
+                        attempt: data.attempt,
+                      })
+                    }
+                  />
+                )}
+              </div>
+            )}
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}

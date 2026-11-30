@@ -1,3 +1,4 @@
+import { releaseVerificationRoutes } from "./release-verification.js";
 import { incidentRoutes } from "./incidents.js";
 import { regressionRoutes } from "./regressions.js";
 import {
@@ -1282,6 +1283,7 @@ export function createApp(
   admin.use(preflightRoutes(db, sync));
   admin.use(regressionRoutes(db, sync));
   admin.use(incidentRoutes(db));
+  admin.use(releaseVerificationRoutes(db, env, sync));
   admin.use(workerInsights(db));
   admin.use(
     planningRoutes(db, env, sync?.github.c.instance?.name ?? "personal-ci"),

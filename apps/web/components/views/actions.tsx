@@ -20,7 +20,7 @@ import {
 
 import { explainWait, JobWaiting } from "../job-waiting";
 import { CiObservations } from "./ci-observations";
-import { RegressionReport } from "./github-insights";
+import { RegressionReport, ReleaseVerification } from "./github-insights";
 import { JobIntelligence } from "./failures";
 import { BuildProvenance } from "./provenance";
 import { RepositoryRouting } from "./repositories";
@@ -329,6 +329,7 @@ export function RunDetail({ id }: { id: string }) {
             ),
           ],
           ["Regression report", <RegressionReport id={id} />],
+          ["Release verification", <ReleaseVerification id={id} />],
           [
             "Attempts",
             <ul className="list" key="a">

@@ -109,6 +109,7 @@ export const envSchema = z.object({
     .string()
     .regex(/^\d{1,18}(,\d{1,18})*$/)
     .optional(),
+  RELEASE_ATTESTATION_PUBLIC_KEY_FILE: z.string().startsWith("/").optional(),
   BUILD_PROVENANCE_REPOS: z
     .string()
     .regex(/^\d{1,18}(,\d{1,18})*$/)
