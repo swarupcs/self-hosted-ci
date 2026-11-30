@@ -83,9 +83,9 @@ it.skipIf(!url)(
       WORKFLOW_PREFLIGHT_REPOS: "10",
       RELEASE_ATTESTATION_PUBLIC_KEY_FILE: keyFile,
     });
-    const create = vi.fn(async (_input: unknown) => ({ data: { id: 400 } }));
-    const update = vi.fn(async (_input: unknown) => ({ data: { id: 400 } }));
-    const getContent = vi.fn(async (_input: unknown) => ({
+    const create = vi.fn(async () => ({ data: { id: 400 } }));
+    const update = vi.fn(async () => ({ data: { id: 400 } }));
+    const getContent = vi.fn(async () => ({
       data: {
         type: "file",
         encoding: "base64",
