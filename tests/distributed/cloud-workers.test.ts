@@ -5,7 +5,13 @@ import { createApp } from "../../apps/api/src/app.js";
 import { csrfToken } from "../../apps/api/src/auth.js";
 import { scaleRunnerPool } from "../../apps/api/src/autoscaling.js";
 import { reconcileManagedEnrollment } from "../../apps/api/src/cloud-enrollment.js";
-import { pinnedSshArgs, sshReview } from "../../apps/api/src/enrollment-ssh.js";
+import {
+  enrollmentSshArgs,
+  sshApproval,
+  sshReview,
+  type SshApproval,
+  type SshTarget,
+} from "../../apps/api/src/enrollment-ssh.js";
 import { reconcileCloudWorkers } from "../../apps/api/src/cloud-workers.js";
 import { envSchema } from "../../apps/api/src/config.js";
 import { hash } from "../../apps/api/src/crypto.js";
@@ -145,6 +151,7 @@ it.skipIf(!url)(
           throw new Error("Unexpected provider call: " + target);
       }
     };
+    let ipv4 = ["9.9.9.70"];
     const providerInstance = () => ({
       ...remote,
       id: 123,
@@ -154,7 +161,7 @@ it.skipIf(!url)(
       type: plan.type,
       disk_encryption: "enabled",
       interface_generation: "legacy_config",
-      ipv4: ["9.9.9.70"],
+      ipv4,
     });
     try {
       await base.pool.query(`CREATE SCHEMA ${namespace}`);
@@ -437,21 +444,40 @@ it.skipIf(!url)(
       expect(
         sshReview.safeParse({ ...review, address: "169.254.169.254" }).success,
       ).toBe(false);
-      const args = pinnedSshArgs(review, "/tmp/scratch/known_hosts");
+      const args = enrollmentSshArgs(review, "/tmp/scratch/known_hosts");
       expect(args).toEqual(
         expect.arrayContaining([
           "StrictHostKeyChecking=yes",
           "IdentitiesOnly=yes",
           "IdentityAgent=none",
+          "HostKeyAlgorithms=ssh-ed25519",
           "root@9.9.9.70",
           "self-hosted-ci-enroll",
         ]),
       );
+      const certificate = sshApproval.parse({
+        workerId: review.workerId,
+        hostCaKey: review.hostKey,
+        publicKey: review.publicKey,
+        identityFile: review.identityFile,
+      });
+      const target = { ...certificate, instanceId: 123, address: "9.9.9.70" };
+      const certificateArgs = enrollmentSshArgs(target, "/tmp/scratch/ignored");
+      expect(certificateArgs).toEqual(
+        expect.arrayContaining([
+          "StrictHostKeyChecking=yes",
+          "UserKnownHostsFile=/dev/null",
+          "GlobalKnownHostsFile=/dev/null",
+          "HostKeyAlgorithms=ssh-ed25519-cert-v01@openssh.com",
+          "CASignatureAlgorithms=ssh-ed25519",
+          "HostKeyAlias=ci-linode-" + review.workerId + "-123",
+        ]),
+      );
       let sends = 0;
       let credential = "";
-      const submit = async (actual: typeof review, secret: string) => {
+      const submit = async (actual: SshTarget, secret: string) => {
         sends++;
-        expect(actual).toEqual(review);
+        expect(actual).toEqual(target);
         expect(secret).toMatch(/^[A-Za-z0-9_-]{43}$/);
         expect(JSON.stringify((await operation()).body)).not.toContain(secret);
         await post("/api/v1/servers/" + automatic + "/enrollment", {}).expect(
@@ -470,7 +496,9 @@ it.skipIf(!url)(
         credential = "Bearer " + enrolled.body.credential;
         return false; // Simulate a dropped SSH response after token redemption.
       };
-      const enrollSsh = (approved = review) =>
+      let probes = 0;
+      let sshReady = false;
+      const enrollSsh = (approved: SshApproval = certificate) =>
         reconcileManagedEnrollment(
           db,
           {
@@ -480,12 +508,35 @@ it.skipIf(!url)(
           transport,
           submit,
           async () => true,
+          undefined,
+          async (actual) => {
+            expect(actual).toEqual(target);
+            probes++;
+            return sshReady;
+          },
         );
       await enrollSsh({ ...review, address: "9.9.9.71" });
       await enrollSsh({ ...review, instanceId: 321 });
       expect(sends).toBe(0);
       expect((await operation()).body.enrollment).toBeNull();
+      ipv4 = ["9.9.9.70", "9.9.9.72"];
+      await enrollSsh();
+      expect(probes).toBe(0);
+      ipv4 = ["9.9.9.70", "192.168.128.1"];
+      await enrollSsh();
+      expect(probes).toBe(1);
+      expect(sends).toBe(0);
+      expect((await operation()).body.enrollment).toBeNull();
+      const existingToken = (
+        await db.pool.query(
+          "SELECT used_at FROM server_enrollment_tokens WHERE token_hash=$1",
+          [hash(token)],
+        )
+      ).rows[0];
+      expect(existingToken?.used_at).toBeNull();
+      sshReady = true;
       await Promise.all([enrollSsh(), enrollSsh()]);
+      expect(probes).toBe(2);
       expect(sends).toBe(1);
       expect((await operation()).body.enrollment).toBe("failed");
       const runnerName = "personal-ci-4102-node-amd64-000000000000";

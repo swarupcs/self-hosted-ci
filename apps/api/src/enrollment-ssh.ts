@@ -3,10 +3,12 @@ import { lstat, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { isIPv4 } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { z } from "zod";
+import { hostCertificateAlgorithm } from "./ssh-host-certificate.js";
 
-function publicIpv4(ip: string) {
+export function publicIpv4(ip: string) {
   if (!isIPv4(ip)) return false;
   const [a, b, c] = ip.split(".").map(Number) as [
     number,
@@ -29,18 +31,39 @@ function publicIpv4(ip: string) {
 const ed25519 = z
   .string()
   .regex(/^ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+/]{43}$/);
-export const sshReview = z.strictObject({
+const identity = {
   workerId: z.uuid(),
-  instanceId: z.number().int().positive(),
-  address: z.string().refine(publicIpv4),
-  hostKey: ed25519,
   publicKey: ed25519,
   identityFile: z
     .string()
     .regex(/^\/[a-zA-Z0-9_./-]+$/)
     .max(400),
+};
+const instanceId = z.number().int().positive();
+const address = z.string().refine(publicIpv4);
+export const sshReview = z.strictObject({
+  ...identity,
+  instanceId,
+  address,
+  hostKey: ed25519,
 });
 export type SshReview = z.infer<typeof sshReview>;
+const certificateReview = z
+  .strictObject({
+    ...identity,
+    instanceId: instanceId.optional(),
+    address: address.optional(),
+    hostCaKey: ed25519,
+  })
+  .refine((review) => review.hostCaKey !== review.publicKey);
+export const sshApproval = z.union([sshReview, certificateReview]);
+export type SshApproval = z.infer<typeof sshApproval>;
+export type SshTarget =
+  | SshReview
+  | (z.infer<typeof certificateReview> & {
+      address: string;
+      instanceId: number;
+    });
 
 export async function sshIdentityIsPrivate(path: string) {
   const key = await lstat(path).catch(() => undefined);
@@ -54,7 +77,7 @@ export async function sshIdentityIsPrivate(path: string) {
   );
 }
 
-export async function matchesEnrollmentKey(review: SshReview) {
+export async function matchesEnrollmentKey(review: SshApproval) {
   if (!(await sshIdentityIsPrivate(review.identityFile))) return false;
   try {
     const { stdout } = await promisify(execFile)(
@@ -70,7 +93,48 @@ export async function matchesEnrollmentKey(review: SshReview) {
   }
 }
 
-export function pinnedSshArgs(review: SshReview, hostsFile: string) {
+const enroll = "self-hosted-ci-enroll";
+const check = "self-hosted-ci-enroll-check";
+
+function sshHostOptions(review: SshTarget, hostsFile: string) {
+  if (!("hostCaKey" in review))
+    return [
+      "-o",
+      "UserKnownHostsFile=" + hostsFile,
+      "-o",
+      "HostKeyAlgorithms=ssh-ed25519",
+    ];
+
+  const principal = `ci-linode-${review.workerId.toLowerCase()}-${review.instanceId}`;
+  const policyPath = fileURLToPath(
+    new URL("./ssh-host-policy.js", import.meta.url),
+  );
+  for (const path of [process.execPath, policyPath]) {
+    if (!/^\/[a-zA-Z0-9_./-]+$/.test(path))
+      throw new Error("Unsupported path for the host certificate verifier");
+  }
+  const ca = ed25519.parse(review.hostCaKey);
+  return [
+    "-o",
+    "UserKnownHostsFile=/dev/null",
+    "-o",
+    "HostKeyAlgorithms=" + hostCertificateAlgorithm,
+    "-o",
+    "CASignatureAlgorithms=ssh-ed25519",
+    "-o",
+    "HostKeyAlias=" + principal,
+    "-o",
+    "CheckHostIP=no",
+    "-o",
+    `KnownHostsCommand=${process.execPath} ${policyPath} ${principal} ${ca} %I %t %K`,
+  ];
+}
+
+export function enrollmentSshArgs(
+  review: SshTarget,
+  hostsFile: string,
+  command: typeof enroll | typeof check = enroll,
+) {
   return [
     "-F",
     "/dev/null",
@@ -80,10 +144,7 @@ export function pinnedSshArgs(review: SshReview, hostsFile: string) {
     "StrictHostKeyChecking=yes",
     "-o",
     "GlobalKnownHostsFile=/dev/null",
-    "-o",
-    "UserKnownHostsFile=" + hostsFile,
-    "-o",
-    "HostKeyAlgorithms=ssh-ed25519",
+    ...sshHostOptions(review, hostsFile),
     "-o",
     "UpdateHostKeys=no",
     "-o",
@@ -109,38 +170,62 @@ export function pinnedSshArgs(review: SshReview, hostsFile: string) {
     "-i",
     review.identityFile,
     "root@" + review.address,
-    "self-hosted-ci-enroll",
+    command,
   ];
 }
 
-export async function submitSshEnrollment(
-  review: SshReview,
-  secret: string,
+async function runEnrollmentSsh(
+  review: SshTarget,
+  command: typeof enroll | typeof check,
+  input: string | undefined,
+  timeout: number,
   signal?: AbortSignal,
 ) {
-  if (!(await matchesEnrollmentKey(review))) return false;
-  const directory = await mkdtemp(join(tmpdir(), "ci-enroll-ssh-"));
+  if (signal?.aborted || !(await matchesEnrollmentKey(review))) return false;
+  const directory =
+    "hostCaKey" in review
+      ? undefined
+      : await mkdtemp(join(tmpdir(), "ci-enroll-ssh-"));
   try {
-    const hostsFile = join(directory, "known_hosts");
-    await writeFile(hostsFile, `${review.address} ${review.hostKey}\n`, {
-      mode: 0o600,
-      flag: "wx",
-    });
-    return await new Promise<boolean>((resolve) => {
-      const child = spawn("ssh", pinnedSshArgs(review, hostsFile), {
-        stdio: ["pipe", "ignore", "ignore"],
-        env: { PATH: process.env.PATH, LANG: "C" },
-        signal: signal
-          ? AbortSignal.any([signal, AbortSignal.timeout(900_000)])
-          : AbortSignal.timeout(900_000),
+    let hostsFile = "/dev/null";
+    if (directory && "hostKey" in review) {
+      hostsFile = join(directory, "known_hosts");
+      await writeFile(hostsFile, `${review.address} ${review.hostKey}\n`, {
+        mode: 0o600,
+        flag: "wx",
       });
+    }
+    return await new Promise<boolean>((resolve) => {
+      const child = spawn(
+        "ssh",
+        enrollmentSshArgs(review, hostsFile, command),
+        {
+          stdio: ["pipe", "ignore", "ignore"],
+          env: { PATH: process.env.PATH, LANG: "C" },
+          signal: signal
+            ? AbortSignal.any([signal, AbortSignal.timeout(timeout)])
+            : AbortSignal.timeout(timeout),
+        },
+      );
       child.once("error", () => resolve(false));
       child.once("close", (code) => resolve(code === 0));
       // No remote output is retained, and the token travels only over stdin.
       child.stdin?.on("error", () => {});
-      child.stdin?.end(secret + "\n");
+      child.stdin?.end(input);
     });
   } finally {
-    await rm(directory, { recursive: true, force: true });
+    if (directory) await rm(directory, { recursive: true, force: true });
   }
+}
+
+export function probeSshEnrollment(review: SshTarget, signal?: AbortSignal) {
+  return runEnrollmentSsh(review, check, undefined, 8000, signal);
+}
+
+export function submitSshEnrollment(
+  review: SshTarget,
+  secret: string,
+  signal?: AbortSignal,
+) {
+  return runEnrollmentSsh(review, enroll, secret + "\n", 900_000, signal);
 }

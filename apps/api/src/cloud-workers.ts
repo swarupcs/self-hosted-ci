@@ -16,7 +16,11 @@ import { conflict, HttpError, notFound } from "./errors.js";
 import { audit, enqueue } from "./queue.js";
 import { cipher } from "./crypto.js";
 import { revokeWorkerAccess } from "./worker-access.js";
-import type { SshReview } from "./enrollment-ssh.js";
+import {
+  publicIpv4,
+  type SshApproval,
+  type SshTarget,
+} from "./enrollment-ssh.js";
 import { managedEnrollmentKey } from "./worker-enrollment.js";
 import { recentAuth } from "./routes/auth.js";
 import { readSettings, workerHealth } from "./scheduler.js";
@@ -568,15 +572,19 @@ function summary(op: Operation | undefined) {
 }
 
 /** Requires the cloud lifecycle advisory lock and the target worker row lock. */
-export async function approveCloudEnrollmentTarget(
+export async function resolveCloudEnrollmentTarget(
   c: PoolClient,
   env: Environment,
-  review: SshReview,
+  review: SshApproval,
   transport: typeof fetch,
-) {
+): Promise<SshTarget | undefined> {
   const configured = setup(env);
-  if (!configured || review.publicKey === configured.plan.sshPublicKey)
-    return false;
+  if (
+    !configured ||
+    review.publicKey === configured.plan.sshPublicKey ||
+    ("hostCaKey" in review && review.hostCaKey === configured.plan.sshPublicKey)
+  )
+    return;
   const row = (
     await c.query("SELECT value FROM scheduler_state WHERE key=$1", [
       prefix + review.workerId,
@@ -585,28 +593,33 @@ export async function approveCloudEnrollmentTarget(
   const op = operation.safeParse(row?.value).data;
   if (
     op?.state !== "ready" ||
-    op.instanceId !== review.instanceId ||
+    op.instanceId === undefined ||
+    (review.instanceId !== undefined && op.instanceId !== review.instanceId) ||
     op.account !== configured.plan.account ||
     op.templateHash !== configured.hash ||
     !fresh(await server(c, review.workerId))
   )
-    return false;
+    return;
   const api = client(configured.token, transport);
   const account = providerAccount.safeParse(
     await data(await api("/account")),
   ).data;
-  if (account?.euuid !== op.account) return false;
+  if (account?.euuid !== op.account) return;
   const path = "/linode/instances/" + op.instanceId;
   const raw = await data(await api(path));
   const actual = owned(raw, op);
   const addresses = z.object({ ipv4: z.array(z.string()) }).safeParse(raw)
     .data?.ipv4;
-  if (actual?.status !== "running" || !addresses?.includes(review.address))
-    return false;
+  if (actual?.status !== "running" || !addresses) return;
+  const candidates = [...new Set(addresses.filter(publicIpv4))];
+  const address =
+    review.address ?? (candidates.length === 1 ? candidates[0] : undefined);
+  if (!address || !candidates.includes(address)) return;
   const attached = z
     .object({ data: z.array(firewall).length(1), results: z.literal(1) })
     .safeParse(await data(await api(path + "/firewalls"))).data;
-  return attached?.data[0]?.id === op.firewall;
+  if (attached?.data[0]?.id !== op.firewall) return;
+  return { ...review, instanceId: op.instanceId, address };
 }
 
 export function cloudWorkerRoutes(db: DB, env: Environment): express.Router {

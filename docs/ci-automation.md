@@ -175,16 +175,17 @@ provider retirement waits. An administrator can restore the policy or
 confirm **Retire Linode worker** to complete the operation. A slot remains
 reserved when provider deletion cannot be confirmed.
 
-## Enroll a managed Linode through pinned SSH
+## Enroll a managed Linode over SSH
 
 This optional path uses the same scoped, 15-minute one-time enrollment
 token as the interactive bootstrap. A worker must be dedicated, previously
 unenrolled and recorded as ready under the current managed Linode template.
 Prepare a disposable worker image specifically for this path before enabling
-it. Deployment requires an independently verified Ed25519 SSH host key for
-the exact Linode. Generate unique host keys on first boot and obtain the
-instance's key through a trusted provider console or provisioning process.
-An unauthenticated `ssh-keyscan` result is insufficient.
+it. Generate unique Ed25519 SSH host keys on first boot. You can pin the key
+for an individual Linode or configure an independently managed SSH host
+certificate authority (CA). For a per-VM pin, obtain the key through a
+trusted provider console or provisioning process. An unauthenticated
+`ssh-keyscan` result provides no evidence of host identity.
 
 On the **reviewed image**, prepare the following files as root. Use a
 dedicated Ed25519 enrollment key, separate from the operator key configured
@@ -227,6 +228,30 @@ the API process and readable only by that account. Set
 | `hostKey`      | Exact independently verified `ssh-ed25519 BASE64` host key     |
 | `publicKey`    | Separate `ssh-ed25519 BASE64` enrollment public key            |
 | `identityFile` | Absolute path to the mounted enrollment private key            |
+
+### Use a host certificate authority
+
+Keep `workerId`, `publicKey` and `identityFile`, and replace `hostKey` with
+`hostCaKey`, the issuer's `ssh-ed25519 BASE64` public key. Keep the CA signing
+key with the issuer and separate from both SSH login keys. In this mode,
+`instanceId` and `address` are optional restrictions. The controller uses
+the current managed instance ID and requires exactly one public IPv4
+address unless you specify an address assigned to the instance.
+
+The issuer must authenticate the instance and its unique host public key
+before signing a short-lived Ed25519 **host** certificate. Configure sshd
+to serve the certificate using `HostCertificate`. Its only principal must
+be `ci-linode-<lowercase-worker-uuid>-<numeric-instance-id>`. Certificate
+issuance and delivery are the responsibility of the trusted provisioning
+system. The Linode API checks establish provider ownership and address
+assignment. The signed certificate establishes SSH host identity.
+
+Use a reviewed worker image containing the current forced command. The
+controller checks certificate trust and runs the archive-validation command
+without a token. It waits for that check to succeed before replacing any
+existing token or recording a submission. Every subsequent enrollment SSH
+connection independently verifies the certificate, including its exact
+principal.
 
 After the configuration is present, the controller verifies the current
 provider account, instance ownership, public address and firewall. It

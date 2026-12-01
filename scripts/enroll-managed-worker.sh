@@ -3,7 +3,11 @@
 set -euo pipefail
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 umask 077
-[[ $EUID == 0 && $# == 0 && ${SSH_ORIGINAL_COMMAND:-} == self-hosted-ci-enroll ]] || exit 2
+[[ $EUID == 0 && $# == 0 ]] || exit 2
+case "${SSH_ORIGINAL_COMMAND:-}" in
+  self-hosted-ci-enroll|self-hosted-ci-enroll-check) ;;
+  *) exit 2 ;;
+esac
 directory=/etc/self-hosted-ci-managed-enrollment
 [[ -d "$directory" && ! -L "$directory" && $(stat -c '%u:%a' "$directory") == 0:700 ]] || exit 2
 for name in api-origin install-mode config.yaml source.tar.gz source.sha256; do
@@ -22,6 +26,7 @@ esac
 archive="$directory/source.tar.gz"
 (( $(stat -c '%s' "$archive") <= 52428800 )) || exit 2
 printf '%s  %s\n' "$checksum" "$archive" | sha256sum --status --check
+if [[ "$SSH_ORIGINAL_COMMAND" == self-hosted-ci-enroll-check ]]; then exit 0; fi
 work=$(mktemp -d /var/tmp/self-hosted-ci-managed.XXXXXXXX)
 secret_dir=''
 cleanup() {

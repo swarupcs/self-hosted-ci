@@ -5,11 +5,12 @@ import { hash, token } from "./crypto.js";
 import type { Environment } from "./config.js";
 import {
   matchesEnrollmentKey,
-  sshReview,
+  probeSshEnrollment,
+  sshApproval,
   submitSshEnrollment,
 } from "./enrollment-ssh.js";
 import {
-  approveCloudEnrollmentTarget,
+  resolveCloudEnrollmentTarget,
   tryLockCloudWorkers,
 } from "./cloud-workers.js";
 
@@ -33,9 +34,10 @@ export async function reconcileManagedEnrollment(
   submit = submitSshEnrollment,
   validateKey = matchesEnrollmentKey,
   signal?: AbortSignal,
+  probe = probeSshEnrollment,
 ) {
   if (!env.CI_LINODE_ENROLLMENT_SSH || signal?.aborted) return;
-  const review = sshReview.parse(JSON.parse(env.CI_LINODE_ENROLLMENT_SSH));
+  const review = sshApproval.parse(JSON.parse(env.CI_LINODE_ENROLLMENT_SSH));
   const key = managedEnrollmentKey + review.workerId;
   const claimed = await transaction(db, async (c) => {
     if (!(await tryLockCloudWorkers(c))) return;
@@ -72,11 +74,20 @@ export async function reconcileManagedEnrollment(
       // Partial installs and lost SSH responses require deliberate recovery.
       return;
     }
+    if (!(await validateKey(review))) return;
+    const target = await resolveCloudEnrollmentTarget(
+      c,
+      env,
+      review,
+      transport,
+    );
+    if (!target || signal?.aborted) return;
     if (
-      !(await validateKey(review)) ||
-      !(await approveCloudEnrollmentTarget(c, env, review, transport))
+      "hostCaKey" in target &&
+      !(await probe(target, signal).catch(() => false))
     )
       return;
+    if (signal?.aborted) return;
     const secret = token();
     await c.query(
       "UPDATE server_enrollment_tokens SET used_at=now() WHERE server_id=$1 AND used_at IS NULL",
@@ -98,12 +109,14 @@ export async function reconcileManagedEnrollment(
       "scheduler",
       "cloud.worker.enrollment-submitted",
       review.workerId,
-      { instanceId: review.instanceId },
+      { instanceId: target.instanceId },
     );
-    return secret;
+    return { target, secret };
   });
   if (!claimed) return;
-  const accepted = await submit(review, claimed, signal).catch(() => false);
+  const accepted = await submit(claimed.target, claimed.secret, signal).catch(
+    () => false,
+  );
   await transaction(db, async (c) => {
     await c.query(
       "UPDATE scheduler_state SET value=jsonb_set(value,'{state}',to_jsonb($2::text)),updated_at=now() WHERE key=$1 AND value->>'state'='submitted'",
@@ -112,7 +125,7 @@ export async function reconcileManagedEnrollment(
     if (!accepted) {
       await c.query(
         "UPDATE server_enrollment_tokens SET used_at=now() WHERE token_hash=$1 AND used_at IS NULL",
-        [hash(claimed)],
+        [hash(claimed.secret)],
       );
       await audit(
         c,
