@@ -204,6 +204,17 @@ export function inspectWorkflowFile(source: string, instance = "personal-ci") {
         },
       ];
     }),
+    actionReferences: entries.flatMap(([job, value]) =>
+      Array.isArray(value?.steps)
+        ? value.steps
+            .slice(0, 250)
+            .flatMap((step) =>
+              typeof step?.uses === "string"
+                ? [{ job, reference: step.uses.slice(0, 256) }]
+                : [],
+            )
+        : [],
+    ),
     workflowPermissions: doc.has("permissions"),
   };
 }

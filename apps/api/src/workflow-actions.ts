@@ -1,0 +1,119 @@
+import { inspectActionManifest } from "./action-manifest.js";
+
+type Repository = { owner: string; repo: string; ref: string };
+type Usage = { workflow: string; job: string; reference: string };
+type Finding = Usage & {
+  status: "inspected" | "docker" | "manual-review" | "unavailable";
+  runtime?: ReturnType<typeof inspectActionManifest>["runtime"];
+};
+
+const sha = /^[a-f0-9]{40}$/i;
+const segment = /^[a-zA-Z0-9_.-]+$/;
+function safePath(path: string) {
+  return path
+    .split("/")
+    .every((part) => segment.test(part) && part !== "." && part !== "..");
+}
+
+function target(repository: Repository, reference: string) {
+  if (reference.length > 255) return;
+  if (reference.startsWith("./")) {
+    const path = reference.slice(2);
+    if (safePath(path)) return { path, ref: repository.ref };
+    return;
+  }
+  const match = /^([\w.-]+)\/([\w.-]+)(?:\/([^@]+))?@([a-f0-9]{40})$/i.exec(
+    reference,
+  );
+  if (
+    !match ||
+    match[1]?.toLowerCase() !== repository.owner.toLowerCase() ||
+    match[2]?.toLowerCase() !== repository.repo.toLowerCase() ||
+    (match[3] && !safePath(match[3]))
+  )
+    return;
+  return { path: match[3] ?? "", ref: match[4]! };
+}
+
+export async function inspectWorkflowActions(
+  repository: Repository,
+  usages: Usage[],
+  read: (path: string, ref: string) => Promise<string | undefined>,
+) {
+  const findings: Finding[] = [];
+  let complete = usages.length <= 48 && sha.test(repository.ref);
+  if (!sha.test(repository.ref)) return { complete, findings };
+  const pending = usages
+    .slice(0, 48)
+    .map((usage) => ({ ...usage, depth: 1, ref: repository.ref }));
+  const seen = new Set<string>();
+  const documents = new Map<
+    string,
+    ReturnType<typeof inspectActionManifest> | undefined
+  >();
+  let requests = 0;
+  let bytes = 0;
+  while (pending.length && findings.length < 64) {
+    const { depth, ref, ...usage } = pending.shift()!;
+    const action = target({ ...repository, ref }, usage.reference);
+    const key = JSON.stringify([
+      usage.workflow,
+      usage.job,
+      action ?? usage.reference,
+    ]);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (usage.reference.startsWith("docker://")) {
+      findings.push({ ...usage, status: "docker" });
+      continue;
+    }
+    if (depth > 4 || !action) {
+      findings.push({ ...usage, status: "manual-review" });
+      complete = false;
+      continue;
+    }
+    const documentKey = JSON.stringify(action);
+    if (!documents.has(documentKey)) {
+      let result;
+      try {
+        for (const file of ["action.yml", "action.yaml"]) {
+          if (requests >= 24 || bytes >= 1024 ** 2) break;
+          requests++;
+          const source = await read(
+            action.path ? action.path + "/" + file : file,
+            action.ref,
+          );
+          if (source === undefined) continue;
+          bytes += Buffer.byteLength(source);
+          if (bytes > 1024 ** 2) break;
+          result = inspectActionManifest(source);
+          break;
+        }
+      } catch {
+        // An inaccessible or invalid manifest requires review.
+      }
+      documents.set(documentKey, result);
+    }
+    const manifest = documents.get(documentKey);
+    if (!manifest) {
+      findings.push({ ...usage, status: "unavailable" });
+      complete = false;
+      continue;
+    }
+    findings.push({
+      ...usage,
+      runtime: manifest.runtime,
+      status: manifest.runtime === "docker" ? "docker" : "inspected",
+    });
+    if (manifest.references.length > 12) complete = false;
+    pending.push(
+      ...manifest.references.slice(0, 12).map((reference) => ({
+        ...usage,
+        reference,
+        depth: depth + 1,
+        ref: repository.ref,
+      })),
+    );
+  }
+  return { complete: complete && pending.length === 0, findings };
+}

@@ -14,6 +14,7 @@ import {
 import type { PoolClient } from "pg";
 import type { GitHubSync } from "../github.js";
 import { inspectRunnerRouting, onboardingSnippet } from "../inventory.js";
+import { inspectWorkflowActions } from "../workflow-actions.js";
 import { audit } from "../queue.js";
 import { conflict, notFound } from "../errors.js";
 import type { Environment } from "../config.js";
@@ -696,6 +697,10 @@ export function repositories(
         : undefined;
     const access =
       repo.metadata?.installed !== false && !repo.metadata?.visibilityPending;
+    const sourceRepository = {
+      owner: sync.github.c.github.owner,
+      repo: repo.name,
+    };
     const [
       workflowRows,
       profiles,
@@ -703,6 +708,7 @@ export function repositories(
       savedRouting,
       schedulingSettings,
       stack,
+      sourceCommit,
     ] = await Promise.all([
       db.pool.query(
         "SELECT * FROM workflows WHERE repo_id=$1 ORDER BY (state='active') DESC,name LIMIT 21",
@@ -726,6 +732,16 @@ export function repositories(
             complete: false,
           }))
         : { evidence: [], complete: false },
+      access && branch && Date.now() >= (sync.github.blockedUntil ?? 0)
+        ? sync.github.api.rest.repos
+            .getBranch({ ...sourceRepository, branch })
+            .then(({ data }) =>
+              /^[a-f0-9]{40}$/.test(data.commit.sha)
+                ? data.commit.sha
+                : undefined,
+            )
+            .catch(() => undefined)
+        : undefined,
     ]);
     const workflows = workflowRows.rows.slice(0, 20);
     const routes =
@@ -792,6 +808,11 @@ export function repositories(
     );
     const healthy = candidates.filter(({ id }) => selectable.has(id));
     const reports = [];
+    const actionReferences: {
+      workflow: string;
+      job: string;
+      reference: string;
+    }[] = [];
     const references: (ReturnType<
       typeof inspectRunnerRouting
     >["reusableWorkflows"][number] & { workflowId: number })[] = [];
@@ -812,7 +833,7 @@ export function repositories(
           owner: sync.github.c.github.owner,
           repo: repo.name,
           path: w.path,
-          ref: branch,
+          ref: sourceCommit ?? branch,
         });
         if (
           Array.isArray(result.data) ||
@@ -826,6 +847,11 @@ export function repositories(
           instance,
         );
         const sourceSha = result.data.sha;
+        actionReferences.push(
+          ...inspection.actionReferences
+            .slice(0, 49 - actionReferences.length)
+            .map((usage) => ({ ...usage, workflow: w.path })),
+        );
         references.push(
           ...inspection.reusableWorkflows.map((reference) => ({
             ...reference,
@@ -926,6 +952,60 @@ export function repositories(
         });
       }
     }
+    const actionReport = actionReferences.length
+      ? await inspectWorkflowActions(
+          { ...sourceRepository, ref: sourceCommit ?? "" },
+          actionReferences,
+          async (path, ref) => {
+            if (Date.now() < (sync.github.blockedUntil ?? 0))
+              throw new Error("GitHub budget unavailable");
+            try {
+              const { data } = await sync.github.api.rest.repos.getContent({
+                ...sourceRepository,
+                path,
+                ref,
+              });
+              if (
+                Array.isArray(data) ||
+                !("content" in data) ||
+                data.type !== "file" ||
+                data.encoding !== "base64" ||
+                data.size > 256 * 1024
+              )
+                throw new Error("Action source unavailable");
+              return Buffer.from(data.content, "base64").toString("utf8");
+            } catch (error) {
+              if (
+                error &&
+                typeof error === "object" &&
+                "status" in error &&
+                error.status === 404
+              )
+                return;
+              throw error;
+            }
+          },
+        )
+      : undefined;
+    if (actionReport) {
+      const dockerJobs = new Set(
+        actionReport.findings
+          .filter(({ status }) => status === "docker")
+          .map(({ workflow, job }) => JSON.stringify([workflow, job])),
+      );
+      for (const report of reports) {
+        if (!("jobs" in report)) continue;
+        for (const job of report.jobs) {
+          if (!dockerJobs.has(JSON.stringify([report.path, job.name])))
+            continue;
+          if (!job.reasons.includes("Docker actions are unsupported"))
+            job.reasons.push("Docker actions are unsupported");
+          job.supportedRoute = false;
+          job.status = "requires-review";
+          job.migrationFallback = undefined;
+        }
+      }
+    }
     const active = reports.filter((report) => report.state === "active");
     const jobs = active.flatMap((r) => ("jobs" in r ? (r.jobs ?? []) : []));
     const coverage =
@@ -989,6 +1069,7 @@ export function repositories(
       workflows: reports,
       canUsePrivateTools: repo.eligible && access && admittedVisibility,
       stack,
+      actionReport: actionReport && { ...actionReport, commit: sourceCommit },
       dependencyReport,
       workflowCatalog: catalog,
       adoption,
