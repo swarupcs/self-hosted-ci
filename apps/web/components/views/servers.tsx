@@ -1688,6 +1688,7 @@ export function ServerDetail({ id }: { id: string }) {
                   ["Maximum memory use (%)", s.configuration?.maxMemoryPercent],
                 ]}
               />
+              <CloudWorker server={s} />
               <div className="actions">
                 <Confirm
                   label="Deploy signed policy"
@@ -1746,6 +1747,109 @@ export function ServerDetail({ id }: { id: string }) {
     </>
   );
 }
+function CloudWorker({
+  server,
+}: {
+  server: { id: string; name: string; state: string };
+}) {
+  const path = `servers/${server.id}/cloud-worker`;
+  type Plan = {
+    region: string;
+    type: string;
+    image: string;
+    firewall: number;
+    hourlyLimit: number;
+  };
+  type Operation = Plan & {
+    state: string;
+    label: string;
+    instanceId?: number;
+    issue?: string;
+  };
+  const q = useQuery({
+    queryKey: ["cloud-worker", server.id],
+    queryFn: () =>
+      request<{
+        enabled: boolean;
+        eligible: boolean;
+        planHash?: string;
+        plan: Plan | null;
+        operation: Operation | null;
+      }>(path),
+    refetchInterval: (query) => (query.state.data?.operation ? 5000 : false),
+  });
+  if (q.isError) return <Failure error={q.error} retry={() => q.refetch()} />;
+  const controls = q.data;
+  if (!controls?.enabled && !controls?.operation) return null;
+  const op = controls.operation;
+  const plan = op ?? controls.plan;
+  if (!plan) return null;
+  const action = (name: string) =>
+    request(path, "POST", {
+      action: name,
+      confirmation: server.name,
+      ...(name === "create" && { planHash: controls.planHash }),
+    });
+  const canCreate =
+    controls.enabled && controls.eligible && (!op || op.state === "cancelled");
+  if (!canCreate && !op) return null;
+  return (
+    <section>
+      <h3>Managed Linode worker</h3>
+      <KeyValues
+        entries={[
+          ["Status", op?.state],
+          ["Provider label", op?.label],
+          ["Instance ID", op?.instanceId],
+          ["Region and plan", `${plan.region} · ${plan.type}`],
+          ["Image", plan.image],
+          ["Firewall ID", plan.firewall],
+          [
+            "Hourly compute limit (USD)",
+            (plan.hourlyLimit / 1_000_000).toFixed(6),
+          ],
+        ]}
+      />
+      {op?.issue && <p role="status">{op.issue}</p>}
+      {op?.state === "ready" && controls.eligible && (
+        <p>
+          Use the reviewed enrollment command and a fresh one-time token to
+          enroll this VM.
+        </p>
+      )}
+      <div className="actions">
+        {canCreate && (
+          <Confirm
+            label="Create Linode worker"
+            confirmText={server.name}
+            detail="Create a billable VM from the reviewed template shown here. After it boots, use the secure enrollment command."
+            run={() => action("create")}
+          />
+        )}
+        {controls.enabled && op?.state === "requested" && (
+          <Confirm
+            label="Cancel cloud request"
+            confirmText={server.name}
+            detail="Cancel before the creation request is sent. A submitted request stays tracked for reconciliation."
+            run={() => action("cancel")}
+          />
+        )}
+        {controls.enabled &&
+          server.state === "decommissioned" &&
+          (op?.state === "ready" || op?.state === "booting") && (
+            <Confirm
+              danger
+              label="Retire Linode worker"
+              confirmText={server.name}
+              detail="Shut down and permanently delete the recorded VM and its disks after runner and reservation cleanup is confirmed."
+              run={() => action("retire")}
+            />
+          )}
+      </div>
+    </section>
+  );
+}
+
 function UpgradeAgent({ server }: { server: { id: string } }) {
   return (
     <>

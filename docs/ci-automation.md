@@ -36,4 +36,70 @@ Set `CI_LINODE_INSTANCES` to a JSON map of enrolled worker UUIDs to existing Lin
 
 With apply enabled in automatic scheduling mode, sustained eligible demand can boot an enrolled offline spare under the existing capacity budget. The worker remains paused until a new verified heartbeat. After the autoscaler parks an idle spare, it can shut that instance down only after confirming the pause, lack of active runners or reservations, and absence of a switch. Active and failover targets are excluded. Pending power transitions block manual resume. The provider identity and actual status are checked before any command. Inspect the audit log for submitted power actions, provider acceptance, and confirmed state.
 
-This feature manages the power of mapped instances. It leaves instance creation, enrollment, and deletion to the provisioning workflow. Linode may continue billing while an instance is powered off. The existing budget estimates schedulable capacity cost and does not cap the provider invoice.
+This feature manages the power of mapped instances. The optional managed lifecycle below handles creation and retirement for separately tracked instances. Linode may continue billing while an instance is powered off. The existing budget estimates schedulable capacity cost and does not cap the provider invoice.
+
+## Create and retire managed Linode workers
+
+Managed creation and retirement are opt-in. Use a dedicated Linode account
+or an account and credential set isolated from existing workloads. Review a
+private Linux image with SSH password login disabled and without CI secrets,
+worker identity files, job data, or private SSH keys. Review the firewall
+rules and outbound connectivity required by the worker before enabling them.
+Use a Linode region and account that support legacy configuration interfaces
+with encrypted disks. Disable account-wide automatic backups for this account
+before using managed creation.
+
+Set `CI_LINODE_PROVISION_TOKEN` as a protected API secret. The credential
+needs access to read the designated account identity and settings, read the
+reviewed image and firewall, and create, view, power and delete managed
+Linodes. Use `account:read_only`, `images:read_only`,
+`firewall:read_only` and `linodes:read_write` scopes and restrict grants to the
+required resources where the provider supports it. Use a separate credential
+for the existing spare power feature. Set `CI_LINODE_PROVISION` to one JSON
+object with the following fields.
+
+| Field                 | Value                                                                                         |
+| --------------------- | --------------------------------------------------------------------------------------------- |
+| `account`             | Linode account external UUID from the account API                                             |
+| `region`, `type`      | Reviewed Linode region and instance type                                                      |
+| `image`               | Reviewed private image ID in `private/123` form                                               |
+| `firewall`            | Numeric ID of an enabled reviewed firewall with inbound policy `DROP`                         |
+| `sshPublicKey`        | OpenSSH Ed25519 public key without a comment                                                  |
+| `maximumWorkers`      | Maximum tracked instances and outstanding requests from 1 to 10                               |
+| `maximumHourlyMicros` | Combined USD hourly compute ceiling in millionths of a dollar. Use `40000` for USD 0.04/hour. |
+
+Add a new **dedicated** server entry. Open its **Configuration** tab, review
+the plan, choose **Create Linode worker** and confirm the server name. The
+controller commits an intent before requesting a billable offline VM, verifies
+instance identity and the attached firewall, and boots the VM. The controller
+uses the provider's advertised regional compute price and reserves an equal
+share of the configured ceiling for each slot. This covers compute pricing
+at admission. Provider invoices may also include traffic, storage, taxes, or
+a later price change.
+
+Once the provider reports **ready**, use a new one-time enrollment token
+and the existing reviewed bootstrap command over a trusted SSH connection.
+Confirm the host key through a trusted provider channel before connecting.
+Review the worker readiness checklist before enabling scheduling. Enrollment
+tokens, CI credentials and worker secrets stay outside provider metadata.
+The provider requires a generated root password when creating from an image.
+The controller discards it and grants SSH access through the reviewed public
+key.
+
+An unsubmitted request can be cancelled. If a create response is lost, the
+controller searches for the exact operation label, verifies the ownership tag
+and image, and never resubmits the create. If the controller cannot confirm
+creation or deletion, the slot remains reserved. Investigate the instance
+label and provider activity before reconciling that incident. The controller
+does not adopt or delete arbitrary VM IDs. Keep operation labels and ownership
+tags unchanged while the VM is controlled by the application.
+
+To retire a managed VM, resolve active or fallback placement, drain the
+worker and decommission its server entry. Choose **Retire Linode worker** and
+confirm the name. The controller checks decommissioning, credentials,
+switches, runner cleanup, reservations and instance ownership again. It
+requests shutdown and deletes the VM and its disks only after the provider
+reports it offline. Existing Linodes from the power-control configuration
+are outside this lifecycle. Enrollment and the decision to create or retire
+a VM remain operator-approved. Verify this flow in a disposable provider
+account before enabling it for production use.

@@ -1,0 +1,282 @@
+import { randomUUID } from "node:crypto";
+import { expect, it } from "vitest";
+import { database, migrate } from "../../packages/database/src/index.js";
+import { createApp } from "../../apps/api/src/app.js";
+import { csrfToken } from "../../apps/api/src/auth.js";
+import { reconcileCloudWorkers } from "../../apps/api/src/cloud-workers.js";
+import { envSchema } from "../../apps/api/src/config.js";
+import { hash } from "../../apps/api/src/crypto.js";
+
+const url = process.env.TEST_DATABASE_URL;
+it.skipIf(!url)(
+  "reconciles an approved Linode exactly once and retires only a fenced, idle, owned VM",
+  async () => {
+    const namespace = "cloud_workers_" + randomUUID().replaceAll("-", "");
+    const base = database(url!);
+    const scoped = new URL(url!);
+    scoped.searchParams.set("options", "-csearch_path=" + namespace);
+    const db = database(scoped.toString());
+    const origin = "http://localhost:3000";
+    const key = "ab".repeat(32);
+    const plan = {
+      account: randomUUID(),
+      region: "us-east",
+      type: "g6-nanode-1",
+      image: "private/123",
+      firewall: 42,
+      sshPublicKey: "ssh-ed25519 " + "A".repeat(68),
+      maximumWorkers: 1,
+      maximumHourlyMicros: 20_000,
+    };
+    const env = envSchema.parse({
+      NODE_ENV: "test",
+      DATABASE_URL: scoped.toString(),
+      COMMAND_ENCRYPTION_KEY: key,
+      WEB_ORIGINS: origin,
+      CI_LINODE_PROVISION: JSON.stringify(plan),
+      CI_LINODE_PROVISION_TOKEN: "test-provider-token",
+    });
+    const server = randomUUID(),
+      spare = randomUUID();
+    const login = randomUUID(),
+      csrf = csrfToken(login, key);
+    const enrollment = "synthetic-token-enrollment-".repeat(2);
+    const path = "/api/v1/servers/" + server + "/cloud-worker";
+    const writes: string[] = [];
+    let exists = false,
+      firewallAttached = false,
+      owned = true,
+      expensive = true;
+    let remote: { label: string; tags: string[]; status: string } | undefined;
+    const rule = {
+      id: plan.firewall,
+      status: "enabled",
+      rules: { inbound_policy: "DROP" },
+    };
+    const transport: typeof fetch = async (url, options) => {
+      const endpoint = new URL(String(url));
+      expect(endpoint.origin).toBe("https://api.linode.com");
+      expect(options?.redirect).toBe("error");
+      const headers = new Headers(options?.headers);
+      expect(headers.get("authorization")).toBe("Bearer test-provider-token");
+      const method = options?.method;
+      const target = endpoint.pathname.replace(/^\/v4/, "");
+      if (method !== "GET") writes.push(method + " " + target);
+      switch (target) {
+        case "/account":
+          return Response.json({ euuid: plan.account.toUpperCase() });
+        case "/account/settings":
+          return Response.json({ backups_enabled: false });
+        case "/linode/types/" + plan.type:
+          return Response.json({
+            id: plan.type,
+            price: { hourly: 0.005 },
+            region_prices: [
+              { id: plan.region, hourly: expensive ? 0.04 : 0.018 },
+            ],
+          });
+        case "/networking/firewalls/" + plan.firewall:
+          return Response.json(rule);
+        case "/linode/instances": {
+          if (method === "POST") {
+            const input = JSON.parse(String(options?.body));
+            expect(input).toMatchObject({
+              image: plan.image,
+              region: plan.region,
+              type: plan.type,
+              authorized_keys: [plan.sshPublicKey],
+              booted: false,
+              backups_enabled: false,
+              firewall_id: plan.firewall,
+              interface_generation: "legacy_config",
+              disk_encryption: "enabled",
+            });
+            expect(input).not.toHaveProperty("metadata");
+            expect(JSON.stringify(input)).not.toContain(enrollment);
+            remote = {
+              label: input.label,
+              tags: input.tags,
+              status: "offline",
+            };
+            exists = true;
+            throw new Error(
+              "The simulated provider lost the response after creation",
+            );
+          }
+          expect(JSON.parse(headers.get("x-filter")!)).toEqual({
+            label: remote?.label,
+          });
+          return Response.json({
+            results: exists ? 1 : 0,
+            data: exists ? [providerInstance()] : [],
+          });
+        }
+        case "/linode/instances/123":
+          if (method === "DELETE") {
+            expect(remote?.status).toBe("offline");
+            exists = false;
+            return Response.json({});
+          }
+          return exists
+            ? Response.json(providerInstance())
+            : new Response(null, { status: 404 });
+        case "/linode/instances/123/firewalls":
+          return Response.json(
+            firewallAttached
+              ? { results: 1, data: [rule] }
+              : { results: 0, data: [] },
+          );
+        case "/linode/instances/123/boot":
+          remote!.status = "running";
+          return Response.json({});
+        case "/linode/instances/123/shutdown":
+          remote!.status = "offline";
+          return Response.json({});
+        default:
+          throw new Error("Unexpected provider call: " + target);
+      }
+    };
+    const providerInstance = () => ({
+      ...remote,
+      id: 123,
+      tags: owned ? remote?.tags : ["unrelated"],
+      image: plan.image,
+      region: plan.region,
+      type: plan.type,
+      disk_encryption: "enabled",
+      interface_generation: "legacy_config",
+    });
+    try {
+      await base.pool.query(`CREATE SCHEMA ${namespace}`);
+      await migrate(db);
+      await db.pool.query(
+        "INSERT INTO servers(id,name,mode,configuration) VALUES($1,'cloud fixture','dedicated','{}'),($2,'spare fixture','dedicated','{}')",
+        [server, spare],
+      );
+      const user = randomUUID();
+      await db.pool.query(
+        "INSERT INTO users(id,email,password_hash) VALUES($1,'cloud@example.test','fixture')",
+        [user],
+      );
+      await db.pool.query(
+        "INSERT INTO sessions(user_id,token_hash,csrf_hash,expires_at) VALUES($1,$2,$3,now()+interval '1 hour')",
+        [user, hash(login), hash(csrf)],
+      );
+      await db.pool.query(
+        "INSERT INTO server_enrollment_tokens(token_hash,server_id,expires_at) VALUES($1,$2,now()+interval '1 hour')",
+        [hash(enrollment), server],
+      );
+      const { default: supertest } =
+        await import("../../apps/api/node_modules/supertest/index.js");
+      const runner = supertest(createApp(db, env));
+      const cookie = "ci_session=" + login;
+      const view = () => runner.get(path).set("Cookie", cookie);
+      const post = (target: string, body: object) =>
+        runner
+          .post(target)
+          .set("Cookie", cookie)
+          .set("Origin", origin)
+          .set("X-CSRF-Token", csrf)
+          .send(body);
+      const enroll = () =>
+        runner.post("/api/v1/agent/enroll").send({ token: enrollment });
+      const tick = () => reconcileCloudWorkers(db, env, transport);
+      await runner.get(path).expect(401);
+      const { planHash } = (await view().expect(200)).body;
+      const create = {
+        action: "create",
+        confirmation: "cloud fixture",
+        planHash,
+      };
+      await runner
+        .post(path)
+        .set("Cookie", cookie)
+        .set("Origin", origin)
+        .send(create)
+        .expect(403);
+      await post(path, { ...create, planHash: "a".repeat(64) }).expect(409);
+      await post(path, { ...create, confirmation: "wrong server" }).expect(409);
+      await post(path, create).expect(202);
+      await post(path, create).expect(409);
+      await post("/api/v1/servers/" + spare + "/cloud-worker", {
+        ...create,
+        confirmation: "spare fixture",
+      }).expect(409);
+      await enroll().expect(401);
+      await tick();
+      expect((await view()).body.operation).toMatchObject({
+        state: "requested",
+        issue: expect.stringContaining("price"),
+      });
+      expensive = false;
+      owned = false;
+      await Promise.all([tick(), tick()]);
+      expect(writes).toEqual(["POST /linode/instances"]);
+      expect((await view()).body.operation.state).toBe("submitted");
+      await post(path, {
+        action: "cancel",
+        confirmation: "cloud fixture",
+      }).expect(409);
+      await tick();
+      expect((await view()).body.operation.state).toBe("submitted");
+      owned = true;
+      await tick();
+      await tick();
+      expect((await view()).body.operation).toMatchObject({
+        state: "booting",
+        issue: expect.stringContaining("firewall"),
+      });
+      expect(writes).toEqual(["POST /linode/instances"]);
+      firewallAttached = true;
+      await tick();
+      await tick();
+      expect((await view()).body.operation).toMatchObject({
+        state: "ready",
+        instanceId: 123,
+      });
+      await enroll().expect(200);
+      const retire = { action: "retire", confirmation: "cloud fixture" };
+      await post(path, retire).expect(409);
+      await post("/api/v1/servers/" + server + "/action", {
+        action: "decommission",
+      }).expect(200);
+      const fallback = (id: string | null) =>
+        db.pool.query(
+          "UPDATE system_settings SET value=value || jsonb_build_object('failover',jsonb_build_object('enabled',true,'fallbackServerId',$1::uuid)) WHERE key='scheduler'",
+          [id],
+        );
+      await fallback(server);
+      await post(path, retire).expect(409);
+      await fallback(null);
+      await post(path, retire).expect(202);
+      owned = false;
+      await tick();
+      expect(writes).toEqual([
+        "POST /linode/instances",
+        "POST /linode/instances/123/boot",
+      ]);
+      owned = true;
+      await tick();
+      expect(writes.at(-1)).toBe("POST /linode/instances/123/shutdown");
+      await tick();
+      expect(writes.at(-1)).toBe("DELETE /linode/instances/123");
+      expect((await view()).body.operation.state).toBe("retired");
+      expect(exists).toBe(false);
+      await post("/api/v1/servers/" + spare + "/cloud-worker", {
+        ...create,
+        confirmation: "spare fixture",
+      }).expect(202);
+      await post("/api/v1/servers/" + spare + "/cloud-worker", {
+        action: "cancel",
+        confirmation: "spare fixture",
+      }).expect(202);
+      await tick();
+      expect(writes).toHaveLength(4);
+    } finally {
+      await db.pool.end();
+      await base.pool.query(`DROP SCHEMA IF EXISTS ${namespace} CASCADE`);
+      await base.pool.end();
+    }
+  },
+  30000,
+);

@@ -503,6 +503,18 @@ const routes: [method: string, path: string, auth: Auth, summary: string][] = [
   ],
   ["patch", "/api/v1/servers/{id}", "session", "Update server configuration"],
   [
+    "get",
+    "/api/v1/servers/{id}/cloud-worker",
+    "session",
+    "View the reviewed Linode template and worker lifecycle",
+  ],
+  [
+    "post",
+    "/api/v1/servers/{id}/cloud-worker",
+    "session+recent",
+    "Request Linode creation, cancel an unsubmitted request, or retire a decommissioned worker",
+  ],
+  [
     "post",
     "/api/v1/servers/{id}/action",
     "session",

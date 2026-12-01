@@ -62,6 +62,7 @@ import { inspectWorkflowFile } from "./inventory.js";
 import { HttpError, conflict } from "./errors.js";
 import { publicAuth, sessionRoutes, recentAuth } from "./routes/auth.js";
 import { servers } from "./routes/servers.js";
+import { cloudWorkerKey, cloudWorkerRoutes } from "./cloud-workers.js";
 import { scheduling } from "./routes/scheduling.js";
 import { workerInsights } from "./worker-insights.js";
 import { planningRoutes } from "./planning.js";
@@ -406,6 +407,10 @@ export function createApp(
             eq(tokens.tokenHash, hash(body.token)),
             isNull(tokens.usedAt),
             gt(tokens.expiresAt, sql`now()`),
+            sql`NOT EXISTS (
+              SELECT 1 FROM scheduler_state WHERE key=${cloudWorkerKey} || ${tokens.serverId}::text
+              AND value->>'state' IN ('requested','submitted','booting')
+            )`,
           ),
         )
         .returning({ serverId: tokens.serverId });
@@ -421,6 +426,10 @@ export function createApp(
           and(
             eq(schema.servers.id, e.serverId),
             notInArray(schema.servers.state, ["revoked", "decommissioned"]),
+            sql`NOT EXISTS (
+              SELECT 1 FROM scheduler_state WHERE key=${cloudWorkerKey} || ${schema.servers.id}::text
+              AND value->>'state' IN ('requested','submitted','booting')
+            )`,
           ),
         )
         .returning({
@@ -1322,6 +1331,7 @@ export function createApp(
   admin.use(driftReview(db, env, sync));
   admin.use(operatorAdministration(db, env));
   admin.use(servers(db, env, crypt, scheduler));
+  admin.use(cloudWorkerRoutes(db, env));
   admin.use(repositoryPolicyRoutes(db, env, sync));
   admin.use(repositories(db, env, sync));
   admin.use(operations(db, crypt));

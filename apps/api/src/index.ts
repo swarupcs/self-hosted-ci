@@ -1,4 +1,5 @@
 import { collectOwnerAlerts, deliverOwnerAlerts } from "./owner-alerts.js";
+import { reconcileCloudWorkers } from "./cloud-workers.js";
 import { reconcileCloudPower } from "./cloud-power.js";
 import { reconcilePreviews } from "./previews.js";
 import { scaleRunnerPool } from "./autoscaling.js";
@@ -258,6 +259,14 @@ const scaling = coalescedTask(
   () => log.warn("Runner autoscaling deferred"),
 );
 const scalingTimer = setInterval(() => scaling.wake(), 60_000);
+const cloudWorkers = coalescedTask(
+  async () => {
+    if (!stopping) await reconcileCloudWorkers(db, env);
+  },
+  () => log.warn("Managed Linode worker reconciliation deferred"),
+);
+const cloudWorkersTimer = setInterval(() => cloudWorkers.wake(), 30_000);
+cloudWorkers.wake();
 const previews = coalescedTask(
   async () => {
     if (!stopping) await reconcilePreviews(db, env, sync);
@@ -301,6 +310,7 @@ async function shutdown() {
   clearInterval(ownerAlertTimer);
   clearInterval(previewTimer);
   clearInterval(scalingTimer);
+  clearInterval(cloudWorkersTimer);
   clearInterval(cacheTimer);
   clearInterval(failureTimer);
   clearInterval(taskTimer);
@@ -324,6 +334,7 @@ async function shutdown() {
     ownerAlerts.busy ||
     previews.busy ||
     scaling.busy ||
+    cloudWorkers.busy ||
     automation.busy
   )
     await new Promise((r) => setTimeout(r, 100));
