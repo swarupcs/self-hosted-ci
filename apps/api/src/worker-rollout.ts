@@ -10,7 +10,7 @@ import {
 import { pendingSwitchStates } from "@self-hosted-ci/shared";
 import { audit, enqueue } from "./queue.js";
 import type { cipher } from "./crypto.js";
-import { conflict } from "./errors.js";
+import { conflict, HttpError } from "./errors.js";
 import { readSettings, workerHealth } from "./scheduler.js";
 
 const rolloutKey = "worker-release-rollout";
@@ -81,14 +81,21 @@ export async function workerRolloutStatus(db: DB) {
   ).rows[0];
   return row ? rolloutSchema.parse(row.value) : null;
 }
-export async function workerReleaseCatalog(db: DB) {
+export async function workerReleaseCatalog(
+  db: DB,
+  architecture?: string,
+  afterSequence = 0,
+) {
   const rows = (
     await db.pool.query(
-      `SELECT value FROM scheduler_state s WHERE key LIKE $1 AND NOT EXISTS (
+      `SELECT value FROM scheduler_state s WHERE key LIKE $1
+      AND ($2::text IS NULL OR value->'document'->>'architecture'=$2)
+      AND (value->'document'->>'sequence')::bigint > $3
+      AND NOT EXISTS (
       SELECT 1 FROM scheduler_state revoked
       WHERE revoked.key='worker-release-revoked:' || (s.value->'document'->>'id'))
       ORDER BY (value->'document'->>'sequence')::bigint DESC, key LIMIT 100`,
-      [catalogPrefix + "%"],
+      [catalogPrefix + "%", architecture ?? null, afterSequence],
     )
   ).rows;
   return rows.flatMap(({ value }) => {
@@ -97,6 +104,50 @@ export async function workerReleaseCatalog(db: DB) {
     const { id, version, architecture, sequence, build } = parsed.data.document;
     return [{ id, version, architecture, sequence, commit: build?.commit }];
   });
+}
+
+export async function resolveCatalogUpgrade(
+  c: PoolClient,
+  keyFile: string | undefined,
+  workerId: string,
+  releaseId: string,
+) {
+  if (!keyFile)
+    throw new HttpError(
+      503,
+      "Configure the worker release public key before staging a catalog release",
+    );
+  const rollout = await load(c);
+  if (
+    rollout?.current?.id === workerId ||
+    rollout?.parallel.some((worker) => worker.id === workerId) ||
+    (rollout?.status === "running" &&
+      rollout.workers.includes(workerId) &&
+      !rollout.finished.includes(workerId))
+  )
+    throw conflict("This worker is part of an in-progress rollout");
+  const { rows } = await c.query(
+    `SELECT value FROM scheduler_state WHERE key=$1 AND NOT EXISTS (
+       SELECT 1 FROM scheduler_state WHERE key=$2)`,
+    [catalogPrefix + releaseId, "worker-release-revoked:" + releaseId],
+  );
+  if (!rows.length)
+    throw conflict("Selected release is unavailable or revoked");
+  const publicKey = await readFile(keyFile, "utf8");
+  try {
+    const release = verifyReleaseSignature(rows[0].value, publicKey);
+    if (
+      release.document.id === releaseId &&
+      release.document.build?.architecture === release.document.architecture &&
+      release.document.artifactBytes
+    )
+      return release;
+  } catch {
+    // A previously approved release can become untrusted after key rotation.
+  }
+  throw conflict(
+    "Selected release could not be verified with the current release key",
+  );
 }
 
 export async function approveWorkerRollout(

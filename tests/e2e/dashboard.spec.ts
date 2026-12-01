@@ -2,7 +2,10 @@ import {
   test,
   expect,
 } from "../../apps/web/node_modules/@playwright/test/index.mjs";
-import { randomUUID } from "node:crypto";
+import { generateKeyPairSync, randomUUID, sign } from "node:crypto";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { migrate } from "../../packages/database/src/migrations.js";
 import type { Server } from "node:http";
 import { database } from "../../packages/database/src/index.js";
@@ -12,6 +15,7 @@ import { passwordHash, cipher, hash } from "../../apps/api/src/crypto.js";
 import { Scheduler } from "../../apps/api/src/scheduler.js";
 import type { GitHub } from "../../src/github/github.client.js";
 import { code, timeStep } from "../../apps/api/src/totp.js";
+import { releaseDocument } from "../../src/security/releases.js";
 test.describe("dashboard with real isolated PostgreSQL API", () => {
   test.skip(
     !process.env.TEST_DATABASE_URL,
@@ -19,6 +23,8 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
   );
   const schema = "ci_e2e_" + randomUUID().replaceAll("-", "");
   let server: Server;
+  let releaseKeyDirectory: string | undefined;
+  const releaseKeys = generateKeyPairSync("ed25519");
   const admin = database(
     process.env.TEST_DATABASE_URL ?? "postgresql://localhost/unused",
   );
@@ -28,6 +34,14 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
   url.searchParams.set("options", `-csearch_path=${schema}`);
   const db = database(url.toString());
   test.beforeAll(async () => {
+    releaseKeyDirectory = await mkdtemp(
+      join(tmpdir(), "dashboard-worker-release-"),
+    );
+    const releaseKeyPath = join(releaseKeyDirectory, "public.pem");
+    await writeFile(
+      releaseKeyPath,
+      releaseKeys.publicKey.export({ type: "spki", format: "pem" }),
+    );
     await admin.pool.query(`CREATE SCHEMA ${schema}`);
     await migrate(db);
     await db.pool.query("INSERT INTO users VALUES($1,$2,$3,now())", [
@@ -50,6 +64,7 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
         COMMAND_ENCRYPTION_KEY: "ab".repeat(32),
         WEB_ORIGINS: "http://localhost:3015",
         COOKIE_SAME_SITE: "lax",
+        WORKER_RELEASE_PUBLIC_KEY_FILE: releaseKeyPath,
         CI_OWNER_ALERTS: JSON.stringify({
           "897": {
             team: "Runtime team",
@@ -67,6 +82,8 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
     await db.pool.end();
     await admin.pool.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
     await admin.pool.end();
+    if (releaseKeyDirectory)
+      await rm(releaseKeyDirectory, { recursive: true, force: true });
   });
   test("signs in, enrolls a pending server, navigates and changes theme", async ({
     page,
@@ -1194,6 +1211,88 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
     await expect(
       page.getByText("alert-fixture · Recovered tests"),
     ).toBeVisible();
+  });
+
+  test("approves a signed manifest file and stages it from the worker catalog", async ({
+    page,
+  }) => {
+    const worker = randomUUID();
+    const token = randomUUID();
+    const document = releaseDocument.parse({
+      id: randomUUID(),
+      architecture: "amd64",
+      version: "0.2.0",
+      sequence: 7,
+      sha256: "a".repeat(64),
+      artifactUrl:
+        "https://github.com/example/ci/releases/download/v2/worker.tar.gz",
+      artifactBytes: 100,
+      build: {
+        architecture: "amd64",
+        commit: "b".repeat(40),
+        nodeMajor: 24,
+        nodeAbi: 137,
+        glibc: "2.39",
+      },
+    });
+    const signature = sign(
+      null,
+      Buffer.from(JSON.stringify(document)),
+      releaseKeys.privateKey,
+    ).toString("base64");
+    await db.pool.query(
+      `INSERT INTO servers(id,name,mode,state,configuration,capabilities,agent_state)
+       VALUES($1,'Release catalog worker','dedicated','paused','{}',$2,$3)`,
+      [
+        worker,
+        { architecture: "amd64" },
+        { upgradeReady: true, scheduling: "paused" },
+      ],
+    );
+    await db.pool.query(
+      `INSERT INTO sessions(user_id,token_hash,csrf_hash,expires_at)
+       SELECT id,$1,$2,now()+interval '1 hour' FROM users WHERE email='browser@example.com'`,
+      [hash(token), hash(csrfToken(token, "ab".repeat(32)))],
+    );
+    await page.context().addCookies([
+      {
+        name: "ci_session",
+        value: token,
+        httpOnly: true,
+        url: "http://localhost:4015",
+      },
+    ]);
+    await page.goto("/scheduling?tab=worker-upgrades");
+    await page
+      .getByRole("button", { name: "Approve release", exact: true })
+      .click();
+    const editor = page.getByRole("dialog");
+    await editor.getByLabel("Signed manifest files").setInputFiles({
+      name: "worker-amd64.manifest.json",
+      mimeType: "application/json",
+      buffer: Buffer.from(JSON.stringify({ document, signature })),
+    });
+    await editor.getByLabel("Workers").fill(worker);
+    await editor.getByRole("button", { name: "Save changes" }).click();
+    await expect(editor).toBeHidden();
+    await expect(page.getByText("0.2.0", { exact: true })).toBeVisible();
+
+    await page.goto(`/servers/${worker}?tab=configuration`);
+    await page
+      .getByRole("button", { name: "Upgrade agent", exact: true })
+      .click();
+    await editor.getByLabel("Approved release").selectOption(document.id);
+    await editor.getByRole("button", { name: "Stage upgrade" }).click();
+    await expect(editor).toBeHidden();
+    const { rows } = await db.pool.query(
+      "SELECT payload FROM agent_commands WHERE server_id=$1 AND type='PREPARE_UPGRADE'",
+      [worker],
+    );
+    expect(rows).toHaveLength(1);
+    expect(cipher("ab".repeat(32)).open(rows[0].payload)).toEqual({
+      type: "PREPARE_UPGRADE",
+      release: { document, signature },
+    });
   });
 
   test("opens the scoped operator console without administrator navigation", async ({

@@ -70,6 +70,7 @@ export function Fields({
   numberFields = [],
   optionalGroups = [],
   optionalFields = [],
+  jsonFileFields = {},
 }: {
   value: Record<string, any>;
   onChange: (next: Record<string, any>) => void;
@@ -78,6 +79,7 @@ export function Fields({
   numberFields?: string[];
   optionalGroups?: string[];
   optionalFields?: string[];
+  jsonFileFields?: Record<string, "single" | "multiple">;
 }) {
   const all = { ...builtIn, ...options };
   return (
@@ -86,6 +88,18 @@ export function Fields({
         const label = fieldLabels[key] ?? fieldLabel(key),
           set = (v: unknown) => onChange({ ...value, [key]: v });
         const choices = all[key];
+        if (jsonFileFields[key])
+          return (
+            <label key={key}>
+              {label}
+              <input
+                type="file"
+                accept=".json,application/json"
+                multiple={jsonFileFields[key] === "multiple"}
+                onChange={(e) => set(Array.from(e.target.files ?? []))}
+              />
+            </label>
+          );
         if (key === "inputs")
           return (
             <fieldset key={key}>

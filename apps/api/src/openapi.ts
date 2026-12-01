@@ -522,10 +522,16 @@ const routes: [method: string, path: string, auth: Auth, summary: string][] = [
   ],
   ["post", "/api/v1/servers/{id}/preload", "session", "Preload approved image"],
   [
+    "get",
+    "/api/v1/servers/{id}/upgrade-releases",
+    "session",
+    "List approved releases newer than the worker's installed sequence",
+  ],
+  [
     "post",
     "/api/v1/servers/{id}/upgrade",
     "session+recent",
-    "Stage a signed agent release",
+    "Stage a signed agent release by catalog ID or signed envelope",
   ],
   ["get", "/api/v1/servers/{id}/metrics", "session", "Utilization history"],
   [

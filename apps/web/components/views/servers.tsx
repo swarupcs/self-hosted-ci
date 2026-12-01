@@ -786,6 +786,30 @@ function ForceSwitch({ op }: { op: any }) {
     </Confirm>
   );
 }
+async function readSignedManifests(files: File[], maximum: 1 | 2) {
+  if (
+    !files.length ||
+    files.length > maximum ||
+    files.some((file) => file.size > 16_384)
+  )
+    throw new Error(
+      maximum === 1
+        ? "Select a signed manifest file up to 16 KB."
+        : "Select one or two signed manifest files up to 16 KB each.",
+    );
+  return Promise.all(
+    files.map(async (file) => {
+      try {
+        return JSON.parse(await file.text()) as unknown;
+      } catch {
+        throw new Error(
+          "Each selected file must contain a signed JSON manifest.",
+        );
+      }
+    }),
+  );
+}
+
 export function WorkerRollout() {
   useSettingTarget("worker-rollout");
   const { data } = useQuery({
@@ -818,33 +842,37 @@ export function WorkerRollout() {
       title="Approve signed worker release"
       label="Approve release"
       primary={promoteApproval}
-      description="Paste a JSON array of signed envelopes and enter worker IDs in rollout order. The first worker is the canary."
+      description="Select one or two signed manifest files and enter worker IDs in rollout order. The first worker is the canary."
       initial={{
-        signedManifests: "",
+        signedManifests: [],
         workers: [],
         drainMinutes: 30,
         concurrency: 1,
         windowStartUtc: "",
         windowEndUtc: "",
       }}
-      submit={({
+      jsonFileFields={{ signedManifests: "multiple" }}
+      fieldLabels={{ signedManifests: "Signed manifest files" }}
+      optionalFields={["windowStartUtc", "windowEndUtc"]}
+      submit={async ({
         signedManifests,
         workers,
         drainMinutes,
         concurrency,
         windowStartUtc,
         windowEndUtc,
-      }) =>
-        request("worker-rollout/approve", "POST", {
-          manifests: JSON.parse(signedManifests),
+      }) => {
+        const manifests = await readSignedManifests(signedManifests, 2);
+        return request("worker-rollout/approve", "POST", {
+          manifests,
           workers,
           drainMinutes,
           concurrency,
           ...(windowStartUtc || windowEndUtc
             ? { window: { start: windowStartUtc, end: windowEndUtc } }
             : {}),
-        })
-      }
+        });
+      }}
     />
   );
   return (
@@ -932,6 +960,7 @@ export function WorkerRollout() {
                   windowStartUtc: "",
                   windowEndUtc: "",
                 }}
+                optionalFields={["windowStartUtc", "windowEndUtc"]}
                 options={{
                   worker: [
                     { value: "", label: "Choose a worker" },
@@ -1717,27 +1746,83 @@ export function ServerDetail({ id }: { id: string }) {
     </>
   );
 }
-function UpgradeAgent({ server }: { server: any }) {
-  const [raw, setRaw] = useState("");
+function UpgradeAgent({ server }: { server: { id: string } }) {
   return (
-    <Confirm
+    <>
+      <CatalogUpgrade workerId={server.id} />
+      <Editor
+        title="Stage a signed manifest file"
+        label="Stage manifest file"
+        description="Use a reviewed signed manifest for a release outside the catalog. The worker must be paused or drained and verifies the manifest with its own trust key."
+        initial={{ signedManifests: [] }}
+        fieldLabels={{ signedManifests: "Signed manifest file" }}
+        jsonFileFields={{ signedManifests: "single" }}
+        submitLabel="Stage upgrade"
+        submit={async ({ signedManifests }) => {
+          const [release] = await readSignedManifests(signedManifests, 1);
+          return request(`servers/${server.id}/upgrade`, "POST", { release });
+        }}
+      />
+    </>
+  );
+}
+
+function CatalogUpgrade({ workerId }: { workerId: string }) {
+  const releases = useQuery({
+    queryKey: ["server-upgrade-releases", workerId],
+    queryFn: () =>
+      request<{
+        enabled: boolean;
+        items: {
+          id: string;
+          version: string;
+          sequence: number;
+          commit?: string;
+        }[];
+      }>(`servers/${workerId}/upgrade-releases`),
+  });
+  if (releases.isPending)
+    return <p className="muted">Checking approved releases…</p>;
+  if (releases.isError)
+    return <Failure error={releases.error} retry={() => releases.refetch()} />;
+  if (!releases.data.enabled)
+    return (
+      <p className="muted">
+        Configure the worker release public key to stage approved releases.
+      </p>
+    );
+  if (!releases.data.items.length)
+    return (
+      <p className="muted">
+        No newer approved release for this worker. Manage approvals in{" "}
+        <Link href="/scheduling?tab=worker-upgrades&setting=worker-rollout">
+          Scheduling
+        </Link>
+        .
+      </p>
+    );
+  return (
+    <Editor
+      title="Stage worker upgrade"
       label="Upgrade agent"
-      detail="Paste a signed release envelope produced by scripts/sign-agent-release.mjs. The worker verifies the signature with its root-owned trust key and the checksum before staging. Requires a drained, paused server and recent authentication."
-      run={async () =>
-        request(`servers/${server.id}/upgrade`, "POST", {
-          release: JSON.parse(raw),
-        })
-      }
-    >
-      <label>
-        Signed release envelope (JSON)
-        <textarea
-          value={raw}
-          onChange={(e) => setRaw(e.target.value)}
-          rows={6}
-        />
-      </label>
-    </Confirm>
+      description="Choose an approved release for this worker. Pause or drain the worker and wait for runner cleanup before staging. The worker verifies the release again."
+      initial={{ releaseId: "" }}
+      fieldLabels={{ releaseId: "Approved release" }}
+      options={{
+        releaseId: [
+          { value: "", label: "Choose a release" },
+          ...releases.data.items.map(({ id, version, sequence, commit }) => ({
+            value: id,
+            label: `${version} · #${sequence}${commit ? " · " + commit.slice(0, 12) : ""}`,
+          })),
+        ],
+      }}
+      submitLabel="Stage upgrade"
+      submit={({ releaseId }) => {
+        if (!releaseId) throw new Error("Choose an approved release.");
+        return request(`servers/${workerId}/upgrade`, "POST", { releaseId });
+      }}
+    />
   );
 }
 export function AuditFor({ target }: { target: string }) {

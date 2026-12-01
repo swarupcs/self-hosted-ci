@@ -585,6 +585,153 @@ describe.skipIf(!url)(
         (await db.pool.query("SELECT * FROM job_reservations")).rowCount,
       ).toBe(0);
     });
+    it("stages only an authorized, compatible, newer signed catalog release", async () => {
+      const directory = await mkdtemp(join(tmpdir(), "worker-catalog-"));
+      const keyPath = join(directory, "public.pem");
+      const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+      const trustedPem = publicKey.export({ type: "spki", format: "pem" });
+      const catalogApp = createApp(db, {
+        ...env,
+        WORKER_RELEASE_PUBLIC_KEY_FILE: keyPath,
+      });
+      const worker = randomUUID();
+      const makeRelease = (
+        architecture: "arm64" | "amd64",
+        sequence: number,
+      ) => {
+        const document = releaseDocument.parse({
+          id: randomUUID(),
+          architecture,
+          version: "0.2.0",
+          sequence,
+          sha256: "a".repeat(64),
+          artifactUrl:
+            "https://github.com/example/ci/releases/download/v2/worker.tar.gz",
+          artifactBytes: 100,
+          build: {
+            architecture,
+            commit: "b".repeat(40),
+            nodeAbi: 137,
+            nodeMajor: 24,
+            glibc: "2.39",
+          },
+        });
+        return {
+          document,
+          signature: sign(
+            null,
+            Buffer.from(JSON.stringify(document)),
+            privateKey,
+          ).toString("base64"),
+        };
+      };
+      const [compatible, older, wrongArchitecture, revoked] = [
+        makeRelease("amd64", 9),
+        makeRelease("amd64", 8),
+        makeRelease("arm64", 10),
+        makeRelease("amd64", 11),
+      ] as const;
+      const releaseKeys = [compatible, older, wrongArchitecture, revoked].map(
+        ({ document }) => "worker-release-catalog:" + document.id,
+      );
+      const revokedKey = "worker-release-revoked:" + revoked.document.id;
+      const path = "/api/v1/servers/" + worker;
+      const stage = (releaseId: string) =>
+        request(catalogApp)
+          .post(path + "/upgrade")
+          .set("Cookie", cookie)
+          .set("Origin", env.WEB_ORIGINS)
+          .set("X-CSRF-Token", csrf)
+          .send({ releaseId });
+      try {
+        await writeFile(keyPath, trustedPem);
+        await db.pool.query(
+          `INSERT INTO servers(id,name,mode,state,configuration,capabilities,agent_state)
+          VALUES($1,'catalog fixture','dedicated','active','{}',$2,$3)`,
+          [
+            worker,
+            { architecture: "amd64" },
+            {
+              upgradeReady: true,
+              scheduling: "paused",
+              installedRelease: { sequence: 8 },
+            },
+          ],
+        );
+        for (const release of [compatible, older, wrongArchitecture, revoked])
+          await db.pool.query(
+            "INSERT INTO scheduler_state(key,value) VALUES($1,$2)",
+            ["worker-release-catalog:" + release.document.id, release],
+          );
+        await db.pool.query(
+          "INSERT INTO scheduler_state(key,value) VALUES($1,'true')",
+          [revokedKey],
+        );
+        expect(
+          (await request(catalogApp).get(path + "/upgrade-releases")).status,
+        ).toBe(401);
+        const listed = await request(catalogApp)
+          .get(path + "/upgrade-releases")
+          .set("Cookie", cookie);
+        expect(listed.status).toBe(200);
+        expect(listed.body).toEqual({
+          enabled: true,
+          items: [
+            {
+              id: compatible.document.id,
+              architecture: "amd64",
+              sequence: 9,
+              version: "0.2.0",
+              commit: "b".repeat(40),
+            },
+          ],
+        });
+        expect((await stage(compatible.document.id)).text).toContain(
+          "before upgrading",
+        );
+        await db.pool.query("UPDATE servers SET state='paused' WHERE id=$1", [
+          worker,
+        ]);
+        expect((await stage(older.document.id)).text).toContain("newer");
+        expect((await stage(wrongArchitecture.document.id)).text).toContain(
+          "architecture",
+        );
+        expect((await stage(revoked.document.id)).text).toContain("revoked");
+        await writeFile(
+          keyPath,
+          generateKeyPairSync("ed25519").publicKey.export({
+            type: "spki",
+            format: "pem",
+          }),
+        );
+        expect((await stage(compatible.document.id)).text).toContain(
+          "current release key",
+        );
+        await writeFile(keyPath, trustedPem);
+        const accepted = await stage(compatible.document.id);
+        expect(accepted.status).toBe(202);
+        expect((await stage(compatible.document.id)).status).toBe(409);
+        const { rows } = await db.pool.query(
+          "SELECT id,payload FROM agent_commands WHERE server_id=$1 AND type='PREPARE_UPGRADE'",
+          [worker],
+        );
+        expect(rows).toHaveLength(1);
+        expect(rows[0].id).toBe(accepted.body.commandId);
+        expect(cipher(key).open(rows[0].payload)).toEqual({
+          type: "PREPARE_UPGRADE",
+          release: compatible,
+        });
+      } finally {
+        await db.pool.query("DELETE FROM agent_commands WHERE server_id=$1", [
+          worker,
+        ]);
+        await db.pool.query("DELETE FROM servers WHERE id=$1", [worker]);
+        await db.pool.query("DELETE FROM scheduler_state WHERE key=ANY($1)", [
+          [...releaseKeys, revokedKey],
+        ]);
+        await rm(directory, { recursive: true, force: true });
+      }
+    });
     it("serves private artifacts only for the drained worker's live command", async () => {
       const directory = await mkdtemp(join(tmpdir(), "worker-artifact-"));
       const files = createApp(db, {

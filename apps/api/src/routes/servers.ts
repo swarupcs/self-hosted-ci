@@ -24,10 +24,22 @@ import {
 } from "../profile-seed.js";
 import { autoscaleWorkerKey } from "../cloud-power.js";
 import { workerEnrollmentCommand } from "../worker-enrollment.js";
+import {
+  resolveCatalogUpgrade,
+  workerReleaseCatalog,
+} from "../worker-rollout.js";
 import { recentAuth } from "./auth.js";
 import { resourcePolicyKey, resourcePolicySchema } from "../resource-policy.js";
 
 const pending = pendingSwitchStates.map((s) => `'${s}'`).join(",");
+const workerUpgradeState = z.object({
+  installedRelease: z
+    .object({ sequence: z.number().int().positive() })
+    .optional(),
+  upgradeReady: z.boolean().optional(),
+  scheduling: z.enum(["enabled", "paused", "draining"]).optional(),
+});
+
 /** Conservative presets; the worker re-validates every limit locally. */
 export function presetConfiguration(mode: "shared" | "dedicated") {
   return mode === "shared"
@@ -767,15 +779,51 @@ export function servers(
     });
     res.sendStatus(204);
   });
+  router.get("/servers/:id/upgrade-releases", async (req, res) => {
+    const id = z.uuid().parse(req.params.id);
+    const t = schema.servers;
+    const [worker] = await db.orm
+      .select({ capabilities: t.capabilities, agentState: t.agentState })
+      .from(t)
+      .where(eq(t.id, id));
+    if (!worker) throw notFound("Unknown server");
+    const architecture = worker.capabilities.architecture;
+    const installed = workerUpgradeState.safeParse(worker.agentState).data
+      ?.installedRelease;
+    res.json({
+      enabled: !!env.WORKER_RELEASE_PUBLIC_KEY_FILE,
+      items:
+        env.WORKER_RELEASE_PUBLIC_KEY_FILE &&
+        (architecture === "amd64" || architecture === "arm64")
+          ? await workerReleaseCatalog(db, architecture, installed?.sequence)
+          : [],
+    });
+  });
   router.post("/servers/:id/upgrade", recent, async (req, res) => {
     const id = z.uuid().parse(req.params.id),
-      input = z.strictObject({ release: releaseEnvelope }).parse(req.body);
+      input = z
+        .union([
+          z.strictObject({ release: releaseEnvelope }),
+          z.strictObject({ releaseId: z.uuid() }),
+        ])
+        .parse(req.body);
     const commandId = await transaction(db, async (c, tx) => {
+      // Catalog resolution takes the rollout lock before the server row, as the scheduler does.
+      const fromCatalog = "releaseId" in input;
+      const release = fromCatalog
+        ? await resolveCatalogUpgrade(
+            c,
+            env.WORKER_RELEASE_PUBLIC_KEY_FILE,
+            id,
+            input.releaseId,
+          )
+        : input.release;
       const [s] = await tx
         .select({
           state: schema.servers.state,
           generation: schema.servers.generation,
           capabilities: schema.servers.capabilities,
+          agentState: schema.servers.agentState,
         })
         .from(schema.servers)
         .where(eq(schema.servers.id, id))
@@ -792,16 +840,40 @@ export function servers(
         .limit(1);
       if (reservations.length)
         throw conflict("Wait for confirmed runner cleanup before upgrading");
-      if (s.capabilities.architecture !== input.release.document.architecture)
+      if (s.capabilities.architecture !== release.document.architecture)
         throw conflict("Release architecture does not match the server");
+      if (fromCatalog) {
+        const state = workerUpgradeState.safeParse(s.agentState).data;
+        if (
+          !state?.upgradeReady ||
+          (state.scheduling !== "paused" && state.scheduling !== "draining")
+        )
+          throw conflict(
+            "Wait for the worker to report upgrade readiness and paused or draining scheduling",
+          );
+        if (
+          release.document.sequence <= (state.installedRelease?.sequence ?? 0)
+        )
+          throw conflict(
+            "Choose a release newer than the worker's installed sequence",
+          );
+      }
+      const liveUpgrade = await c.query(
+        `SELECT 1 FROM agent_commands WHERE server_id=$1 AND generation=$2
+         AND type='PREPARE_UPGRADE' AND expires_at>now()
+         AND state IN ('pending','delivered','completed') LIMIT 1`,
+        [id, s.generation],
+      );
+      if (liveUpgrade.rowCount)
+        throw conflict("This worker already has a live upgrade command");
       // The worker verifies the signature against its root-owned trust key before staging.
       const command = await enqueue(c, crypt, id, s.generation, {
         type: "PREPARE_UPGRADE",
-        release: input.release,
+        release,
       });
       await audit(c, res.locals.session.userId, "agent.upgrade.requested", id, {
-        version: input.release.document.version,
-        release: input.release.document.id,
+        version: release.document.version,
+        release: release.document.id,
       });
       return command;
     });
