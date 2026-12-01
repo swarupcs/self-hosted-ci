@@ -1,6 +1,28 @@
 import { it, expect } from "vitest";
 import { inspectWorkflow } from "../../apps/api/src/inventory.js";
 import { stackEvidence } from "../../apps/api/src/repository-stack.js";
+import { inspectActionManifest } from "../../apps/api/src/action-manifest.js";
+
+it("reports Docker actions and extracts only the references of composite steps", () => {
+  expect(
+    inspectActionManifest("runs: {using: docker, image: Dockerfile}"),
+  ).toEqual({
+    runtime: "docker",
+    references: [],
+  });
+  expect(
+    inspectActionManifest(`runs:
+  using: composite
+  steps:
+    - uses: ./.github/actions/child
+    - run: example`),
+  ).toEqual({
+    runtime: "composite",
+    references: ["./.github/actions/child"],
+  });
+  expect(() => inspectActionManifest("runs: {using: composite}")).toThrow();
+  expect(() => inspectActionManifest("runs: {using: unknown}")).toThrow();
+});
 it("distinguishes portable labels from unsupported containers and hosted jobs", () => {
   const inventory = inspectWorkflow(`jobs:
   native:
