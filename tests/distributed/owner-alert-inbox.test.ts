@@ -62,7 +62,9 @@ it.skipIf(!url)(
           [run, conclusion],
         );
 
+      const details = inbox + "/10%3A20%3A1";
       await app.get("/api/v1/" + inbox).expect(401);
+      await app.get("/api/v1/" + details + "/handoff.md").expect(401);
       await get(inbox + "?status=bad").expect(400);
       await db.pool
         .query(`INSERT INTO repositories(id,name,eligible,metadata,policy) VALUES
@@ -102,6 +104,22 @@ it.skipIf(!url)(
         },
       ]);
       expect(initial.body.total).toBe(1);
+      expect((await get(inbox + "?minimumAge=1h").expect(200)).body.total).toBe(
+        0,
+      );
+      await get(inbox + "?minimumAge=2h").expect(400);
+      await db.pool.query(`UPDATE scheduler_state
+        SET value=jsonb_set(value,'{first,finished}',to_jsonb(now()-interval '2 hours'))
+        WHERE key='ci-owner-alert:group:10:7:main'`);
+      expect(
+        (await get(inbox + "?repository=10&minimumAge=1h").expect(200)).body
+          .total,
+      ).toBe(1);
+      expect(
+        (await get(inbox + "?minimumAge=24h").expect(200)).body.total,
+      ).toBe(0);
+      await get(inbox + "/11%3A20%3A1/activity").expect(404);
+
       expect(initial.text).not.toContain(hook.url);
       expect(initial.text).not.toContain(hook.secret);
       expect((await get(inbox + "?repository=12").expect(200)).body.total).toBe(
@@ -133,7 +151,7 @@ it.skipIf(!url)(
       expect(
         (await get(inbox + "?status=unacknowledged").expect(200)).body.total,
       ).toBe(1);
-      await edit("put").send({ note: "Investigating" }).expect(204);
+      await edit("put").send({ note: "Investigating <svg>" }).expect(204);
       const changes = await db.pool.query(
         "SELECT action FROM audit_logs WHERE target='10:20:1' ORDER BY id",
       );
@@ -155,7 +173,7 @@ it.skipIf(!url)(
       expect((await get().expect(200)).body.items).toMatchObject([
         {
           count: 2,
-          acknowledgement: { note: "Investigating" },
+          acknowledgement: { note: "Investigating <svg>" },
           deliveries: [
             { state: "retrying", failures: 1, retryAt: expect.any(String) },
           ],
@@ -182,7 +200,7 @@ it.skipIf(!url)(
         {
           id: "10:20:1",
           open: false,
-          acknowledgement: { note: "Investigating" },
+          acknowledgement: { note: "Investigating <svg>" },
           deliveries: [
             {
               state: "delivered",
@@ -193,6 +211,67 @@ it.skipIf(!url)(
           ],
         },
       ]);
+
+      const active = await get(details + "/activity").expect(200);
+      expect(active.body.activity).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            title: "First failure recorded",
+            runId: "20",
+            at: expect.any(String),
+          }),
+          expect.objectContaining({
+            title: "Alert acknowledged",
+            at: expect.any(String),
+          }),
+          expect.objectContaining({
+            title: "Acknowledgement removed",
+            at: expect.any(String),
+          }),
+          expect.objectContaining({
+            title: "Failure notification had 1 failed attempt",
+            at: expect.any(String),
+          }),
+          expect.objectContaining({
+            title: "Failure notification delivered",
+            at: expect.any(String),
+          }),
+          expect.objectContaining({
+            title: "Recovery notification had 5 failed attempts",
+            at: null,
+          }),
+          expect.objectContaining({
+            title: "Incident recovered",
+            at: expect.any(String),
+            runId: "22",
+          }),
+        ]),
+      );
+      expect(
+        (await get(inbox + "?status=all&minimumAge=1h").expect(200)).body.total,
+      ).toBe(0);
+      const handoff = await get(details + "/handoff.md").expect(200);
+      expect(handoff.headers["content-disposition"]).toContain(
+        "ci-owner-alert-10-20-1.md",
+      );
+      expect(handoff.headers["cache-control"]).toBe("private, no-store");
+      expect(handoff.text).toContain("Investigating &#60;svg&#62;");
+      expect(handoff.text).toContain("Incident recovered · Run #22");
+      expect(handoff.text).not.toContain(hook.secret);
+
+      // Recovery remains known after a later success and delivery retention.
+      await insertRun(23, "success");
+      await collectOwnerAlerts(db, env);
+      await db.pool.query(
+        "DELETE FROM scheduler_state WHERE key LIKE '%:ci.failure.recovered'",
+      );
+      const later = await get(details + "/activity").expect(200);
+      expect(later.body.latestRun).toBe("23");
+      expect(later.body.activity).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ title: "Incident recovered", runId: "22" }),
+        ]),
+      );
 
       await db.pool.query(
         "UPDATE scheduler_state SET updated_at=now()-interval '91 days' WHERE key='ci-owner-alert:ack:10:20:1'",
@@ -205,13 +284,14 @@ it.skipIf(!url)(
           )
         ).rowCount,
       ).toBe(1);
-      await insertRun(23, "failure");
+      await insertRun(24, "failure");
       await collectOwnerAlerts(db, env);
       const reopened = (await get().expect(200)).body.items;
       expect(reopened).toMatchObject([
-        { id: "10:23:1", acknowledgement: null, open: true, count: 1 },
+        { id: "10:24:1", acknowledgement: null, open: true, count: 1 },
       ]);
       await edit("put").send({}).expect(404);
+      await get(details + "/handoff.md").expect(404);
       await maintain(db);
       expect(
         (
@@ -224,7 +304,7 @@ it.skipIf(!url)(
         "UPDATE repositories SET metadata='{\"private\":false}' WHERE id=10",
       );
       expect((await get(inbox + "?status=all").expect(200)).body.total).toBe(0);
-      await edit("put", ackPath.replace("20", "23")).send({}).expect(404);
+      await edit("put", ackPath.replace("20", "24")).send({}).expect(404);
     } finally {
       await db.pool.end();
       await root.pool.query(`DROP SCHEMA IF EXISTS ${space} CASCADE`);

@@ -1056,7 +1056,7 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
       name: "Owner build",
       branch: "main",
       attempt: 1,
-      finished: new Date().toISOString(),
+      finished: new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString(),
       conclusion: "failure",
     };
     const recovered = {
@@ -1109,6 +1109,12 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
     await page
       .getByLabel("Filter by repository", { exact: true })
       .selectOption(repo);
+    const age = page.getByLabel("Filter by open duration");
+    await age.selectOption("24h");
+    await expect(
+      page.getByText("No alerts match these filters."),
+    ).toBeVisible();
+    await age.selectOption("1h");
     await expect(page.getByText("alert-fixture · Owner build")).toBeVisible();
     await page.getByText("Webhook delivery", { exact: true }).click();
     await expect(page.getByText("retrying", { exact: true })).toBeVisible();
@@ -1131,6 +1137,19 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
       .fill("Looking into the runtime failure.");
     await editor.getByRole("button", { name: "Acknowledge alert" }).click();
     await expect(editor).toBeHidden();
+    await page.getByText("Incident activity", { exact: true }).click();
+    await expect(
+      page.getByText("First failure recorded", { exact: false }),
+    ).toBeVisible();
+    await expect(
+      page.getByText("Acknowledgement removed", { exact: false }),
+    ).toBeVisible();
+    const handoff = page.waitForEvent("download");
+    await page.getByRole("button", { name: "Download handoff" }).click();
+    expect((await handoff).suggestedFilename()).toBe(
+      "ci-owner-alert-897-8970-1.md",
+    );
+
     await page
       .getByLabel("Filter by alert status", { exact: true })
       .selectOption("acknowledged");

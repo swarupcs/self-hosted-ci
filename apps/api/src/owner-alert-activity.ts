@@ -47,7 +47,7 @@ export function ownerAlertActivity(row: AlertEvidence, team: string) {
       runId: recovery?.id,
     });
   }
-  for (const entry of row.audit.slice(0, 100)) {
+  for (const entry of row.audit.slice(0, 100).reverse()) {
     activity.push({
       at: iso(entry.at),
       title:
