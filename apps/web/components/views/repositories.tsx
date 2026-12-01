@@ -831,6 +831,56 @@ function Onboarding({ id }: { id: string }) {
           </ul>
         </>
       )}
+      {!!d.actionReport && (
+        <details>
+          <summary>Action compatibility</summary>
+          {d.actionReport.commit && (
+            <p className="muted">
+              Reviewed commit{" "}
+              <code title={d.actionReport.commit}>
+                {d.actionReport.commit.slice(0, 12)}
+              </code>
+            </p>
+          )}
+          {!d.actionReport.complete && (
+            <p>Review remaining or inaccessible action references manually.</p>
+          )}
+          <ul className="list">
+            {d.actionReport.findings.map(
+              (finding: {
+                workflow: string;
+                job: string;
+                reference: string;
+                status:
+                  "docker" | "manual-review" | "unavailable" | "inspected";
+                runtime?: string;
+              }) => {
+                const label = {
+                  docker: "Docker required",
+                  "manual-review": "Review required",
+                  unavailable: "Manifest unavailable",
+                  inspected: "Manifest inspected",
+                }[finding.status];
+                return (
+                  <li
+                    key={JSON.stringify([
+                      finding.workflow,
+                      finding.job,
+                      finding.reference,
+                    ])}
+                  >
+                    <Badge value={label} /> <code>{finding.reference}</code>
+                    <div className="muted">
+                      {finding.workflow} · {finding.job}
+                      {finding.runtime ? " · " + finding.runtime : ""}
+                    </div>
+                  </li>
+                );
+              },
+            )}
+          </ul>
+        </details>
+      )}
       {!!d.dependencyReport?.dependencies.length && (
         <details>
           <summary>Reusable workflow dependencies</summary>

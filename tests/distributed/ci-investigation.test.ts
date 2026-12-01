@@ -22,8 +22,55 @@ it.skipIf(!url)(
       COMMAND_ENCRYPTION_KEY: "ab".repeat(32),
       WEB_ORIGINS: origin,
     });
+    const commit = "a".repeat(40);
+    const workflow = ".github/workflows/ci.yml";
+    const files: Record<string, string> = {
+      [workflow]: `on: push
+jobs:
+  nested:
+    runs-on: [self-hosted, linux, personal-ci, node]
+    steps:
+      - uses: ./actions/composite
+  plain:
+    runs-on: [self-hosted, linux, personal-ci, node]
+    steps:
+      - run: pnpm test`,
+      "actions/composite/action.yml":
+        "runs: {using: composite, steps: [{uses: ./actions/docker}]}",
+      "actions/docker/action.yml": "runs: {using: docker, image: Dockerfile}",
+    };
+    const refs: string[] = [];
     const sync = {
-      github: { c: { instance: { name: "personal-ci" } } },
+      github: {
+        c: { instance: { name: "personal-ci" }, github: { owner: "example" } },
+        api: {
+          rest: {
+            repos: {
+              getBranch: async () => ({ data: { commit: { sha: commit } } }),
+              getContent: async ({
+                path,
+                ref,
+              }: {
+                path: string;
+                ref: string;
+              }) => {
+                if (path === "") return { data: [] };
+                refs.push(ref);
+                const file = files[path]!;
+                return {
+                  data: {
+                    sha: "b".repeat(40),
+                    type: "file",
+                    size: Buffer.byteLength(file),
+                    encoding: "base64",
+                    content: Buffer.from(file).toString("base64"),
+                  },
+                };
+              },
+            },
+          },
+        },
+      },
     } as unknown as GitHubSync;
     try {
       await root.pool.query(`CREATE SCHEMA ${space}`);
@@ -277,6 +324,38 @@ it.skipIf(!url)(
       await get("incidents/35/report.md").expect(404);
       await get("runs/20/comparison/options").expect(404);
       await write("delete", "saved-runs/20").expect(204);
+      await db.pool.query(
+        "INSERT INTO repositories(id,name,eligible,metadata,policy) VALUES(13,'actions-fixture',true,$1,$2)",
+        [
+          { private: true, visibility: "private", default_branch: "main" },
+          policy,
+        ],
+      );
+      await db.pool.query(
+        "INSERT INTO workflows(id,repo_id,name,path,state) VALUES(701,13,'CI',$1,'active')",
+        [workflow],
+      );
+      const onboarding = await get("repositories/13/onboarding").expect(200);
+      expect(refs).toEqual([commit, commit, commit]);
+      expect(onboarding.body.actionReport).toMatchObject({
+        commit,
+        complete: true,
+        findings: expect.arrayContaining([
+          expect.objectContaining({
+            job: "nested",
+            status: "docker",
+            workflow,
+          }),
+        ]),
+      });
+      expect(onboarding.body.workflows[0].jobs).toMatchObject([
+        {
+          name: "nested",
+          supportedRoute: false,
+          reasons: ["Docker actions are unsupported"],
+        },
+        { name: "plain", supportedRoute: true },
+      ]);
     } finally {
       await db.pool.end();
       await root.pool.query(`DROP SCHEMA IF EXISTS ${space} CASCADE`);

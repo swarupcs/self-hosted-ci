@@ -13,6 +13,20 @@ and every workflow requesting matching runner labels before enabling and
 trusting a repository. An approved runner profile must match the selected
 workflow labels, architecture and repository policy.
 
+## Review action compatibility
+
+In **Onboarding → Action compatibility**, inspect manifests from the
+reviewed default-branch commit. The report follows local composite action
+references, checks same-repository actions pinned to a full commit SHA,
+and records each job that depends on a Docker action. Docker findings
+remove that job's self-hosted readiness and migration suggestion from the
+onboarding report.
+
+Review external actions, incomplete results, and any workflow that
+checks out action code from another repository, commit or directory.
+Manifest inspection is static and bounded. It does not execute action
+code, verify shell behavior or replace reusable workflow review.
+
 ## Switch or repair routing
 
 1. Open **Repositories → repository → Runner routing**. Workflow details
