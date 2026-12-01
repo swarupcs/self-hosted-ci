@@ -470,6 +470,12 @@ const routes: [method: string, path: string, auth: Auth, summary: string][] = [
     "Read cursor-based step output and JUnit history for a run attempt",
   ],
   ["get", "/api/v1/jobs", "session", "Paginated jobs with waiting reasons"],
+  [
+    "get",
+    "/api/v1/jobs/{id}/observations",
+    "session",
+    "Read cursor-based private step output for the exact GitHub job attempt",
+  ],
   ["post", "/api/v1/jobs/{id}/rerun", "session", "Rerun one job"],
   [
     "post",

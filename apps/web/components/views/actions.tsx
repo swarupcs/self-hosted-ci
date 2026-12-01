@@ -604,6 +604,15 @@ export function JobDetail({ id }: { id: string }) {
           </ol>
         </section>
       )}
+      {m.execution_visibility === "private" && m.check_run_id && (
+        <CiObservations
+          key={`observations:${id}:${j.attempt}`}
+          id={id}
+          attempt={j.attempt}
+          active={j.status === "in_progress"}
+          scope="job"
+        />
+      )}
       {j.status === "completed" && m.execution_visibility !== "public" && (
         <JobLogPreview
           key={`${id}:${j.attempt}`}

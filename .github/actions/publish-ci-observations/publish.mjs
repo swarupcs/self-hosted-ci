@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { open, realpath } from "node:fs/promises";
 import { isAbsolute, relative, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
+import { setTimeout } from "node:timers/promises";
 
 const env = process.env;
 const api = new URL(env.OBSERVATION_API);
@@ -19,6 +20,9 @@ const endpoint = api.origin + "/api/v1/ci/observations";
 const source = env.OBSERVATION_SOURCE || env.GITHUB_JOB;
 if (!/^[a-zA-Z0-9_.-]{1,64}$/.test(source ?? ""))
   throw new Error("Invalid observation source name");
+const logScope = env.OBSERVATION_LOG_SCOPE || "run";
+if (logScope !== "job" && logScope !== "run")
+  throw new Error("Use run or job for the observation log scope");
 const prefix = randomUUID();
 let token,
   tokenAt = 0,
@@ -52,19 +56,31 @@ async function identity() {
 }
 async function publish(data) {
   if (limited && data.kind === "log") return;
+  const jobScoped = data.kind === "log" && logScope === "job";
+  const body = JSON.stringify({
+    ...data,
+    ...(jobScoped ? { scope: "job" } : {}),
+    source,
+    key: `${prefix}-${++seq}`,
+  });
   try {
-    const response = await fetch(endpoint, {
-      method: "POST",
-      redirect: "error",
-      signal: AbortSignal.timeout(8000),
-      headers: {
-        Authorization: "Bearer " + (await identity()),
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ ...data, source, key: `${prefix}-${++seq}` }),
-    });
-    if (response.status === 429 && data.kind === "log") limited = true;
-    if (!response.ok) throw new Error("ineligible or unavailable");
+    for (const delay of jobScoped ? [0, 2000, 4000, 8000] : [0]) {
+      if (delay) await setTimeout(delay);
+      const response = await fetch(endpoint, {
+        method: "POST",
+        redirect: "error",
+        signal: AbortSignal.timeout(8000),
+        headers: {
+          Authorization: "Bearer " + (await identity()),
+          "Content-Type": "application/json",
+        },
+        body,
+      });
+      if (response.ok) return;
+      if (response.status === 429 && data.kind === "log") limited = true;
+      if (!jobScoped || response.status !== 409) break;
+    }
+    throw new Error("ineligible or unavailable");
   } catch {
     if (!reported)
       console.warn(
@@ -85,8 +101,10 @@ function addLine(line) {
       .replaceAll("%0A", "\n")
       .replaceAll("%0D", "\r")
       .replaceAll("%25", "%");
-    if (masks.size >= 64) capture = false;
-    if (capture && mask) masks.add(mask);
+    for (const value of mask.split(/\r\n|\r|\n/).filter(Boolean)) {
+      if (!masks.has(value) && masks.size >= 64) capture = false;
+      if (capture) masks.add(value);
+    }
     return;
   }
   if (!capture) return;
@@ -123,10 +141,9 @@ function lineReader() {
 }
 const limit = 256_000;
 function addOutput(data) {
-  if (total >= limit) return;
-  const cropped = data.slice(0, Math.min(limit - total, 8000 - pending.length));
-  pending += cropped;
-  total += cropped.length;
+  if (data.length > Math.min(limit - total, 8000 - pending.length)) return;
+  pending += data;
+  total += data.length;
 }
 function flush() {
   if (sending || !pending) return;

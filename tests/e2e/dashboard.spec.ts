@@ -737,7 +737,8 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
     page,
   }) => {
     await db.pool.query(
-      "INSERT INTO repositories(id,name,eligible,policy,metadata) VALUES(9,'diagnosis-app',true,'{}','{}')",
+      "INSERT INTO repositories(id,name,eligible,policy,metadata) VALUES(9,'diagnosis-app',true,$1,'{}')",
+      [{ trusted: true, enabled: true, branches: ["main"], events: ["push"] }],
     );
     await db.pool.query(
       "INSERT INTO workflow_runs(id,repo_id,attempt,status,branch,event,head_repo_id,metadata) VALUES(90,9,1,'completed','main','push',9,'{}')",
@@ -747,6 +748,8 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
       [
         JSON.stringify({
           name: "typecheck",
+          check_run_id: "910",
+          execution_visibility: "private",
           steps: [
             {
               number: 1,
@@ -757,6 +760,10 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
           ],
         }),
       ],
+    );
+    await db.pool.query(
+      "INSERT INTO ci_observations(run_id,attempt,kind,source,key,payload) VALUES(90,1,'log','typecheck','91:output',$1)",
+      [{ job_id: "91", check_run_id: "910", text: "Selected job output" }],
     );
     await page.route("**/api/v1/jobs/91/log-preview", async (route) => {
       const headers = {
@@ -791,6 +798,10 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
       name: "Workflow step progress",
     });
     await expect(progress.getByText("Check TypeScript")).toBeVisible();
+    await page.getByText("Streamed job output", { exact: true }).click();
+    await expect(
+      page.getByText("[typecheck] Selected job output"),
+    ).toBeVisible();
     const diagnosis = page.getByRole("region", { name: "Job diagnosis" });
     await expect(
       diagnosis.getByRole("heading", { name: "Failure cause unknown" }),

@@ -13,6 +13,9 @@ inputs:
   source:
     description: Stable source name for a step or matrix shard
     required: false
+  log-scope:
+    description: Show streamed output in the run view or bind it to this GitHub job
+    default: run
 runs:
   using: composite
   steps:
@@ -23,4 +26,5 @@ runs:
         OBSERVATION_SCRIPT: ${{ inputs.script }}
         OBSERVATION_JUNIT: ${{ inputs.junit }}
         OBSERVATION_SOURCE: ${{ inputs.source }}
+        OBSERVATION_LOG_SCOPE: ${{ inputs.log-scope }}
       run: node "$GITHUB_ACTION_PATH/publish.mjs"

@@ -19,11 +19,27 @@ steps:
     with:
       api: https://ci.api.swarupdas.dev
       source: unit-tests
+      log-scope: job
       script: pnpm test --reporter=junit --outputFile=reports/junit.xml
       junit: reports/junit.xml
 ```
 
 Use the actual test runner’s JUnit options. Supply `junit` without `script` to publish a report from an earlier step. For matrix jobs, choose distinct stable source values for each shard. The action preserves the test command exit status. Streamed output is sampled and bounded. Wrap commands whose output is appropriate for the CI dashboard. The API sanitizes common secret formats, although arbitrary secret strings printed by a command cannot be reliably identified.
+
+Set `log-scope: job` to see the excerpt under **Streamed job output**
+on the job detail page. The API binds the GitHub-signed check-run ID to
+the exact repository, run, current attempt, and private job. The job view
+requires the administrator session and current repository access. The
+publisher retries briefly while GitHub job inventory catches up. Deploy
+the API and dashboard before pinning the updated observation action. The
+default `log-scope: run` keeps excerpts in the run view, and JUnit reports
+always remain in the run view. Use a separate source for each JUnit shard.
+
+Use this action with reviewed commands and register any explicit masks
+inside the command before emitting output. It masks registered values
+within the wrapped command and drops oversized or truncated lines. The
+dashboard receives a bounded excerpt from selected steps. GitHub applies
+its own masking to the complete job log.
 
 JUnit accepts at most 350 KB of XML and 2,500 unique tests per report. The parser rejects external declarations and stores names, statuses and durations. Test output and XML failure bodies are discarded. The dashboard flags a failed test as suspected flaky when a distinct attempt of the same commit and source recorded that test as passing. A single failed observation is insufficient. Logs expire after seven days and reports after 90 days.
 
