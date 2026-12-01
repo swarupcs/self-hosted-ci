@@ -115,7 +115,26 @@ export const envSchema = z.object({
     .string()
     .regex(/^\d{1,18}(,\d{1,18})*$/)
     .optional(),
+  RELEASE_REGISTRY_REPOS: z
+    .string()
+    .regex(/^\d{1,18}(,\d{1,18})*$/)
+    .optional(),
+  RELEASE_REGISTRY_ORIGIN: optionalUrl,
+  RELEASE_REGISTRY_NAMESPACE: z
+    .string()
+    .max(120)
+    .regex(/^[a-z0-9]+(?:[._-][a-z0-9]+)*(?:\/[a-z0-9]+(?:[._-][a-z0-9]+)*)*$/)
+    .optional(),
+  RELEASE_REGISTRY_AUTHORIZATION: z
+    .string()
+    .max(4096)
+    .regex(/^(?:Basic|Bearer) [A-Za-z0-9._~+/=-]+$/)
+    .optional(),
   RELEASE_PUBLISH_REPOS: z
+    .string()
+    .regex(/^\d{1,18}(,\d{1,18})*$/)
+    .optional(),
+  RELEASE_FINALIZE_REPOS: z
     .string()
     .regex(/^\d{1,18}(,\d{1,18})*$/)
     .optional(),

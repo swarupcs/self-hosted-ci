@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import { useState } from "react";
 import { api, request } from "../../lib/api";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { toast } from "sonner";
@@ -374,6 +375,8 @@ export function Incidents() {
 
 type ReleaseVerificationData = {
   publisherEnabled?: boolean;
+  finalizeEnabled?: boolean;
+  registryEnabled?: boolean;
   configured: boolean;
   attempt: number;
   candidate: boolean;
@@ -383,6 +386,7 @@ type ReleaseVerificationData = {
     digest: string | null;
     expired: boolean;
     statement: string | null;
+    registryReference?: string;
     proof: {
       keyId: string;
       usable: boolean;
@@ -391,6 +395,106 @@ type ReleaseVerificationData = {
     } | null;
   }[];
 };
+
+type ReleaseReview = {
+  releaseId: number;
+  tag: string;
+  source: string;
+  name: string;
+  notes: string;
+  prerelease: boolean;
+  fingerprint: string;
+  assets: { id: number; name: string; digest: string }[];
+};
+
+function FinalizeRelease({ path, attempt }: { path: string; attempt: number }) {
+  const [review, setReview] = useState<ReleaseReview>();
+  const [published, setPublished] = useState<string>();
+  return (
+    <section className="panel">
+      <h4>Publish GitHub release</h4>
+      <Editor
+        title="Review draft release"
+        label="Review draft release"
+        submitLabel="Load release for review"
+        description="Enter the numeric ID of an existing GitHub draft release pinned to this workflow’s commit."
+        initial={{ releaseId: "" }}
+        submit={async ({ releaseId }) => {
+          if (!/^[1-9]\d*$/.test(String(releaseId)))
+            throw new Error("Enter a numeric release ID.");
+          setReview(
+            await request<ReleaseReview>(path + "/finalize/preview", "POST", {
+              releaseId: Number(releaseId),
+              attempt,
+            }),
+          );
+          setPublished(undefined);
+        }}
+      />
+      {published && <p role="status">Published {published} on GitHub.</p>}
+      {review && (
+        <div>
+          <h5>
+            {review.name || review.tag} · {review.tag}
+          </h5>
+          <p>
+            {review.prerelease ? "Pre-release" : "Release"} ·{" "}
+            <code>{review.source}</code>
+          </p>
+          {review.notes && (
+            <details>
+              <summary>Release notes</summary>
+              <pre>{review.notes}</pre>
+            </details>
+          )}
+          <ul className="list">
+            {review.assets.map((asset) => (
+              <li key={asset.id}>
+                {asset.name} <code>{asset.digest}</code>
+              </li>
+            ))}
+          </ul>
+          <Confirm
+            label="Publish reviewed release"
+            danger
+            confirmText={review.tag}
+            detail="This publishes the release on GitHub with the reviewed assets and may notify subscribers."
+            run={async () => {
+              const result = await request<{ tag: string }>(
+                path + "/finalize",
+                "POST",
+                {
+                  attempt,
+                  releaseId: review.releaseId,
+                  confirmation: review.tag,
+                  fingerprint: review.fingerprint,
+                },
+              );
+              setPublished(result.tag);
+              setReview(undefined);
+            }}
+          />
+        </div>
+      )}
+    </section>
+  );
+}
+
+function PublishRegistryArtifact({
+  path,
+  attempt,
+}: {
+  path: string;
+  attempt: number;
+}) {
+  return (
+    <Confirm
+      label="Publish to OCI registry"
+      detail="Publish this verified archive by digest to the configured private registry."
+      run={() => request(path, "POST", { attempt })}
+    />
+  );
+}
 
 export function ReleaseVerification({ id }: { id: string }) {
   const path = `runs/${id}/release-verification`;
@@ -449,6 +553,11 @@ export function ReleaseVerification({ id }: { id: string }) {
                 <code>{artifact.digest}</code>
               </p>
             )}
+            {artifact.registryReference && (
+              <p>
+                OCI artifact <code>{artifact.registryReference}</code>
+              </p>
+            )}
             {artifact.proof && (
               <p className="muted">
                 Verified {new Date(artifact.proof.verifiedAt).toLocaleString()}{" "}
@@ -478,6 +587,15 @@ export function ReleaseVerification({ id }: { id: string }) {
                     })
                   }
                 />
+                {data.registryEnabled &&
+                  artifact.proof?.usable &&
+                  artifact.proof.promotedAt && (
+                    <PublishRegistryArtifact
+                      key={data.attempt}
+                      path={`${path}/${artifact.id}/publish-registry`}
+                      attempt={data.attempt}
+                    />
+                  )}
                 {data.publisherEnabled &&
                   artifact.proof?.usable &&
                   artifact.proof.promotedAt && (
@@ -517,6 +635,13 @@ export function ReleaseVerification({ id }: { id: string }) {
           </li>
         ))}
       </ul>
+      {data.finalizeEnabled && data.configured && data.candidate && (
+        <FinalizeRelease
+          key={data.attempt}
+          path={path}
+          attempt={data.attempt}
+        />
+      )}
     </section>
   );
 }

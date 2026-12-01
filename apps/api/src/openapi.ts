@@ -214,6 +214,24 @@ const routes: [method: string, path: string, auth: Auth, summary: string][] = [
   ],
   [
     "post",
+    "/api/v1/runs/{id}/release-verification/{artifact}/publish-registry",
+    "session+recent",
+    "Publish a promoted archive to the configured OCI registry by digest",
+  ],
+  [
+    "post",
+    "/api/v1/runs/{id}/release-verification/finalize/preview",
+    "session+recent",
+    "Review every asset and the pinned GitHub release metadata",
+  ],
+  [
+    "post",
+    "/api/v1/runs/{id}/release-verification/finalize",
+    "session+recent",
+    "Publish a GitHub draft release after reviewing its exact contents",
+  ],
+  [
+    "post",
     "/api/v1/auth/reauthenticate",
     "session",
     "Confirm password for sensitive operations",

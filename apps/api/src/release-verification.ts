@@ -14,6 +14,7 @@ import { signedLocation } from "./actions.js";
 import { audit } from "./queue.js";
 import { privateAdmission } from "./repository-policy.js";
 import { githubChecksum } from "./provenance.js";
+import { publishRegistryArchive, registryConfig } from "./release-registry.js";
 import { conflict, HttpError, notFound } from "./errors.js";
 import type { GitHubSync } from "./github.js";
 import type { Environment } from "./config.js";
@@ -299,6 +300,180 @@ async function verifiedReleaseBytes(
   }
 }
 
+const releaseIdInput = z.number().int().positive();
+const releaseDestination = z.strictObject({
+  releaseId: releaseIdInput,
+  attempt: positiveAttempt,
+});
+const versionTag = /^v[0-9][A-Za-z0-9._-]{0,62}$/;
+
+const releaseUploadName = (run: Run, artifact: string) =>
+  `ci-run-${run.id}-attempt-${run.attempt}-artifact-${artifact}.zip`;
+const uploadedProofKey = (run: Run, artifact: string, releaseId: number) =>
+  `release-published:${run.id}:${run.attempt}:${artifact}:${releaseId}`;
+const registryRecordKey = (run: Run, artifact: string) =>
+  `release-registry:${run.id}:${run.attempt}:${artifact}`;
+const finalizationKey = (repoId: string, releaseId: number) =>
+  `release-finalization:${repoId}:${releaseId}`;
+const allowed = (allowlist: string | undefined, repoId: string) =>
+  allowlist?.split(",").includes(repoId) === true;
+const canFinalize = (env: Environment, repoId: string) =>
+  allowed(env.RELEASE_PUBLISH_REPOS, repoId) &&
+  allowed(env.RELEASE_FINALIZE_REPOS, repoId);
+
+async function lockRelease(client: PoolClient, key: string) {
+  const lock = (
+    await client.query<{ locked: boolean }>(
+      "SELECT pg_try_advisory_lock(hashtextextended($1,0)) AS locked",
+      [key],
+    )
+  ).rows[0]?.locked;
+  if (!lock)
+    throw conflict("Another operation is in progress for this release");
+}
+
+async function unlockRelease(client: PoolClient, key: string) {
+  try {
+    await client.query("SELECT pg_advisory_unlock(hashtextextended($1,0))", [
+      key,
+    ]);
+    client.release();
+  } catch {
+    client.release(true);
+  }
+}
+
+async function releaseTarget(
+  sync: GitHubSync,
+  run: Run,
+  releaseId: number,
+  permission: "read" | "write",
+) {
+  if (!run.candidate || !sha.test(run.source))
+    throw conflict("The verified release candidate is no longer eligible");
+  const authorization = await sync.github.repositoryAuthorization?.(
+    Number(run.repoId),
+    { contents: permission },
+  );
+  const target = {
+    owner: sync.github.c.github.owner,
+    repo: run.repo,
+    ...authorization,
+  };
+  const api = sync.github.api.rest;
+  const { data: repository } = await api.repos.get(target);
+  if (!repository.private || String(repository.id) !== run.repoId)
+    throw conflict("GitHub repository identity changed");
+  const parameters = { ...target, release_id: releaseId };
+  const { data: release } = await api.repos.getRelease(parameters);
+  if (
+    release.id !== releaseId ||
+    release.target_commitish.toLowerCase() !== run.source.toLowerCase() ||
+    !versionTag.test(release.tag_name)
+  )
+    throw conflict(
+      "Choose a release with a version tag pinned to the verified commit",
+    );
+  const { data: ref } = await api.git.getRef({
+    ...target,
+    ref: "tags/" + release.tag_name,
+  });
+  if (
+    ref.object.type !== "commit" ||
+    ref.object.sha.toLowerCase() !== run.source.toLowerCase()
+  )
+    throw conflict(
+      "The release tag must point directly to the verified commit",
+    );
+  return { release, parameters };
+}
+
+async function releaseReview(
+  client: DB["pool"] | PoolClient,
+  env: Environment,
+  sync: GitHubSync,
+  run: Run,
+  releaseId: number,
+  permission: "read" | "write",
+) {
+  const { release, parameters } = await releaseTarget(
+    sync,
+    run,
+    releaseId,
+    permission,
+  );
+  const { data: assets } = await sync.github.api.rest.repos.listReleaseAssets({
+    ...parameters,
+    per_page: 51,
+  });
+  if (!assets.length || assets.length > 50)
+    throw conflict("Release publication requires one to fifty verified assets");
+  const { key, keyId } = await trustedKey(env);
+  const artifacts = new Map(
+    run.artifacts.map(({ id }) => [releaseUploadName(run, id), id]),
+  );
+  const matches = assets.map((asset) => {
+    const artifact = artifacts.get(asset.name);
+    const digest = githubChecksum(asset.digest);
+    if (!artifact || !digest || asset.state !== "uploaded")
+      throw conflict(
+        "Every release asset must come from this verified workflow attempt",
+      );
+    const signed = statement(run, artifact);
+    if (digest !== signed.digest)
+      throw conflict("A release asset digest changed");
+    return {
+      asset: { id: asset.id, name: asset.name, digest },
+      signed,
+      uploadKey: uploadedProofKey(run, artifact, releaseId),
+    };
+  });
+  if (new Set(matches.map(({ asset }) => asset.name)).size !== matches.length)
+    throw conflict("Release contains duplicate asset names");
+  const proofRows = await client.query<{ key: string; value: unknown }>(
+    "SELECT key,value FROM scheduler_state WHERE key=ANY($1::text[])",
+    [matches.flatMap(({ signed, uploadKey }) => [proofKey(signed), uploadKey])],
+  );
+  const evidence = new Map(
+    proofRows.rows.map(({ key, value }) => [key, value]),
+  );
+  for (const { asset, signed, uploadKey } of matches) {
+    const upload = evidence.get(uploadKey) as
+      { assetId?: number; digest?: string } | undefined;
+    const proof = evidence.get(proofKey(signed)) as Proof | undefined;
+    if (
+      upload?.assetId !== asset.id ||
+      upload.digest !== asset.digest ||
+      !proof?.promotedAt ||
+      proof.keyId !== keyId ||
+      proof.digest !== asset.digest ||
+      !verifiesRelease(signed, proof.signature, key)
+    )
+      throw conflict(
+        "Every release asset requires a matching upload and current promotion record",
+      );
+  }
+  const ordered = matches.map(({ asset }) => asset).sort((a, b) => a.id - b.id);
+  const review = {
+    releaseId,
+    tag: release.tag_name,
+    source: run.source,
+    name: release.name ?? "",
+    notes: release.body ?? "",
+    prerelease: release.prerelease === true,
+    assets: ordered,
+  };
+  const fingerprint = createHash("sha256")
+    .update(JSON.stringify([run.repoId, run.id, run.attempt, review]))
+    .digest("hex");
+  return {
+    review: { ...review, fingerprint },
+    parameters,
+    draft: release.draft,
+    keyId,
+  };
+}
+
 export function releaseVerificationRoutes(
   db: DB,
   env: Environment,
@@ -314,6 +489,15 @@ export function releaseVerificationRoutes(
       [reportPrefix + run.id + ":" + run.attempt + ":%"],
     );
     const proofs = new Map(stored.rows.map(({ key, value }) => [key, value]));
+    const entries = await db.pool.query<{
+      key: string;
+      value: { reference: string; digest: string };
+    }>("SELECT key,value FROM scheduler_state WHERE key=ANY($1::text[])", [
+      run.artifacts.map(({ id }) => registryRecordKey(run, id)),
+    ]);
+    const published = new Map(
+      entries.rows.map(({ key, value }) => [key, value.reference]),
+    );
     const trusted = sync ? await trustedKey(env).catch(() => null) : null;
     res.json({
       configured: !!trusted,
@@ -321,6 +505,10 @@ export function releaseVerificationRoutes(
       publisherEnabled: !!env.RELEASE_PUBLISH_REPOS?.split(",").includes(
         run.repoId,
       ),
+      registryEnabled:
+        !!registryConfig(env) &&
+        allowed(env.RELEASE_REGISTRY_REPOS, run.repoId),
+      finalizeEnabled: canFinalize(env, run.repoId),
       attempt: run.attempt,
       artifacts: run.artifacts.map((artifact) => {
         const signed =
@@ -335,6 +523,7 @@ export function releaseVerificationRoutes(
         );
         return {
           ...artifact,
+          registryReference: published.get(registryRecordKey(run, artifact.id)),
           statement: signed ? releaseStatement(signed) : null,
           proof: proof
             ? {
@@ -496,7 +685,7 @@ export function releaseVerificationRoutes(
       const input = z
         .strictObject({
           attempt: positiveAttempt,
-          releaseId: z.number().int().positive(),
+          releaseId: releaseIdInput,
         })
         .parse(req.body);
       if (input.attempt !== run.attempt) throw conflict("Run attempt changed");
@@ -507,7 +696,13 @@ export function releaseVerificationRoutes(
           "An artifact operation is already in progress. Retry shortly.",
         );
       verifying.add(key);
+      const lockKey = finalizationKey(run.repoId, input.releaseId);
+      let releaseLock: PoolClient | undefined;
+      let locked = false;
       try {
+        releaseLock = await db.pool.connect();
+        await lockRelease(releaseLock, lockKey);
+        locked = true;
         const proof = (
           await db.pool.query<{ value: Proof }>(
             "SELECT value FROM scheduler_state WHERE key=$1",
@@ -528,49 +723,24 @@ export function releaseVerificationRoutes(
           signed.digest,
         );
         const api = sync.github.api.rest;
-        const authorization = await sync.github.repositoryAuthorization?.(
-          Number(run.repoId),
-          { contents: "write" },
-        );
-        const target = {
-          owner: params.owner,
-          repo: params.repo,
-          release_id: input.releaseId,
-          ...authorization,
-        };
         const latestKey = await trustedKey(env);
         if (latestKey.keyId !== keyId)
           throw conflict("The trusted release key changed");
-        const latest = statement(
-          await knownRun(db.pool, run.id),
-          signed.artifact,
-        );
-        if (releaseStatement(latest) !== releaseStatement(signed))
+        const latestRun = await knownRun(db.pool, run.id);
+        if (
+          releaseStatement(statement(latestRun, signed.artifact)) !==
+          releaseStatement(signed)
+        )
           throw conflict("Release candidate changed");
-        const { data: release } = await api.repos.getRelease(target);
-        if (
-          !release.draft ||
-          release.target_commitish.toLowerCase() !==
-            signed.source.toLowerCase() ||
-          !/^v[0-9][A-Za-z0-9._-]{0,62}$/.test(release.tag_name)
-        )
-          throw conflict(
-            "Choose a draft release with a version tag pinned to the verified commit",
-          );
-        const { data: ref } = await api.git.getRef({
-          owner: params.owner,
-          repo: params.repo,
-          ref: "tags/" + release.tag_name,
-          ...authorization,
-        });
-        if (
-          ref.object.type !== "commit" ||
-          ref.object.sha.toLowerCase() !== signed.source.toLowerCase()
-        )
-          throw conflict(
-            "The release tag must point directly to the verified commit",
-          );
-        const name = `ci-run-${run.id}-attempt-${run.attempt}-artifact-${signed.artifact}.zip`;
+        const { release, parameters: target } = await releaseTarget(
+          sync,
+          latestRun,
+          input.releaseId,
+          "write",
+        );
+        if (!release.draft)
+          throw conflict("Choose a draft release for asset upload");
+        const name = releaseUploadName(run, signed.artifact);
         const assets = await sync.github.api.paginate(
           api.repos.listReleaseAssets,
           { ...target, per_page: 100 },
@@ -588,7 +758,7 @@ export function releaseVerificationRoutes(
               name,
               data: content as unknown as string,
               headers: {
-                ...authorization?.headers,
+                ...target.headers,
                 "content-type": "application/zip",
                 "content-length": content.length,
               },
@@ -599,7 +769,11 @@ export function releaseVerificationRoutes(
             "GitHub has not confirmed the uploaded digest. Review the release asset.",
           );
         await transaction(db, async (c) => {
-          const record = `release-published:${run.id}:${run.attempt}:${signed.artifact}:${input.releaseId}`;
+          const record = uploadedProofKey(
+            run,
+            signed.artifact,
+            input.releaseId,
+          );
           const inserted = await c.query(
             "INSERT INTO scheduler_state(key,value) VALUES($1,$2) ON CONFLICT DO NOTHING",
             [record, { assetId: asset.id, digest: signed.digest }],
@@ -619,6 +793,254 @@ export function releaseVerificationRoutes(
             );
         });
         res.json({ assetId: asset.id, name });
+      } finally {
+        verifying.delete(key);
+        if (releaseLock && locked) await unlockRelease(releaseLock, lockKey);
+        else releaseLock?.release();
+      }
+    },
+  );
+
+  router.post(
+    "/runs/:id/release-verification/finalize/preview",
+    recent,
+    async (req, res) => {
+      if (!sync) throw conflict("Configure the GitHub App to review a release");
+      const run = await knownRun(db.pool, id.parse(req.params.id));
+      const input = releaseDestination.parse(req.body);
+      if (!canFinalize(env, run.repoId))
+        throw conflict("Final publication is disabled for this repository");
+      if (input.attempt !== run.attempt) throw conflict("Run attempt changed");
+      const { review, draft } = await releaseReview(
+        db.pool,
+        env,
+        sync,
+        run,
+        input.releaseId,
+        "read",
+      );
+      if (!draft)
+        throw conflict("Only draft releases can be reviewed for publication");
+      res.json(review);
+    },
+  );
+
+  router.post(
+    "/runs/:id/release-verification/finalize",
+    recent,
+    async (req, res) => {
+      if (!sync)
+        throw conflict("Configure the GitHub App to publish a release");
+      const runId = id.parse(req.params.id);
+      const input = releaseDestination
+        .extend({
+          fingerprint: z.string().regex(/^[a-f0-9]{64}$/),
+          confirmation: z.string().regex(versionTag),
+        })
+        .parse(req.body);
+      const initial = await knownRun(db.pool, runId);
+      if (!canFinalize(env, initial.repoId))
+        throw conflict("Final publication is disabled for this repository");
+      const key = finalizationKey(initial.repoId, input.releaseId);
+      const client = await db.pool.connect();
+      let locked = false;
+      try {
+        await lockRelease(client, key);
+        locked = true;
+        const run = await knownRun(client, runId);
+        if (initial.repoId !== run.repoId || input.attempt !== run.attempt)
+          throw conflict("Release candidate changed");
+        const { review, draft, parameters, keyId } = await releaseReview(
+          client,
+          env,
+          sync,
+          run,
+          input.releaseId,
+          "write",
+        );
+        if (
+          input.confirmation !== review.tag ||
+          input.fingerprint !== review.fingerprint
+        )
+          throw conflict(
+            "Release changed after review. Review the current release again.",
+          );
+        const old = (
+          await client.query<{
+            value: { fingerprint?: string; publishedAt?: string };
+          }>("SELECT value FROM scheduler_state WHERE key=$1", [key])
+        ).rows[0]?.value;
+        if ((old && old.fingerprint !== review.fingerprint) || (!draft && !old))
+          throw conflict(
+            "Release publication does not match the recorded review",
+          );
+        if (old?.publishedAt) {
+          if (draft)
+            throw conflict("A previously published release is now a draft");
+          res.json({
+            tag: review.tag,
+            releaseId: review.releaseId,
+            publishedAt: old.publishedAt,
+          });
+          return;
+        }
+        // Record the intent before sending the first request so a retry can reconcile an ambiguous response.
+        const actor = res.locals.session.userId;
+        if (!old)
+          await transaction(db, async (c) => {
+            await c.query(
+              "INSERT INTO scheduler_state(key,value) VALUES($1,$2)",
+              [
+                key,
+                {
+                  fingerprint: review.fingerprint,
+                  tag: review.tag,
+                  runId,
+                  requestedBy: actor,
+                  requestedAt: new Date().toISOString(),
+                },
+              ],
+            );
+            await audit(c, actor, "release.publication.requested", runId, {
+              repoId: run.repoId,
+              releaseId: review.releaseId,
+              tag: review.tag,
+              fingerprint: review.fingerprint,
+            });
+          });
+        const publishedAt = await transaction(db, async (c) => {
+          if (draft) {
+            const latest = await knownRun(c, runId, true);
+            const latestKey = await trustedKey(env);
+            if (
+              !latest.candidate ||
+              latest.repoId !== run.repoId ||
+              latest.attempt !== run.attempt ||
+              latest.source !== run.source ||
+              latestKey.keyId !== keyId ||
+              JSON.stringify(latest.artifacts) !== JSON.stringify(run.artifacts)
+            )
+              throw conflict("Release candidate or verification key changed");
+            const { data } = await sync.github.api.rest.repos.updateRelease({
+              ...parameters,
+              draft: false,
+            });
+            if (
+              data.draft ||
+              data.id !== review.releaseId ||
+              data.tag_name !== review.tag
+            )
+              throw new HttpError(
+                502,
+                "GitHub did not confirm release publication",
+              );
+          }
+          const publishedAt = new Date().toISOString();
+          await c.query(
+            "UPDATE scheduler_state SET value=value||jsonb_build_object('publishedAt',$2::text),updated_at=now() WHERE key=$1",
+            [key, publishedAt],
+          );
+          await audit(
+            c,
+            res.locals.session.userId,
+            "release.published",
+            runId,
+            {
+              repoId: run.repoId,
+              releaseId: review.releaseId,
+              tag: review.tag,
+              source: run.source,
+              assets: review.assets,
+            },
+          );
+          return publishedAt;
+        });
+        res.json({ tag: review.tag, releaseId: review.releaseId, publishedAt });
+      } finally {
+        if (locked) await unlockRelease(client, key);
+        else client.release();
+      }
+    },
+  );
+  router.post(
+    "/runs/:id/release-verification/:artifact/publish-registry",
+    recent,
+    async (req, res) => {
+      if (!sync)
+        throw conflict("Configure the GitHub App to verify release archives");
+      const config = registryConfig(env);
+      const run = await knownRun(db.pool, id.parse(req.params.id));
+      if (!config || !allowed(env.RELEASE_REGISTRY_REPOS, run.repoId))
+        throw conflict("OCI publication is disabled for this repository");
+      const { attempt } = z
+        .strictObject({ attempt: positiveAttempt })
+        .parse(req.body);
+      if (attempt !== run.attempt) throw conflict("Run attempt changed");
+      const signed = statement(run, id.parse(req.params.artifact));
+      const key = proofKey(signed);
+      if (verifying.size >= 2 || verifying.has(key))
+        throw conflict(
+          "An artifact operation is already in progress. Retry shortly.",
+        );
+      verifying.add(key);
+      try {
+        const proof = (
+          await db.pool.query<{ value: Proof }>(
+            "SELECT value FROM scheduler_state WHERE key=$1",
+            [key],
+          )
+        ).rows[0]?.value;
+        const { key: trusted, keyId } = await trustedKey(env);
+        if (
+          !proof?.promotedAt ||
+          proof.keyId !== keyId ||
+          proof.digest !== signed.digest ||
+          !verifiesRelease(signed, proof.signature, trusted)
+        )
+          throw conflict("Promote this verified artifact before publishing");
+        const params = await checkArtifact(sync, run, signed);
+        const bytes = await verifiedReleaseBytes(
+          await archiveStream(sync, params),
+          signed.digest,
+        );
+        const latest = statement(
+          await knownRun(db.pool, run.id),
+          signed.artifact,
+        );
+        if (
+          releaseStatement(latest) !== releaseStatement(signed) ||
+          (await trustedKey(env)).keyId !== keyId
+        )
+          throw conflict("Release candidate or verification key changed");
+        const published = await publishRegistryArchive(
+          config,
+          run.repoId,
+          signed.source,
+          bytes,
+          signed.digest,
+        );
+        await transaction(db, async (c) => {
+          const inserted = await c.query(
+            `INSERT INTO scheduler_state(key,value) VALUES($1,$2)
+              ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=now()
+              WHERE scheduler_state.value IS DISTINCT FROM excluded.value`,
+            [registryRecordKey(run, signed.artifact), published],
+          );
+          if (inserted.rowCount)
+            await audit(
+              c,
+              res.locals.session.userId,
+              "release.registry.published",
+              run.id,
+              {
+                artifact: signed.artifact,
+                attempt,
+                archiveDigest: signed.digest,
+                ...published,
+              },
+            );
+        });
+        res.json(published);
       } finally {
         verifying.delete(key);
       }
