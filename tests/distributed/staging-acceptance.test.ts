@@ -1,0 +1,256 @@
+import { randomUUID } from "node:crypto";
+import { expect, it } from "vitest";
+import { database, migrate } from "../../packages/database/src/index.js";
+import {
+  inspectStagingRun,
+  stagingRun,
+  stagingWorkflowPath,
+} from "../../apps/api/src/staging-acceptance.js";
+
+import { verifyStagingOnGitHub } from "../../apps/api/src/staging-github.js";
+
+it("checks GitHub's exact attempt with a read-only request and a complete cleanup inventory", async () => {
+  const evidence = {
+    repository: "1701",
+    run: "1702",
+    attempt: 2,
+    commit: "a".repeat(40),
+    jobId: "1704",
+    githubRunnerId: "1705",
+  };
+  const root = "https://api.github.com/repos/example/staging";
+  const attempt = root + "/actions/runs/1702/attempts/2/jobs?per_page=100";
+  const runners = root + "/actions/runners?per_page=100";
+  const observedJob = {
+    id: 1704,
+    run_id: 1702,
+    head_sha: evidence.commit,
+    runner_id: 1705,
+    status: "completed",
+    conclusion: "success",
+  };
+  const replies = new Map<string, unknown>([
+    [root, { id: 1701, private: true }],
+    [
+      attempt,
+      {
+        total_count: 2,
+        jobs: [
+          observedJob,
+          {
+            id: 1714,
+            status: "completed",
+            conclusion: "skipped",
+            runner_id: null,
+          },
+        ],
+      },
+    ],
+    [runners, { total_count: 0, runners: [] }],
+  ]);
+  const transport: typeof fetch = async (url, options) => {
+    expect(options?.method).toBe("GET");
+    expect(options?.redirect).toBe("error");
+    expect(new Headers(options?.headers).get("authorization")).toBe(
+      "Bearer test-token",
+    );
+    expect(replies.has(String(url))).toBe(true);
+    return Response.json(replies.get(String(url)));
+  };
+  const verify = () =>
+    verifyStagingOnGitHub(evidence, "example/staging", "test-token", transport);
+  await expect(verify()).resolves.toEqual({
+    status: "passed",
+    githubVerified: true,
+  });
+  replies.set(runners, { total_count: 1, runners: [{ id: 1705 }] });
+  await expect(verify()).resolves.toMatchObject({ status: "pending" });
+  replies.set(runners, { total_count: 101, runners: [] });
+  await expect(verify()).resolves.toMatchObject({
+    status: "failed",
+    reason: expect.stringContaining("incomplete"),
+  });
+  replies.set(attempt, {
+    total_count: 1,
+    jobs: [{ ...observedJob, run_attempt: 1 }],
+  });
+  await expect(verify()).resolves.toMatchObject({
+    status: "failed",
+    reason: expect.stringContaining("attempt"),
+  });
+  replies.set(root, { id: 1799, private: true });
+  await expect(verify()).resolves.toMatchObject({
+    status: "failed",
+    reason: expect.stringContaining("private staging repository"),
+  });
+});
+
+const connection = process.env.TEST_DATABASE_URL;
+it.skipIf(!connection)(
+  "requires the exact private staging run, managed assignment and confirmed cleanup",
+  async () => {
+    const namespace = "staging_evidence_" + randomUUID().replaceAll("-", "");
+    const base = database(connection!);
+    const scoped = new URL(connection!);
+    scoped.searchParams.set("options", "-csearch_path=" + namespace);
+    const db = database(scoped.toString());
+    const expected = stagingRun.parse({
+      repository: "1701",
+      run: "1702",
+      attempt: 1,
+      commit: "a".repeat(40),
+      worker: randomUUID(),
+      architecture: "amd64",
+    });
+    const smoke = () => inspectStagingRun(db, expected);
+    const runnerProfile = randomUUID();
+    try {
+      await base.pool.query(`CREATE SCHEMA ${namespace}`);
+      await migrate(db);
+      await expect(smoke()).resolves.toMatchObject({
+        status: "pending",
+        reason: expect.stringContaining("synchronize"),
+      });
+      await db.pool.query(
+        `INSERT INTO repositories(id,name,eligible,metadata)
+         VALUES(1701,'example/staging',true,'{"visibility":"private","default_branch":"main"}'),
+           (1799,'example/other',true,'{"visibility":"private","default_branch":"main"}')`,
+      );
+      await db.pool.query(
+        "INSERT INTO workflows(id,repo_id,name,path,state) VALUES(1703,1701,'smoke',$1,'active')",
+        [stagingWorkflowPath],
+      );
+      await db.pool.query(
+        `INSERT INTO workflow_runs(id,repo_id,workflow_id,attempt,status,conclusion,branch,event,head_repo_id,metadata)
+         VALUES(1702,1701,1703,1,'completed','success','main','workflow_dispatch',1701,$1)`,
+        [{ head_sha: expected.commit }],
+      );
+      await expect(
+        inspectStagingRun(db, { ...expected, commit: "b".repeat(40) }),
+      ).resolves.toMatchObject({
+        status: "failed",
+        reason: expect.stringContaining("reviewed commit"),
+      });
+      await expect(
+        inspectStagingRun(db, { ...expected, repository: "1799" }),
+      ).resolves.toMatchObject({
+        status: "pending",
+      });
+      await db.pool.query(
+        `UPDATE repositories SET metadata=jsonb_set(metadata,'{visibility}','"public"') WHERE id=1701`,
+      );
+      await expect(smoke()).resolves.toMatchObject({ status: "failed" });
+      await db.pool.query(
+        `UPDATE repositories SET metadata=jsonb_set(metadata,'{visibility}','"private"') WHERE id=1701`,
+      );
+      await db.pool.query(
+        `UPDATE workflows SET path='.github/workflows/other.yml' WHERE id=1703`,
+      );
+      await expect(smoke()).resolves.toMatchObject({
+        status: "failed",
+        reason: expect.stringContaining("workflow file"),
+      });
+      await db.pool.query("UPDATE workflows SET path=$1 WHERE id=1703", [
+        stagingWorkflowPath,
+      ]);
+      await db.pool.query(
+        `INSERT INTO jobs(id,repo_id,run_id,attempt,status,conclusion,labels,runner_id,metadata)
+         VALUES(1704,1701,1702,1,'completed','success','["self-hosted","Linux","X64"]',1705,$1)`,
+        [{ name: "Managed worker smoke (amd64)" }],
+      );
+      await expect(smoke()).resolves.toMatchObject({
+        status: "pending",
+        reason: expect.stringContaining("smoke-step"),
+      });
+      await db.pool.query(
+        "UPDATE jobs SET metadata=metadata || $1 WHERE id=1704",
+        [
+          {
+            steps: [
+              {
+                name: "Verify managed runner",
+                status: "completed",
+                conclusion: "success",
+              },
+            ],
+          },
+        ],
+      );
+      await expect(smoke()).resolves.toMatchObject({
+        status: "pending",
+        reason: expect.stringContaining("matching the GitHub assignment"),
+      });
+      await db.pool.query(
+        "INSERT INTO servers(id,name,mode,state,configuration) VALUES($1,'fixture','dedicated','standby','{}')",
+        [expected.worker],
+      );
+      await db.pool.query(
+        `INSERT INTO runner_profiles(id,name,architecture,image,cpu,memory_mb,disk_gb,timeout_minutes)
+         VALUES($1,'node','amd64',$2,1,2048,8,15)`,
+        [runnerProfile, "ghcr.io/example/node@sha256:" + "a".repeat(64)],
+      );
+      await db.pool.query(
+        `INSERT INTO runner_instances(name,server_id,repo_id,job_id,actual_job_id,profile_id,github_id,state,cpu,memory_mb,disk_gb)
+         VALUES('staging-fixture',$1,1701,1704,1704,$2,1705,'cleanup_pending',1,2048,8)`,
+        [expected.worker, runnerProfile],
+      );
+      await db.pool.query(
+        `INSERT INTO job_reservations(job_id,runner_name,server_id) VALUES(1704,'staging-fixture',$1)`,
+        [expected.worker],
+      );
+      await expect(
+        inspectStagingRun(db, { ...expected, worker: randomUUID() }),
+      ).resolves.toMatchObject({
+        status: "failed",
+        reason: expect.stringContaining("intended job"),
+      });
+      await expect(smoke()).resolves.toMatchObject({
+        status: "pending",
+        reason: expect.stringContaining("reservation release"),
+      });
+      await db.pool.query(
+        `INSERT INTO runner_lifecycle_events(runner_name,state,created_at)
+         VALUES('staging-fixture','reserved',now()-interval '4 seconds'),
+           ('staging-fixture','registered',now()-interval '3 seconds'),
+           ('staging-fixture','destroyed',now())`,
+      );
+      await db.pool.query(
+        "UPDATE runner_instances SET state='destroyed' WHERE name='staging-fixture'",
+      );
+      await expect(smoke()).resolves.toMatchObject({ status: "pending" });
+      await db.pool.query("DELETE FROM job_reservations WHERE job_id=1704");
+      await expect(smoke()).resolves.toMatchObject({
+        status: "failed",
+        reason: expect.stringContaining("complete reservation"),
+      });
+      await db.pool.query(
+        `INSERT INTO agent_events(id,server_id,type,detail,runner_name,created_at)
+         SELECT $1::uuid,$2::uuid,'runner.started','sensitive-fixture-must-be-excluded','staging-fixture',max(created_at)-interval '2 seconds'
+         FROM runner_lifecycle_events WHERE runner_name='staging-fixture'
+         UNION ALL SELECT $3::uuid,$2::uuid,'runner.destroyed','sensitive-fixture-must-be-excluded','staging-fixture',max(created_at)-interval '1 second'
+         FROM runner_lifecycle_events WHERE runner_name='staging-fixture'`,
+        [randomUUID(), expected.worker, randomUUID()],
+      );
+      const passed = await smoke();
+      expect(passed).toMatchObject({
+        status: "passed",
+        jobId: "1704",
+        githubRunnerId: "1705",
+        runnerName: "staging-fixture",
+        workerRemovedAt: expect.any(Date),
+        reconciledAt: expect.any(Date),
+      });
+      expect(JSON.stringify(passed)).not.toContain("sensitive-fixture");
+      await db.pool.query("UPDATE workflow_runs SET attempt=2 WHERE id=1702");
+      await expect(smoke()).resolves.toMatchObject({
+        status: "failed",
+        reason: expect.stringContaining("superseded"),
+      });
+    } finally {
+      await db.pool.end();
+      await base.pool.query(`DROP SCHEMA IF EXISTS ${namespace} CASCADE`);
+      await base.pool.end();
+    }
+  },
+  30_000,
+);

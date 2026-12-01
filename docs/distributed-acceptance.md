@@ -13,3 +13,76 @@ Use disposable infrastructure and a disposable private repository first. Preserv
 7. Recovery: restore encrypted PostgreSQL and worker backups in isolation. Never run duplicate identities or the legacy independent scheduler alongside the new scheduler.
 
 Unsupported: Docker actions, job/service containers, privileged/nested Docker, host networking, arbitrary host mounts, Windows/macOS jobs, QEMU execution, workflows requiring sudo, shared writable caches, live migration. Some referenced actions may themselves require Docker; inspect them before onboarding. Shared-host rootless containers do not provide the isolation boundary of a dedicated VM.
+
+## Verify the first staging job
+
+The smoke workflow and verifier produce repeatable evidence for step 4. Use
+a **disposable private repository, staging PostgreSQL database, and staging
+worker**. For each architecture, approve the worker's native `node` profile
+and select the worker in the staging scheduler.
+
+1. Copy `config/self-hosted-ci-staging.example.yml` to
+   `.github/workflows/self-hosted-ci-staging.yml` in the staging repository.
+   Keep the job and step names. Match the installation label with your
+   staging deployment. Protect the default branch and set the repository's
+   `SELF_HOSTED_CI_STAGING_REPOSITORY_ID` Actions variable to its numeric ID.
+2. Review and merge the workflow, then run **Self-hosted CI staging smoke**
+   from the protected default branch with `amd64` or `arm64`. Record the
+   repository ID, run ID, run attempt, reviewed commit SHA and enrolled
+   worker UUID.
+3. Configure `STAGING_DATABASE_URL` in a protected environment using a
+   dedicated staging database account with read-only access. Run the
+   verifier from a built checkout of the matching API version.
+
+```sh
+pnpm build:engine
+pnpm build:packages
+pnpm --filter @self-hosted-ci/api build
+pnpm verify:staging --repository "$STAGING_REPOSITORY_ID" \
+  --run "$STAGING_RUN_ID" --attempt "$STAGING_RUN_ATTEMPT" \
+  --commit "$STAGING_COMMIT_SHA" --worker "$STAGING_WORKER_ID" \
+  --architecture "$STAGING_ARCHITECTURE" --wait-seconds 300
+```
+
+The report compares the GitHub-observed successful smoke job and runner ID
+with the controller's intended assignment, the identified worker's start and
+removal events, the scheduler's remote cleanup transition, and reservation
+release. It omits logs, commands, credentials and event bodies. For an
+independent GitHub check, add `--repository-name OWNER/REPO` and supply
+`STAGING_GITHUB_TOKEN` through the protected environment. Scope this
+credential to the staging repository with **Actions: read** and
+**Administration: read**. The verifier confirms the private repository ID,
+the exact attempt's completed job and runner ID, and the runner's absence
+from GitHub's complete repository runner list. A disposable staging
+repository can have at most 100 registered runners for this check. A report
+with `githubVerified: true` passed the direct check.
+
+Exit status
+`0` means passed, `1` means evidence disagreed, `2` means invalid input or
+database error, and `3` means evidence was still pending at the deadline.
+Run the verifier before rerunning the workflow or aging out lifecycle data.
+
+If your staging database uses the default `public` schema, a database
+administrator can limit an existing login role to the verifier's columns.
+Keep this role separate from the runtime and migration roles.
+
+```sql
+GRANT USAGE ON SCHEMA public TO staging_evidence_reader;
+GRANT SELECT (id,eligible,metadata) ON repositories TO staging_evidence_reader;
+GRANT SELECT (id,repo_id,workflow_id,attempt,branch,event,head_repo_id,metadata,status,conclusion)
+  ON workflow_runs TO staging_evidence_reader;
+GRANT SELECT (id,repo_id,path) ON workflows TO staging_evidence_reader;
+GRANT SELECT (id,repo_id,run_id,attempt,status,conclusion,labels,runner_id,metadata)
+  ON jobs TO staging_evidence_reader;
+GRANT SELECT (name,server_id,job_id,actual_job_id,profile_id,github_id,repo_id,state,created_at)
+  ON runner_instances TO staging_evidence_reader;
+GRANT SELECT (id,architecture) ON runner_profiles TO staging_evidence_reader;
+GRANT SELECT (runner_name,state,created_at) ON runner_lifecycle_events TO staging_evidence_reader;
+GRANT SELECT (runner_name,server_id,type,created_at) ON agent_events TO staging_evidence_reader;
+GRANT SELECT (runner_name,job_id) ON job_reservations TO staging_evidence_reader;
+```
+
+Repeat the smoke with the native standby after switching. Record isolation,
+network recovery, reboot, signed upgrade and rollback evidence separately.
+Use the direct GitHub check for live acceptance. The manual host and
+failure tests remain part of complete deployment acceptance.

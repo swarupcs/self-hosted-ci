@@ -1,0 +1,55 @@
+name: Self-hosted CI staging smoke
+on:
+  workflow_dispatch:
+    inputs:
+      architecture:
+        description: Native worker architecture
+        type: choice
+        required: true
+        options:
+          - amd64
+          - arm64
+permissions:
+  contents: read
+jobs:
+  amd64:
+    name: Managed worker smoke (amd64)
+    if: >-
+      inputs.architecture == 'amd64' &&
+      github.event.repository.private &&
+      github.ref_protected &&
+      github.ref_name == github.event.repository.default_branch &&
+      vars.SELF_HOSTED_CI_STAGING_REPOSITORY_ID == format('{0}', github.repository_id)
+    runs-on: [self-hosted, linux, personal-ci, node, x64]
+    timeout-minutes: 5
+    steps: &smoke
+      - name: Verify managed runner
+        shell: bash
+        env:
+          SMOKE_ARCH: ${{ inputs.architecture }}
+        run: |
+          set -euo pipefail
+          test "$(uname -s)" = Linux
+          test "$(id -u)" != 0
+          case "$SMOKE_ARCH" in
+            amd64) test "$(uname -m)" = x86_64 ;;
+            arm64) test "$(uname -m)" = aarch64 ;;
+            *) exit 1 ;;
+          esac
+          test "$(node -p 'process.versions.node.split(".")[0]')" = 24
+          probe=$(mktemp "${GITHUB_WORKSPACE:?}/.ci-acceptance.XXXXXXXX")
+          trap 'rm -f -- "$probe"' EXIT
+          printf '%s\n' "$GITHUB_RUN_ID:$GITHUB_RUN_ATTEMPT" > "$probe"
+          test "$(cat -- "$probe")" = "$GITHUB_RUN_ID:$GITHUB_RUN_ATTEMPT"
+          printf 'Verified a non-root Linux Node 24 worker on %s.\n' "$SMOKE_ARCH" >> "$GITHUB_STEP_SUMMARY"
+  arm64:
+    name: Managed worker smoke (arm64)
+    if: >-
+      inputs.architecture == 'arm64' &&
+      github.event.repository.private &&
+      github.ref_protected &&
+      github.ref_name == github.event.repository.default_branch &&
+      vars.SELF_HOSTED_CI_STAGING_REPOSITORY_ID == format('{0}', github.repository_id)
+    runs-on: [self-hosted, linux, personal-ci, node, arm64]
+    timeout-minutes: 5
+    steps: *smoke
