@@ -2,8 +2,9 @@
 
 import { useState } from "react";
 import Link from "next/link";
-import { useQuery } from "@tanstack/react-query";
-import { request } from "../../lib/api";
+import { toast } from "sonner";
+import { useMutation, useQuery } from "@tanstack/react-query";
+import { api, request } from "../../lib/api";
 import { Failure, Loading, duration } from "../ui";
 
 type Trend = {
@@ -158,6 +159,163 @@ function FlakyTests({ data }: { data: Report["flakes"] }) {
   );
 }
 
+type Usage = {
+  architecture: string;
+  jobs: number;
+  measured: number;
+  seconds: number;
+};
+
+function RunnerCost({ days }: { days: number }) {
+  const [hourly, setHourly] = useState("");
+  const [minute, setMinute] = useState("");
+  const [currency, setCurrency] = useState("USD");
+  const q = useQuery<{ usage: Usage[] }>({
+    queryKey: ["ci-cost", days],
+    queryFn: () => request(`analytics/ci-cost?days=${days}`),
+  });
+  const usage = q.data?.usage ?? [];
+  const seconds = usage.reduce((sum, line) => sum + line.seconds, 0);
+  const measured = usage.reduce((sum, line) => sum + line.measured, 0);
+  const missing = usage.reduce(
+    (sum, line) => sum + line.jobs - line.measured,
+    0,
+  );
+  const validRate = (value: string) =>
+    value.trim() !== "" &&
+    Number.isFinite(Number(value)) &&
+    Number(value) >= 0 &&
+    Number(value) <= 1_000_000;
+  const costs =
+    validRate(hourly) && validRate(minute) && measured > 0
+      ? {
+          worker: (Number(hourly) * seconds) / 3600,
+          github: (Number(minute) * seconds) / 60,
+        }
+      : null;
+  const money = (value: number) =>
+    new Intl.NumberFormat(undefined, {
+      style: "currency",
+      currency,
+      maximumFractionDigits: 4,
+    }).format(value);
+  return (
+    <section className="panel">
+      <h3>Runner cost comparison</h3>
+      <p>
+        Compare the same measured job time at your own rates. Estimates use
+        active job time and exclude idle capacity and billing adjustments.
+      </p>
+      {q.isLoading && <Loading />}
+      {q.error && <Failure error={q.error} retry={() => q.refetch()} />}
+      {q.data && !usage.length && (
+        <p>
+          No completed jobs with confirmed managed runners were found in this
+          period.
+        </p>
+      )}
+      {usage.length > 0 && (
+        <>
+          <ul className="list">
+            {usage.map((u) => (
+              <li key={u.architecture}>
+                {u.architecture} · {duration(u.seconds)} measured across{" "}
+                {u.measured} jobs
+              </li>
+            ))}
+          </ul>
+          {missing > 0 && (
+            <p>
+              {missing} completed jobs lacked usable timing and were excluded
+              from estimates.
+            </p>
+          )}
+          <div className="toolbar">
+            <label>
+              Currency{" "}
+              <select
+                value={currency}
+                onChange={(e) => setCurrency(e.target.value)}
+              >
+                {["USD", "EUR", "GBP", "INR", "CAD", "AUD"].map((c) => (
+                  <option key={c}>{c}</option>
+                ))}
+              </select>
+            </label>
+            <label>
+              Self-hosted rate per hour{" "}
+              <input
+                type="number"
+                min="0"
+                max="1000000"
+                step="any"
+                value={hourly}
+                onChange={(e) => setHourly(e.target.value)}
+              />
+            </label>
+            <label>
+              GitHub-hosted rate per minute{" "}
+              <input
+                type="number"
+                min="0"
+                max="1000000"
+                step="any"
+                value={minute}
+                onChange={(e) => setMinute(e.target.value)}
+              />
+            </label>
+          </div>
+          {costs ? (
+            <dl>
+              <dt>Estimated self-hosted cost</dt>
+              <dd>{money(costs.worker)}</dd>
+              <dt>Estimated GitHub-hosted cost for the same work</dt>
+              <dd>{money(costs.github)}</dd>
+              <dt>Estimated savings</dt>
+              <dd>{money(costs.github - costs.worker)}</dd>
+            </dl>
+          ) : (
+            measured > 0 && (
+              <p>Enter both rates as nonnegative numbers to compare costs.</p>
+            )
+          )}
+        </>
+      )}
+    </section>
+  );
+}
+
+function WeeklyDownload() {
+  const download = useMutation({
+    mutationFn: async () => {
+      const response = await fetch(
+        api + "/api/v1/analytics/ci-health/weekly.md",
+        { credentials: "include", cache: "no-store" },
+      );
+      if (!response.ok) throw new Error("Weekly summary download failed");
+      const url = URL.createObjectURL(await response.blob());
+      const link = document.createElement("a");
+      link.href = url;
+      link.download =
+        response.headers
+          .get("content-disposition")
+          ?.match(/ci-weekly-\d{4}-\d{2}-\d{2}\.md/)?.[0] ?? "ci-weekly.md";
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    },
+    onError: (error) => toast.error(error.message),
+  });
+  return (
+    <button
+      type="button"
+      disabled={download.isPending}
+      onClick={() => download.mutate()}
+    >
+      Download weekly summary
+    </button>
+  );
+}
+
 export function CiHealth() {
   const [days, setDays] = useState(7);
   const q = useQuery<Report>({
@@ -177,6 +335,7 @@ export function CiHealth() {
             <option value={30}>Last 30 days</option>
           </select>
         </label>
+        <WeeklyDownload />
       </div>
       {q.isLoading && <Loading />}
       {q.error && <Failure error={q.error} retry={() => q.refetch()} />}
@@ -186,6 +345,7 @@ export function CiHealth() {
           <FlakyTests data={q.data.flakes} />
         </>
       )}
+      <RunnerCost days={days} />
     </>
   );
 }

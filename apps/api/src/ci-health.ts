@@ -1,6 +1,7 @@
 import express from "express";
 import { z } from "zod";
 import type { DB } from "@self-hosted-ci/database";
+import { markdownText } from "./report-markdown.js";
 import { privateAdmission } from "./repository-policy.js";
 
 const day = 86_400_000;
@@ -13,7 +14,7 @@ function timestamp(value: string) {
 }
 const owned = `${privateAdmission} AND wr.head_repo_id=r.id`;
 const workflowName =
-  "left(coalesce(w.name,wr.metadata->>'name','Workflow '||wr.workflow_id::text),200)";
+  "left(coalesce(w.name,wr.metadata->>'name','Workflow '||wr.workflow_id::text,'Run #'||wr.id::text),200)";
 const observed = 5000;
 const junitLimit = 120;
 
@@ -31,7 +32,7 @@ type Trend = {
   currentQueue: number | null;
   previousQueue: number | null;
 };
-export async function workflowTrends(db: DB, days: number, now: Date) {
+async function workflowTrends(db: DB, days: number, now: Date) {
   const current = new Date(+now - days * day);
   const previous = new Date(+now - 2 * days * day);
   const { rows } = await db.pool.query<
@@ -48,21 +49,22 @@ export async function workflowTrends(db: DB, days: number, now: Date) {
     ), selected AS (
       SELECT e.*,wr.conclusion FROM eligible e JOIN workflow_runs wr ON wr.id=e.id
       WHERE created >= $1 AND created < $3 ORDER BY created DESC,e.id DESC LIMIT $4+1
+    ), sample AS MATERIALIZED (
+      SELECT * FROM selected ORDER BY created DESC,id DESC LIMIT $4
+    ), timings AS (
+      SELECT j.run_id,${timestamp("j.metadata->>'completed_at'")} AS finished,
+        ${timestamp("j.metadata->>'started_at'")} AS started,${timestamp("j.metadata->>'queued_at'")} AS queued
+      FROM jobs j JOIN sample s ON j.run_id=s.id AND j.repo_id=s.repo_id AND j.attempt=s.attempt
+      WHERE j.status='completed' AND j.updated_at >= $1
+    ), runtime AS (
+      SELECT run_id,extract(epoch FROM (max(finished) FILTER (WHERE finished>=started))
+          -(min(started) FILTER (WHERE finished>=started)))::float8 AS duration,
+        percentile_cont(0.5) WITHIN GROUP (ORDER BY extract(epoch FROM started-queued)::float8)
+          FILTER (WHERE started>=queued) AS queue
+      FROM timings GROUP BY run_id
     ), measured AS (
-      SELECT s.*,s.created >= $2 AS recent,jobs.duration,jobs.queue
-      FROM (SELECT * FROM selected ORDER BY created DESC,id DESC LIMIT $4) s
-      LEFT JOIN LATERAL (
-        SELECT extract(epoch FROM (max(finished) FILTER (WHERE finished>=started))
-              -(min(started) FILTER (WHERE finished>=started)))::float8 AS duration,
-          percentile_cont(0.5) WITHIN GROUP (ORDER BY extract(epoch FROM started-queued)::float8)
-            FILTER (WHERE started>=queued) AS queue
-        FROM (
-          SELECT ${timestamp("j.metadata->>'completed_at'")} AS finished,
-            ${timestamp("j.metadata->>'started_at'")} AS started,
-            ${timestamp("j.metadata->>'queued_at'")} AS queued
-          FROM jobs j WHERE j.run_id=s.id AND j.repo_id=s.repo_id AND j.attempt=s.attempt AND j.status='completed'
-        ) timings
-      ) jobs ON true
+      SELECT s.*,s.created >= $2 AS recent,runtime.duration,runtime.queue
+      FROM sample s LEFT JOIN runtime ON runtime.run_id=s.id
     ), grouped AS (
       SELECT repo_id::text AS "repositoryId",workflow_id::text AS "workflowId",
         max(repository) AS repository,max(workflow) AS workflow,
@@ -79,18 +81,12 @@ export async function workflowTrends(db: DB, days: number, now: Date) {
     ORDER BY "currentRuns"-"currentSuccesses" DESC,"currentRuns" DESC,"repositoryId","workflowId" LIMIT 50`,
     [previous, current, now, observed],
   );
-  const result = rows.map(
-    ({ total: _total, sampled: _sampled, ...row }) => row,
-  );
-  return {
-    current,
-    previous,
-    to: now,
-    workflows: result,
-    capped:
-      (rows[0]?.sampled ?? 0) > observed ||
-      (rows[0]?.total ?? 0) > result.length,
-  };
+  let capped = false;
+  const workflows = rows.map(({ total, sampled, ...row }) => {
+    capped ||= sampled > observed || total > rows.length;
+    return row;
+  });
+  return { current, previous, to: now, workflows, capped };
 }
 
 type Flake = {
@@ -103,13 +99,13 @@ type Flake = {
   failedAttempt: number;
   passedAttempt: number;
 };
-export async function flakyTests(db: DB, days: number, now: Date) {
+async function flakyTests(db: DB, days: number, now: Date) {
   const result = (
     await db.pool.query<{ tests: Flake[]; sampled: number; total: number }>(
       `
     WITH selected AS (
       SELECT o.id,o.source,o.run_id,o.attempt,o.payload,o.created_at,wr.workflow_id,r.id AS repo_id,
-        r.name AS repository,${workflowName} AS workflow
+        r.name AS repository,${workflowName} AS workflow,count(*) OVER(PARTITION BY o.run_id) AS reports
       FROM ci_observations o JOIN workflow_runs wr ON wr.id=o.run_id JOIN repositories r ON r.id=wr.repo_id
       JOIN workflow_run_attempts a ON a.run_id=o.run_id AND a.attempt=o.attempt AND a.status='completed'
       LEFT JOIN workflows w ON w.id=wr.workflow_id AND w.repo_id=r.id
@@ -120,9 +116,10 @@ export async function flakyTests(db: DB, days: number, now: Date) {
     ), observations AS (
       SELECT s.repo_id,s.repository,s.workflow_id,s.workflow,s.run_id,s.source,s.attempt,
         left(c->>'name',300) AS name,c->>'id' AS test,c->>'outcome' AS outcome,s.created_at
-      FROM (SELECT * FROM selected ORDER BY created_at DESC,id DESC LIMIT $3) s
+      FROM (SELECT sample.*,count(*) OVER(PARTITION BY run_id) AS included FROM
+        (SELECT * FROM selected ORDER BY created_at DESC,id DESC LIMIT $3) sample) s
       CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(s.payload->'cases')='array' THEN s.payload->'cases' ELSE '[]' END) c
-      WHERE c->>'id' ~ '^[a-f0-9]{64}$' AND c->>'outcome' IN ('failed','passed') AND nullif(c->>'name','') IS NOT NULL
+      WHERE s.included=s.reports AND c->>'id' ~ '^[a-f0-9]{64}$' AND c->>'outcome' IN ('failed','passed') AND nullif(c->>'name','') IS NOT NULL
     ), attempts AS (
       SELECT repo_id,repository,coalesce(workflow_id,-run_id) AS workflow_key,workflow,run_id,source,test,attempt,
         max(name) AS name,max(created_at) AS at,bool_or(outcome='failed') AS failed
@@ -154,16 +151,137 @@ export async function flakyTests(db: DB, days: number, now: Date) {
   };
 }
 
+async function runnerUsage(db: DB, days: number, now: Date) {
+  const start = new Date(+now - days * day);
+  const { rows } = await db.pool.query<{
+    architecture: string;
+    jobs: number;
+    measured: number;
+    seconds: number;
+  }>(
+    `
+    WITH matched AS (
+      SELECT evidence.architecture,${timestamp("j.metadata->>'started_at'")} AS started,
+        ${timestamp("j.metadata->>'completed_at'")} AS finished,evidence.runner_finished
+      FROM jobs j JOIN workflow_runs wr ON wr.id=j.run_id AND wr.repo_id=j.repo_id
+      JOIN repositories r ON r.id=j.repo_id
+      JOIN LATERAL (
+        SELECT p.architecture,ri.completed_at AS runner_finished FROM runner_instances ri
+        JOIN runner_profiles p ON p.id=ri.profile_id
+        WHERE ri.actual_job_id=j.id AND ri.github_id=j.runner_id AND ri.repo_id=j.repo_id AND ri.started_at IS NOT NULL
+        ORDER BY ri.created_at DESC,ri.name LIMIT 1
+      ) evidence ON true
+      WHERE ${owned} AND j.status='completed' AND j.updated_at >= $1
+    ), durations AS (
+      SELECT architecture,CASE WHEN finished >= started THEN extract(epoch FROM finished-started)::float8 END AS seconds
+      FROM matched WHERE coalesce(finished,runner_finished) >= $1 AND coalesce(finished,runner_finished) < $2
+    )
+    SELECT architecture,count(*)::int AS jobs,count(seconds)::int AS measured,coalesce(sum(seconds),0)::float8 AS seconds
+    FROM durations GROUP BY architecture ORDER BY architecture`,
+    [start, now],
+  );
+  return { start, to: now, usage: rows };
+}
+
+async function report(db: DB, days: number) {
+  const now = new Date();
+  const [trends, flakes] = await Promise.all([
+    workflowTrends(db, days, now),
+    flakyTests(db, days, now),
+  ]);
+  return { days, trends, flakes };
+}
+
+const successRate = (success: number, count: number) =>
+  count ? Math.round((success / count) * 100) + "%" : "No data";
+const time = (seconds: number | null) =>
+  seconds === null ? "No data" : Math.round(seconds) + " s";
+
+function weeklyMarkdown({
+  trends,
+  flakes,
+}: Awaited<ReturnType<typeof report>>) {
+  const format = (date: Date) => date.toISOString().slice(0, 10);
+  const table = (headers: string[], rows: string[][]) => [
+    "| " + headers.join(" | ") + " |",
+    "| " + headers.map(() => "---").join(" | ") + " |",
+    ...rows.map((row) => "| " + row.join(" | ") + " |"),
+  ];
+  return [
+    "# Weekly CI summary",
+    "",
+    `Current period (UTC) · ${format(trends.current)} to ${format(trends.to)}`,
+    `Previous period (UTC) · ${format(trends.previous)} to ${format(trends.current)}`,
+    "",
+    "## Workflow trends",
+    "",
+    ...(trends.workflows.length
+      ? table(
+          [
+            "Workflow",
+            "Completed runs",
+            "Success rate",
+            "Median job span",
+            "Median queue time",
+          ],
+          trends.workflows.map((w) => [
+            markdownText(w.repository) + " · " + markdownText(w.workflow),
+            w.previousRuns + " → " + w.currentRuns,
+            successRate(w.previousSuccesses, w.previousRuns) +
+              " → " +
+              successRate(w.currentSuccesses, w.currentRuns),
+            time(w.previousDuration) + " → " + time(w.currentDuration),
+            time(w.previousQueue) + " → " + time(w.currentQueue),
+          ]),
+        )
+      : ["No completed default-branch push runs were observed."]),
+    ...(trends.capped
+      ? [
+          "",
+          "Workflow trends include up to 50 workflows and 5,000 recent runs.",
+        ]
+      : []),
+    "",
+    "## Retry-confirmed flaky tests",
+    "",
+    ...(flakes.tests.length
+      ? table(
+          ["Test", "Workflow", "Source", "Affected runs", "Latest evidence"],
+          flakes.tests.map((t) => [
+            markdownText(t.name),
+            markdownText(t.repository) + " · " + markdownText(t.workflow),
+            markdownText(t.source),
+            String(t.occurrences),
+            `Run #${t.runId} · failed on attempt ${t.failedAttempt}, passed on ${t.passedAttempt}`,
+          ]),
+        )
+      : ["No retry-confirmed failures were found in the JUnit observations."]),
+    ...(flakes.capped
+      ? [
+          "",
+          "Flaky-test results include up to 50 tests from 120 recent eligible JUnit reports.",
+        ]
+      : []),
+    "",
+  ].join("\n");
+}
+
 export function ciHealthRoutes(db: DB): express.Router {
   const router = express.Router();
   router.get("/analytics/ci-health", async (req, res) => {
-    const days = range.parse(req.query.days);
-    const now = new Date();
-    const [trends, flakes] = await Promise.all([
-      workflowTrends(db, days, now),
-      flakyTests(db, days, now),
-    ]);
-    res.json({ days, trends, flakes });
+    res.json(await report(db, range.parse(req.query.days)));
+  });
+  router.get("/analytics/ci-cost", async (req, res) => {
+    res.json(await runnerUsage(db, range.parse(req.query.days), new Date()));
+  });
+  router.get("/analytics/ci-health/weekly.md", async (_req, res) => {
+    const summary = await report(db, 7);
+    res.attachment(
+      `ci-weekly-${summary.trends.to.toISOString().slice(0, 10)}.md`,
+    );
+    res.set("Cache-Control", "private, no-store");
+    res.set("Access-Control-Expose-Headers", "Content-Disposition");
+    res.type("text/markdown").send(weeklyMarkdown(summary));
   });
   return router;
 }

@@ -2,7 +2,7 @@ import express from "express";
 import { z } from "zod";
 import type { DB } from "@self-hosted-ci/database";
 import { privateAdmission } from "./repository-policy.js";
-import { sanitizeLog } from "./failure-evidence.js";
+import { markdownText } from "./report-markdown.js";
 import { notFound } from "./errors.js";
 
 type Timeline = {
@@ -13,21 +13,12 @@ type Timeline = {
   capped: boolean;
 };
 
-/** Keep workflow-supplied text inert in common Markdown renderers. */
-function text(value: string) {
-  return sanitizeLog(value)
-    .replace(
-      /[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g,
-      " ",
-    )
-    .replace(
-      /[^\p{L}\p{N} _-]/gu,
-      (character) => `&#${character.codePointAt(0)};`,
-    );
-}
 function incidentMarkdown({ job, from, to, events, capped }: Timeline) {
   const heading =
-    "# CI incident · " + text(job.repo) + " · " + text(job.name ?? job.id);
+    "# CI incident · " +
+    markdownText(job.repo) +
+    " · " +
+    markdownText(job.name ?? job.id);
   return [
     heading,
     "",
@@ -41,7 +32,7 @@ function incidentMarkdown({ job, from, to, events, capped }: Timeline) {
     ...(events.length
       ? events.map(
           (event) =>
-            `- ${event.at.toISOString()} · ${text(event.source)} · ${text(event.event)}`,
+            `- ${event.at.toISOString()} · ${markdownText(event.source)} · ${markdownText(event.event)}`,
         )
       : ["No related events were recorded in this window."]),
     "",

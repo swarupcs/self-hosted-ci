@@ -2,6 +2,24 @@ type Auth =
   "public" | "session" | "session+recent" | "agent" | "signature" | "operator";
 const routes: [method: string, path: string, auth: Auth, summary: string][] = [
   ["get", "/health/live", "public", "Liveness probe"],
+  [
+    "get",
+    "/api/v1/analytics/ci-health",
+    "session",
+    "Workflow trends and retry-confirmed JUnit failures",
+  ],
+  [
+    "get",
+    "/api/v1/analytics/ci-cost",
+    "session",
+    "Measured managed-runner time by architecture",
+  ],
+  [
+    "get",
+    "/api/v1/analytics/ci-health/weekly.md",
+    "session",
+    "Download the weekly CI health summary",
+  ],
   ["get", "/api/v1/setup/readiness", "session", "CI setup checklist"],
   [
     "get",
