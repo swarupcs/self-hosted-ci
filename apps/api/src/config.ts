@@ -113,6 +113,7 @@ export const envSchema = z.object({
     .min(30)
     .max(10080)
     .optional(),
+  CI_LINODE_ENROLLMENT_SSH: z.string().max(4096).optional(),
   CI_LINODE_DEMAND: z.string().max(4096).optional(),
   CI_LINODE_PROVISION: z.string().max(4096).optional(),
   CI_LINODE_PROVISION_TOKEN: z.string().min(1).max(512).optional(),

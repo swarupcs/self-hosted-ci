@@ -16,6 +16,8 @@ import { conflict, HttpError, notFound } from "./errors.js";
 import { audit, enqueue } from "./queue.js";
 import { cipher } from "./crypto.js";
 import { revokeWorkerAccess } from "./worker-access.js";
+import type { SshReview } from "./enrollment-ssh.js";
+import { managedEnrollmentKey } from "./worker-enrollment.js";
 import { recentAuth } from "./routes/auth.js";
 import { readSettings, workerHealth } from "./scheduler.js";
 import {
@@ -565,15 +567,58 @@ function summary(op: Operation | undefined) {
   };
 }
 
+/** Requires the cloud lifecycle advisory lock and the target worker row lock. */
+export async function approveCloudEnrollmentTarget(
+  c: PoolClient,
+  env: Environment,
+  review: SshReview,
+  transport: typeof fetch,
+) {
+  const configured = setup(env);
+  if (!configured || review.publicKey === configured.plan.sshPublicKey)
+    return false;
+  const row = (
+    await c.query("SELECT value FROM scheduler_state WHERE key=$1", [
+      prefix + review.workerId,
+    ])
+  ).rows[0];
+  const op = operation.safeParse(row?.value).data;
+  if (
+    op?.state !== "ready" ||
+    op.instanceId !== review.instanceId ||
+    op.account !== configured.plan.account ||
+    op.templateHash !== configured.hash ||
+    !fresh(await server(c, review.workerId))
+  )
+    return false;
+  const api = client(configured.token, transport);
+  const account = providerAccount.safeParse(
+    await data(await api("/account")),
+  ).data;
+  if (account?.euuid !== op.account) return false;
+  const path = "/linode/instances/" + op.instanceId;
+  const raw = await data(await api(path));
+  const actual = owned(raw, op);
+  const addresses = z.object({ ipv4: z.array(z.string()) }).safeParse(raw)
+    .data?.ipv4;
+  if (actual?.status !== "running" || !addresses?.includes(review.address))
+    return false;
+  const attached = z
+    .object({ data: z.array(firewall).length(1), results: z.literal(1) })
+    .safeParse(await data(await api(path + "/firewalls"))).data;
+  return attached?.data[0]?.id === op.firewall;
+}
+
 export function cloudWorkerRoutes(db: DB, env: Environment): express.Router {
   const router = express.Router();
   router.get("/servers/:id/cloud-worker", async (req, res) => {
     const id = z.uuid().parse(req.params.id);
     const row = (
       await db.pool.query(
-        `SELECT s.mode,s.state,s.credential_hash IS NOT NULL OR s.heartbeat_at IS NOT NULL AS enrolled,p.value
-       FROM servers s LEFT JOIN scheduler_state p ON p.key=$2 WHERE s.id=$1`,
-        [id, prefix + id],
+        `SELECT s.mode,s.state,s.credential_hash IS NOT NULL OR s.heartbeat_at IS NOT NULL AS enrolled,p.value,e.value->>'state' AS enrollment
+       FROM servers s LEFT JOIN scheduler_state p ON p.key=$2
+       LEFT JOIN scheduler_state e ON e.key=$3 WHERE s.id=$1`,
+        [id, prefix + id, managedEnrollmentKey + id],
       )
     ).rows[0];
     if (!row) throw notFound("Unknown server");
@@ -597,6 +642,7 @@ export function cloudWorkerRoutes(db: DB, env: Environment): express.Router {
           }
         : null,
       operation: summary(stored),
+      enrollment: row.enrollment ?? null,
     });
   });
   router.post(

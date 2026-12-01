@@ -9,7 +9,7 @@ RUN pnpm install --frozen-lockfile && pnpm build:engine && pnpm build:packages &
 FROM node:24-bookworm-slim
 ENV NODE_ENV=production PORT=4000
 WORKDIR /app
-RUN apt-get update && apt-get install -y --no-install-recommends libldap-2.5-0 liblz4-1 libzstd1 libssl3 libgssapi-krb5-2 libreadline8 libxml2 && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends libldap-2.5-0 liblz4-1 libzstd1 libssl3 libgssapi-krb5-2 libreadline8 libxml2 openssh-client && rm -rf /var/lib/apt/lists/*
 COPY --from=postgres-tools /usr/lib/postgresql/18/bin/pg_dump /usr/local/bin/pg_dump
 COPY --from=postgres-tools /usr/lib/postgresql/18/bin/pg_restore /usr/local/bin/pg_restore
 COPY --from=postgres-tools /ci-pg-libraries/ /usr/local/lib/

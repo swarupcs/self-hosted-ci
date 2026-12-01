@@ -4,6 +4,8 @@ import { database, migrate } from "../../packages/database/src/index.js";
 import { createApp } from "../../apps/api/src/app.js";
 import { csrfToken } from "../../apps/api/src/auth.js";
 import { scaleRunnerPool } from "../../apps/api/src/autoscaling.js";
+import { reconcileManagedEnrollment } from "../../apps/api/src/cloud-enrollment.js";
+import { pinnedSshArgs, sshReview } from "../../apps/api/src/enrollment-ssh.js";
 import { reconcileCloudWorkers } from "../../apps/api/src/cloud-workers.js";
 import { envSchema } from "../../apps/api/src/config.js";
 import { hash } from "../../apps/api/src/crypto.js";
@@ -152,6 +154,7 @@ it.skipIf(!url)(
       type: plan.type,
       disk_encryption: "enabled",
       interface_generation: "legacy_config",
+      ipv4: ["9.9.9.70"],
     });
     try {
       await base.pool.query(`CREATE SCHEMA ${namespace}`);
@@ -423,11 +426,68 @@ it.skipIf(!url)(
         "INSERT INTO server_enrollment_tokens(token_hash,server_id,expires_at) VALUES($1,$2,now()+interval '1 hour')",
         [hash(token), automatic],
       );
-      const enrolled = await runner
-        .post("/api/v1/agent/enroll")
-        .send({ token })
-        .expect(200);
-      const credential = "Bearer " + enrolled.body.credential;
+      const review = sshReview.parse({
+        workerId: automatic,
+        instanceId: 123,
+        address: "9.9.9.70",
+        hostKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI" + "A".repeat(43),
+        publicKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI" + "B".repeat(43),
+        identityFile: "/run/secrets/ci-enrollment",
+      });
+      expect(
+        sshReview.safeParse({ ...review, address: "169.254.169.254" }).success,
+      ).toBe(false);
+      const args = pinnedSshArgs(review, "/tmp/scratch/known_hosts");
+      expect(args).toEqual(
+        expect.arrayContaining([
+          "StrictHostKeyChecking=yes",
+          "IdentitiesOnly=yes",
+          "IdentityAgent=none",
+          "root@9.9.9.70",
+          "self-hosted-ci-enroll",
+        ]),
+      );
+      let sends = 0;
+      let credential = "";
+      const submit = async (actual: typeof review, secret: string) => {
+        sends++;
+        expect(actual).toEqual(review);
+        expect(secret).toMatch(/^[A-Za-z0-9_-]{43}$/);
+        expect(JSON.stringify((await operation()).body)).not.toContain(secret);
+        await post("/api/v1/servers/" + automatic + "/enrollment", {}).expect(
+          409,
+        );
+        await runner.post("/api/v1/agent/enroll").send({ token }).expect(401);
+        const enrolled = await runner
+          .post("/api/v1/agent/enroll")
+          .send({ token: secret })
+          .expect(200);
+        expect(enrolled.body.serverId).toBe(automatic);
+        await runner
+          .post("/api/v1/agent/enroll")
+          .send({ token: secret })
+          .expect(401);
+        credential = "Bearer " + enrolled.body.credential;
+        return false; // Simulate a dropped SSH response after token redemption.
+      };
+      const enrollSsh = (approved = review) =>
+        reconcileManagedEnrollment(
+          db,
+          {
+            ...autoSettings,
+            CI_LINODE_ENROLLMENT_SSH: JSON.stringify(approved),
+          },
+          transport,
+          submit,
+          async () => true,
+        );
+      await enrollSsh({ ...review, address: "9.9.9.71" });
+      await enrollSsh({ ...review, instanceId: 321 });
+      expect(sends).toBe(0);
+      expect((await operation()).body.enrollment).toBeNull();
+      await Promise.all([enrollSsh(), enrollSsh()]);
+      expect(sends).toBe(1);
+      expect((await operation()).body.enrollment).toBe("failed");
       const runnerName = "personal-ci-4102-node-amd64-000000000000";
       const heartbeat = (
         scheduling: string,
@@ -462,6 +522,9 @@ it.skipIf(!url)(
       await db.pool.query("UPDATE jobs SET status='completed' WHERE id=4102");
       await expireIdle();
       await heartbeat("enabled").expect(200);
+      await enrollSsh();
+      expect((await operation()).body.enrollment).toBe("completed");
+      expect(sends).toBe(1);
       await retireIdle();
       expect((await operation()).body.operation.state).toBe("ready");
       await db.pool.query(

@@ -1,4 +1,5 @@
 import { collectOwnerAlerts, deliverOwnerAlerts } from "./owner-alerts.js";
+import { reconcileManagedEnrollment } from "./cloud-enrollment.js";
 import { reconcileCloudWorkers } from "./cloud-workers.js";
 import { reconcileCloudPower } from "./cloud-power.js";
 import { reconcilePreviews } from "./previews.js";
@@ -275,6 +276,23 @@ const cloudWorkers = coalescedTask(
 );
 const cloudWorkersTimer = setInterval(() => cloudWorkers.wake(), 30_000);
 cloudWorkers.wake();
+const enrollmentAbort = new AbortController();
+const cloudEnrollment = coalescedTask(
+  async () => {
+    if (!stopping && sync)
+      await reconcileManagedEnrollment(
+        db,
+        env,
+        fetch,
+        undefined,
+        undefined,
+        enrollmentAbort.signal,
+      );
+  },
+  () => log.warn("Managed Linode enrollment deferred"),
+);
+const cloudEnrollmentTimer = setInterval(() => cloudEnrollment.wake(), 30_000);
+cloudEnrollment.wake();
 const previews = coalescedTask(
   async () => {
     if (!stopping) await reconcilePreviews(db, env, sync);
@@ -319,6 +337,8 @@ async function shutdown() {
   clearInterval(previewTimer);
   clearInterval(scalingTimer);
   clearInterval(cloudWorkersTimer);
+  clearInterval(cloudEnrollmentTimer);
+  enrollmentAbort.abort();
   clearInterval(cacheTimer);
   clearInterval(failureTimer);
   clearInterval(taskTimer);
@@ -343,6 +363,7 @@ async function shutdown() {
     previews.busy ||
     scaling.busy ||
     cloudWorkers.busy ||
+    cloudEnrollment.busy ||
     automation.busy
   )
     await new Promise((r) => setTimeout(r, 100));

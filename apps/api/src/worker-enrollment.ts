@@ -1,5 +1,7 @@
 import { z } from "zod";
 
+export const managedEnrollmentKey = "ci-managed-enrollment:";
+
 const request = z.strictObject({
   commit: z.string().regex(/^[0-9a-f]{40}$/),
   checksum: z.string().regex(/^[0-9a-f]{64}$/),

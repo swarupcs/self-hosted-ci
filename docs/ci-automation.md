@@ -174,3 +174,68 @@ scheduling is paused after fencing, the server stays decommissioned and
 provider retirement waits. An administrator can restore the policy or
 confirm **Retire Linode worker** to complete the operation. A slot remains
 reserved when provider deletion cannot be confirmed.
+
+## Enroll a managed Linode through pinned SSH
+
+This optional path uses the same scoped, 15-minute one-time enrollment
+token as the interactive bootstrap. A worker must be dedicated, previously
+unenrolled and recorded as ready under the current managed Linode template.
+Prepare a disposable worker image specifically for this path before enabling
+it. Deployment requires an independently verified Ed25519 SSH host key for
+the exact Linode. Generate unique host keys on first boot and obtain the
+instance's key through a trusted provider console or provisioning process.
+An unauthenticated `ssh-keyscan` result is insufficient.
+
+On the **reviewed image**, prepare the following files as root. Use a
+dedicated Ed25519 enrollment key, separate from the operator key configured
+in `CI_LINODE_PROVISION.sshPublicKey`. Give its public key only the following
+restricted entry in root's `authorized_keys`, and restrict ingress to the
+control plane in the reviewed firewall.
+
+```text
+restrict,command="/usr/local/sbin/self-hosted-ci-managed-enroll" ssh-ed25519 ENROLLMENT_PUBLIC_KEY_BASE64
+```
+
+Install `scripts/enroll-managed-worker.sh` as the root-owned executable at
+`/usr/local/sbin/self-hosted-ci-managed-enroll`. Prepare the root-owned
+`/etc/self-hosted-ci-managed-enrollment` directory with mode `0700` and these
+regular files with mode `0600`.
+
+| File            | Contents                                                              |
+| --------------- | --------------------------------------------------------------------- |
+| `api-origin`    | Reviewed HTTPS origin of the control plane                            |
+| `install-mode`  | `reuse-existing-runtime` or `fresh-install` for a fresh host          |
+| `config.yaml`   | Reviewed dedicated worker configuration and immutable runner profiles |
+| `source.tar.gz` | Reviewed repository source archive with one top-level directory       |
+| `source.sha256` | Independently verified SHA-256 of that archive, in lowercase hex      |
+
+The forced command verifies the archive before passing the token to the
+existing installer. Prepare the image without an enrolled identity, shared
+SSH host keys, or CI credentials. Keep the wrapper, source archive and
+configuration under root ownership and outside runner mounts.
+
+On the **control plane**, mount the enrollment private key read-only, owned by
+the API process and readable only by that account. Set
+`CI_LINODE_ENROLLMENT_SSH` to a protected JSON object with these values.
+
+| Field          | Contents                                                       |
+| -------------- | -------------------------------------------------------------- |
+| `workerId`     | Exact dedicated server UUID in the control plane               |
+| `instanceId`   | Numeric Linode ID from the managed worker record               |
+| `address`      | Reviewed public IPv4 address currently assigned to that Linode |
+| `hostKey`      | Exact independently verified `ssh-ed25519 BASE64` host key     |
+| `publicKey`    | Separate `ssh-ed25519 BASE64` enrollment public key            |
+| `identityFile` | Absolute path to the mounted enrollment private key            |
+
+After the configuration is present, the controller verifies the current
+provider account, instance ownership, public address and firewall. It
+replaces any earlier unused enrollment tokens, commits a single attempt,
+and sends the new token only on SSH stdin after strict host-key verification.
+A running worker heartbeat confirms completion. Inspect **Servers →
+Configuration → Managed enrollment** for the result. A failed or interrupted
+attempt is kept on record and the controller never submits another attempt
+for that worker. Inspect the worker before using the existing manual
+enrollment flow. If the token was redeemed before the installer stopped,
+repair the existing identity and services instead of re-enrolling. This
+feature requires a live staging trial of the reviewed image and the host
+identity verification process.

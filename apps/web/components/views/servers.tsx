@@ -1777,6 +1777,7 @@ function CloudWorker({
         planHash?: string;
         plan: Plan | null;
         operation: Operation | null;
+        enrollment: string | null;
       }>(path),
     refetchInterval: (query) => (query.state.data?.enabled ? 5000 : false),
   });
@@ -1801,6 +1802,7 @@ function CloudWorker({
       <KeyValues
         entries={[
           ["Status", op?.state],
+          ["Managed enrollment", controls.enrollment],
           ["Retirement", op?.automaticRetirement ? "Automatic" : null],
           [
             "Requested by",
@@ -1822,12 +1824,16 @@ function CloudWorker({
         ]}
       />
       {op?.issue && <p role="status">{op.issue}</p>}
-      {op?.state === "ready" && controls.eligible && (
-        <p>
-          Use the reviewed enrollment command and a fresh one-time token to
-          enroll this VM.
-        </p>
-      )}
+      {op?.state === "ready" &&
+        controls.eligible &&
+        !["submitted", "awaiting-heartbeat"].includes(
+          controls.enrollment ?? "",
+        ) && (
+          <p>
+            Use the reviewed enrollment command and a fresh one-time token to
+            enroll this VM.
+          </p>
+        )}
       <div className="actions">
         {canCreate && (
           <Confirm

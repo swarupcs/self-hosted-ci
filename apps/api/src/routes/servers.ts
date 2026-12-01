@@ -24,7 +24,10 @@ import {
 } from "../profile-seed.js";
 import { autoscaleWorkerKey } from "../cloud-power.js";
 import { revokeWorkerAccess } from "../worker-access.js";
-import { workerEnrollmentCommand } from "../worker-enrollment.js";
+import {
+  managedEnrollmentKey,
+  workerEnrollmentCommand,
+} from "../worker-enrollment.js";
 import {
   resolveCatalogUpgrade,
   workerReleaseCatalog,
@@ -714,6 +717,18 @@ export function servers(
         ["revoked", "decommissioned"].includes(s.state)
       )
         throw conflict("Only pending servers can receive enrollment tokens");
+      if (
+        (
+          await c.query(
+            `SELECT 1 FROM scheduler_state WHERE key=$1 AND value->>'state' IN ('submitted','awaiting-heartbeat')
+         AND (value->>'deadline')::timestamptz>now()`,
+            [managedEnrollmentKey + id],
+          )
+        ).rowCount
+      )
+        throw conflict(
+          "Managed enrollment is in progress. Wait for the attempt to finish or expire.",
+        );
       const tokens = schema.serverEnrollmentTokens;
       await tx.delete(tokens).where(eq(tokens.serverId, id));
       await tx.insert(tokens).values({
