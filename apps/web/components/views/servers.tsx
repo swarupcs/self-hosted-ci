@@ -1765,6 +1765,7 @@ function CloudWorker({
     label: string;
     instanceId?: number;
     issue?: string;
+    triggeredByQueue?: boolean;
   };
   const q = useQuery({
     queryKey: ["cloud-worker", server.id],
@@ -1776,7 +1777,7 @@ function CloudWorker({
         plan: Plan | null;
         operation: Operation | null;
       }>(path),
-    refetchInterval: (query) => (query.state.data?.operation ? 5000 : false),
+    refetchInterval: (query) => (query.state.data?.enabled ? 5000 : false),
   });
   if (q.isError) return <Failure error={q.error} retry={() => q.refetch()} />;
   const controls = q.data;
@@ -1799,6 +1800,14 @@ function CloudWorker({
       <KeyValues
         entries={[
           ["Status", op?.state],
+          [
+            "Requested by",
+            op
+              ? op.triggeredByQueue
+                ? "Queue demand"
+                : "Administrator"
+              : null,
+          ],
           ["Provider label", op?.label],
           ["Instance ID", op?.instanceId],
           ["Region and plan", `${plan.region} · ${plan.type}`],

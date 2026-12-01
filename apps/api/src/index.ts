@@ -261,7 +261,15 @@ const scaling = coalescedTask(
 const scalingTimer = setInterval(() => scaling.wake(), 60_000);
 const cloudWorkers = coalescedTask(
   async () => {
-    if (!stopping) await reconcileCloudWorkers(db, env);
+    if (!stopping)
+      await reconcileCloudWorkers(
+        db,
+        env,
+        fetch,
+        sync && Date.now() >= sync.github.blockedUntil
+          ? (sync.github.c.instance?.name ?? "personal-ci")
+          : undefined,
+      );
   },
   () => log.warn("Managed Linode worker reconciliation deferred"),
 );

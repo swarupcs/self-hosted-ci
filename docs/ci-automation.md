@@ -100,6 +100,50 @@ confirm the name. The controller checks decommissioning, credentials,
 switches, runner cleanup, reservations and instance ownership again. It
 requests shutdown and deletes the VM and its disks only after the provider
 reports it offline. Existing Linodes from the power-control configuration
-are outside this lifecycle. Enrollment and the decision to create or retire
-a VM remain operator-approved. Verify this flow in a disposable provider
+are outside this lifecycle. Enrollment, direct creation, and retirement require administrator approval. Verify this flow in a disposable provider
 account before enabling it for production use.
+
+## Provision a Linode from queue demand
+
+Configure managed Linode creation and review a new dedicated server entry
+before enabling demand-driven creation. Leave its enrollment token unused.
+In the protected API environment, set `CI_LINODE_DEMAND` to a JSON object
+with these fields.
+
+| Field           | Value                                                                            |
+| --------------- | -------------------------------------------------------------------------------- |
+| `workerId`      | UUID of the newly added dedicated server entry                                   |
+| `repositoryIds` | Allowlist of up to 20 immutable private GitHub repository IDs as decimal strings |
+| `profile`       | Name of one reviewed, centrally approved runner profile                          |
+| `architecture`  | Native architecture of the approved image, `amd64` or `arm64`                    |
+| `image`         | Exact approved runner image digest installed on the private VM image             |
+
+Include the worker UUID and its rate in `CI_AUTOSCALE.workerHourlyCents`.
+The rate must cover the per-worker compute ceiling from the managed Linode
+template, rounded up to whole cents. For example, a ceiling of 20,000
+millionths of a dollar per worker requires a rate of at least 2 cents per
+hour. Both the Linode slot ceiling and the autoscaler pool budget apply.
+
+Start with `CI_AUTOSCALE.apply=false` and check **Planning → Runner
+autoscaling** for a **Provision** recommendation. Setting `apply=true`
+authorizes billing for the reviewed slot. The scheduler must be in automatic
+mode with space under its global runner limit. The triggering job must be
+past the existing waiting threshold, recently synchronized from GitHub,
+eligible under the latest repository policy, unreserved, and compatible with both the reviewed profile and
+worker assignment. Compatible existing capacity and affordable enrolled
+spares take precedence. The controller does not open another automatic
+slot while a managed VM is still being set up or awaiting enrollment.
+
+Before submitting, the controller checks that the triggering job is still
+eligible and that the advertised Linode plan fits the reviewed profile and
+server reserves. A pause, GitHub backoff, closed job, policy change, or
+changed template withholds new billing. Once a create is submitted, the
+controller continues checking its provider outcome. Open the server's
+**Configuration** tab to see the queue request and any blocker. Cancel a
+request before submission to disarm that server entry. An existing or
+cancelled lifecycle record cannot be automatically rearmed. Review a new
+dedicated entry before authorizing another automatic creation.
+
+When the VM is ready, complete the normal one-time bootstrap enrollment
+and check worker readiness. Unattended delivery of enrollment credentials
+and retirement without administrator approval remain open.

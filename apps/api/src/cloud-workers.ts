@@ -3,12 +3,25 @@ import express from "express";
 import type { PoolClient } from "pg";
 import { z } from "zod";
 import { transaction, type DB } from "@self-hosted-ci/database";
-import { pendingSwitchStates } from "@self-hosted-ci/shared";
+import {
+  compatible,
+  selectCandidates,
+  image,
+  serverConfigSchema,
+  pendingSwitchStates,
+  type SchedulerSettings,
+} from "@self-hosted-ci/shared";
 import type { Environment } from "./config.js";
 import { conflict, HttpError, notFound } from "./errors.js";
 import { audit } from "./queue.js";
 import { recentAuth } from "./routes/auth.js";
 import { readSettings } from "./scheduler.js";
+import {
+  loadAutoscaleJobs,
+  parseAutoscaling,
+  type ScaleDemandJob,
+} from "./autoscaling-policy.js";
+import { autoscaleWorkerKey, cloudPowerSettings } from "./cloud-power.js";
 
 export const cloudWorkerKey = "ci-managed-worker:";
 const prefix = cloudWorkerKey;
@@ -33,6 +46,17 @@ const identity = template
     firewall: true,
   })
   .strip();
+const demandConfig = z.strictObject({
+  workerId: z.uuid(),
+  repositoryIds: z
+    .array(z.string().regex(/^[1-9][0-9]{0,17}$/))
+    .min(1)
+    .max(20),
+  profile: slug,
+  architecture: z.enum(["amd64", "arm64"]),
+  image,
+});
+type DemandConfig = z.infer<typeof demandConfig>;
 const operation = identity.extend({
   request: z.uuid(),
   templateHash: z.string(),
@@ -48,6 +72,13 @@ const operation = identity.extend({
   ]),
   instanceId: providerId.optional(),
   issue: z.string().optional(),
+  demand: z
+    .object({
+      jobId: z.string().regex(/^[1-9][0-9]{0,18}$/),
+      routingLabel: slug,
+      reviewHash: z.string(),
+    })
+    .optional(),
 });
 type Operation = z.infer<typeof operation>;
 type Provider = ReturnType<typeof client>;
@@ -70,6 +101,9 @@ const firewall = z.object({
 });
 const planPrice = z.object({
   id: slug,
+  vcpus: z.number().int().positive().optional(),
+  memory: z.number().int().positive().optional(),
+  disk: z.number().int().positive().optional(),
   price: z.object({ hourly: z.number().positive() }),
   region_prices: z.array(z.object({ id: slug, hourly: z.number().positive() })),
 });
@@ -141,6 +175,16 @@ function owned(raw: unknown, op: Operation) {
     : undefined;
 }
 
+export async function tryLockCloudWorkers(c: PoolClient) {
+  return (
+    (
+      await c.query<{ locked: boolean }>(
+        "SELECT pg_try_advisory_xact_lock(3458102) AS locked",
+      )
+    ).rows[0]?.locked === true
+  );
+}
+
 async function lock(c: PoolClient) {
   await c.query("SELECT pg_advisory_xact_lock(3458102)");
 }
@@ -156,7 +200,7 @@ async function save(c: PoolClient, id: string, op: Operation) {
 async function server(c: PoolClient, id: string) {
   return (
     await c.query(
-      `SELECT s.id,s.name,s.state,s.mode,s.credential_hash,s.heartbeat_at,
+      `SELECT s.id,s.name,s.priority,s.configuration,s.state,s.mode,s.credential_hash,s.heartbeat_at,
        EXISTS(SELECT 1 FROM job_reservations WHERE server_id=s.id) AS reserved,
        EXISTS(SELECT 1 FROM runner_instances WHERE server_id=s.id AND state NOT IN ('destroyed','failed')) AS runners,
        EXISTS(SELECT 1 FROM server_credentials WHERE server_id=s.id) AS credentials,
@@ -202,6 +246,289 @@ async function safeToRetire(c: PoolClient, id: string) {
   );
 }
 
+async function newRequest(
+  c: PoolClient,
+  configured: NonNullable<ReturnType<typeof setup>>,
+) {
+  const { plan } = configured;
+  const hourlyLimit = Math.floor(
+    plan.maximumHourlyMicros / plan.maximumWorkers,
+  );
+  const used = (
+    await c.query<{ count: number; hourly: string }>(
+      `SELECT count(*)::int AS count,coalesce(sum((value->>'hourlyLimit')::bigint),0)::text AS hourly
+       FROM scheduler_state WHERE key LIKE $1 AND value->>'state' NOT IN ('retired','cancelled')`,
+      [prefix + "%"],
+    )
+  ).rows[0]!;
+  if (
+    used.count >= plan.maximumWorkers ||
+    Number(used.hourly) + hourlyLimit > plan.maximumHourlyMicros
+  )
+    return;
+  return {
+    ...identity.parse(plan),
+    request: randomUUID(),
+    templateHash: configured.hash,
+    hourlyLimit,
+    state: "requested" as const,
+  };
+}
+
+export function cloudDemandConfig(env: Environment) {
+  if (
+    !env.CI_LINODE_DEMAND ||
+    !env.CI_LINODE_PROVISION ||
+    !env.CI_LINODE_PROVISION_TOKEN
+  )
+    return;
+  try {
+    return demandConfig.parse(JSON.parse(env.CI_LINODE_DEMAND));
+  } catch {
+    return undefined;
+  }
+}
+
+const hashDemand = (review: DemandConfig) =>
+  createHash("sha256").update(JSON.stringify(review)).digest("hex");
+
+type DemandCapacity = {
+  reserveCpu: number;
+  reserveMemoryMb: number;
+  minimumFreeDiskGb: number;
+  cpu: number;
+  memoryMb: number;
+  diskGb: number;
+};
+
+async function reviewedCapacity(
+  c: PoolClient,
+  review: DemandConfig,
+  worker: Awaited<ReturnType<typeof server>>,
+): Promise<DemandCapacity | undefined> {
+  const configuration = serverConfigSchema.safeParse(
+    worker?.configuration,
+  ).data;
+  if (!configuration) return;
+  const {
+    rows: [p],
+  } = await c.query<{ cpu: number; memory_mb: number; disk_gb: number }>(
+    "SELECT cpu,memory_mb,disk_gb FROM runner_profiles WHERE name=$1 AND architecture=$2 AND image=$3 AND approved FOR SHARE",
+    [review.profile, review.architecture, review.image],
+  );
+  if (!p) return;
+  const { reserveCpu, reserveMemoryMb, minimumFreeDiskGb } = configuration;
+  return {
+    reserveCpu,
+    reserveMemoryMb,
+    minimumFreeDiskGb,
+    cpu: p.cpu,
+    memoryMb: p.memory_mb,
+    diskGb: p.disk_gb,
+  };
+}
+
+function matchesDemand(
+  review: DemandConfig,
+  settings: SchedulerSettings,
+  worker: Awaited<ReturnType<typeof server>>,
+  candidate: ScaleDemandJob,
+  instance: string,
+  activePollSeconds: number,
+) {
+  const { job, policy } = candidate;
+  return (
+    Date.now() - job.refreshed_at.getTime() <=
+      Math.max(120, activePollSeconds * 3) * 1000 &&
+    review.repositoryIds.includes(job.repo_id) &&
+    job.metadata.visibility === "private" &&
+    job.metadata.private === true &&
+    job.metadata.installed === true &&
+    (!policy.profile || policy.profile === review.profile) &&
+    compatible(job.labels, review.profile, review.architecture, instance) &&
+    !!selectCandidates(settings, policy, [
+      {
+        id: worker.id,
+        name: worker.name,
+        priority: worker.priority,
+        state: worker.state,
+        architecture: review.architecture,
+        healthy: true,
+        load: 0,
+      },
+    ]).servers.length
+  );
+}
+
+/** Called with the cloud advisory lock and scheduler settings row already locked. */
+export async function requestCloudForDemand(
+  c: PoolClient,
+  env: Environment,
+  review: DemandConfig,
+  settings: SchedulerSettings,
+  jobs: ScaleDemandJob[],
+  instance: string,
+  hourlyCents: number,
+  scaling: NonNullable<ReturnType<typeof parseAutoscaling>>,
+) {
+  const configured = setup(env);
+  if (!configured || cloudPowerSettings(env)?.instances[review.workerId])
+    return;
+  const worker = await server(c, review.workerId);
+  if (
+    !fresh(worker) ||
+    review.workerId === settings.activeServerId ||
+    review.workerId === settings.failover.fallbackServerId
+  )
+    return;
+  const pending = (
+    await c.query(
+      `SELECT 1 FROM scheduler_state s JOIN servers w ON s.key=$1||w.id::text
+     WHERE w.id=$2 OR s.value->>'state' IN ('requested','submitted','booting')
+       OR (s.value->>'state'='ready' AND w.credential_hash IS NULL) LIMIT 1`,
+      [prefix, review.workerId],
+    )
+  ).rowCount;
+  if (pending || !(await reviewedCapacity(c, review, worker))) return;
+  if (
+    (
+      await c.query(
+        "SELECT 1 FROM server_switch_operations WHERE state=ANY($1::text[]) LIMIT 1",
+        [pendingSwitchStates],
+      )
+    ).rowCount
+  )
+    return;
+  const candidate = jobs.find((job) =>
+    matchesDemand(
+      review,
+      settings,
+      worker,
+      job,
+      instance,
+      env.GITHUB_ACTIVE_POLL_SECONDS,
+    ),
+  );
+  if (!candidate) return;
+  const op = await newRequest(c, configured);
+  const rate = scaling.workerHourlyCents[review.workerId];
+  if (
+    !op ||
+    !rate ||
+    rate < Math.ceil(op.hourlyLimit / 10_000) ||
+    hourlyCents + rate > scaling.hourlyBudgetCents
+  )
+    return;
+  if (scaling.apply) {
+    await save(c, review.workerId, {
+      ...op,
+      demand: {
+        jobId: candidate.job.id,
+        routingLabel: instance,
+        reviewHash: hashDemand(review),
+      },
+    });
+    await audit(
+      c,
+      "scheduler",
+      "cloud.worker.demand-requested",
+      review.workerId,
+      { jobId: candidate.job.id, repositoryId: candidate.job.repo_id },
+    );
+  }
+  return { name: worker.name as string };
+}
+
+async function validateDemand(
+  c: PoolClient,
+  env: Environment,
+  op: Operation,
+  id: string,
+  routingLabel: string | undefined,
+  lockJob = false,
+): Promise<DemandCapacity | undefined> {
+  const review = cloudDemandConfig(env);
+  const scaling = parseAutoscaling(env.CI_AUTOSCALE);
+  const demand = op.demand;
+  if (
+    !demand ||
+    !review ||
+    !scaling?.apply ||
+    id !== review.workerId ||
+    routingLabel !== demand.routingLabel ||
+    demand.reviewHash !== hashDemand(review) ||
+    cloudPowerSettings(env)?.instances[id]
+  )
+    return;
+  const settings = readSettings(
+    (
+      await c.query(
+        "SELECT value FROM system_settings WHERE key='scheduler' FOR UPDATE",
+      )
+    ).rows[0]?.value,
+  );
+  if (
+    settings.paused ||
+    settings.mode !== "automatic" ||
+    id === settings.activeServerId ||
+    id === settings.failover.fallbackServerId
+  )
+    return;
+  const worker = await server(c, id);
+  if (!fresh(worker)) return;
+  const {
+    rows: [limits],
+  } = await c.query<{ reserved: number; switching: boolean }>(
+    `SELECT (SELECT count(*)::int FROM job_reservations) AS reserved,
+      EXISTS(SELECT 1 FROM server_switch_operations WHERE state=ANY($1::text[])) AS switching`,
+    [pendingSwitchStates],
+  );
+  if (!limits || limits.switching || limits.reserved >= settings.maximum)
+    return;
+  const rate = scaling.workerHourlyCents[id] ?? 0;
+  const priced = (
+    await c.query<{ id: string }>(
+      `SELECT w.id FROM servers w LEFT JOIN scheduler_state s ON s.key=$1||w.id::text
+     LEFT JOIN scheduler_state p ON p.key=$3||w.id::text
+     WHERE w.id<>$2 AND (w.state IN ('active','standby','draining') OR
+       s.value->>'state' IN ('cloud-starting','cloud-stopping') OR
+       p.value->>'state' NOT IN ('cancelled','retired'))`,
+      [autoscaleWorkerKey, id, prefix],
+    )
+  ).rows;
+  const fleetCents = priced.reduce(
+    (sum, worker) => sum + (scaling.workerHourlyCents[worker.id] ?? 0),
+    0,
+  );
+  if (
+    rate < Math.ceil(op.hourlyLimit / 10_000) ||
+    fleetCents + rate > scaling.hourlyBudgetCents
+  )
+    return;
+  const jobs = await loadAutoscaleJobs(
+    c,
+    settings,
+    scaling.waitSeconds,
+    demand.routingLabel,
+    demand.jobId,
+    lockJob,
+  );
+  if (
+    !jobs.some((candidate) =>
+      matchesDemand(
+        review,
+        settings,
+        worker,
+        candidate,
+        demand.routingLabel,
+        env.GITHUB_ACTIVE_POLL_SECONDS,
+      ),
+    )
+  )
+    return;
+  return reviewedCapacity(c, review, worker);
+}
+
 function summary(op: Operation | undefined) {
   if (!op) return null;
   return {
@@ -214,6 +541,7 @@ function summary(op: Operation | undefined) {
     firewall: op.firewall,
     hourlyLimit: op.hourlyLimit,
     issue: op.issue,
+    triggeredByQueue: !!op.demand,
   };
 }
 
@@ -294,31 +622,11 @@ export function cloudWorkerRoutes(db: DB, env: Environment): express.Router {
             throw conflict("This server already has a cloud lifecycle record");
           if (!fresh(worker))
             throw conflict("Use a newly added, unenrolled dedicated worker");
-          const { plan } = configured;
-          const hourlyLimit = Math.floor(
-            plan.maximumHourlyMicros / plan.maximumWorkers,
-          );
-          const used = (
-            await c.query<{ count: number; hourly: string }>(
-              `SELECT count(*)::int AS count,coalesce(sum((value->>'hourlyLimit')::bigint),0)::text AS hourly
-           FROM scheduler_state WHERE key LIKE $1 AND value->>'state' NOT IN ('retired','cancelled')`,
-              [prefix + "%"],
-            )
-          ).rows[0]!;
-          if (
-            used.count >= plan.maximumWorkers ||
-            Number(used.hourly) + hourlyLimit > plan.maximumHourlyMicros
-          )
+          op = await newRequest(c, configured);
+          if (!op)
             throw conflict(
               "The managed worker count or hourly compute budget is exhausted",
             );
-          op = {
-            ...identity.parse(plan),
-            request: randomUUID(),
-            templateHash: configured.hash,
-            hourlyLimit,
-            state: "requested",
-          };
         } else {
           if (!op || op.account !== configured.plan.account)
             throw conflict(
@@ -353,7 +661,11 @@ export function cloudWorkerRoutes(db: DB, env: Environment): express.Router {
   return router;
 }
 
-async function launchChecks(api: Provider, op: Operation) {
+async function launchChecks(
+  api: Provider,
+  op: Operation,
+  capacity?: DemandCapacity,
+) {
   const [account, plan, settings, rules] = await Promise.all([
     api("/account").then(data),
     api("/linode/types/" + op.type).then(data),
@@ -375,6 +687,17 @@ async function launchChecks(api: Provider, op: Operation) {
     Math.ceil(price * 1_000_000) > op.hourlyLimit
   )
     return "The advertised hourly compute price is unavailable or above the approved limit";
+  if (
+    capacity &&
+    (!entry.vcpus ||
+      !entry.memory ||
+      !entry.disk ||
+      entry.vcpus - capacity.reserveCpu <
+        (entry.vcpus <= 2 ? Math.min(capacity.cpu, 1.5) : capacity.cpu) ||
+      entry.memory - capacity.reserveMemoryMb < capacity.memoryMb ||
+      entry.disk / 1024 - capacity.minimumFreeDiskGb < capacity.diskGb)
+  )
+    return "The provider plan lacks capacity for the reviewed runner profile and reserves";
   if (firewall.safeParse(rules).data?.id !== op.firewall)
     return "The reviewed Linode firewall must be enabled with a default DROP inbound policy";
 }
@@ -383,16 +706,13 @@ export async function reconcileCloudWorkers(
   db: DB,
   env: Environment,
   transport = fetch,
+  routingLabel?: string,
 ) {
   const configured = setup(env);
   if (!configured) return;
   const api = client(configured.token, transport);
   const create = await transaction(db, async (c) => {
-    if (
-      !(await c.query("SELECT pg_try_advisory_xact_lock(3458102) AS locked"))
-        .rows[0].locked
-    )
-      return;
+    if (!(await tryLockCloudWorkers(c))) return;
     const row = (
       await c.query(
         `SELECT key,value FROM scheduler_state WHERE key LIKE $1 AND value->>'state' IN
@@ -412,13 +732,32 @@ export async function reconcileCloudWorkers(
       return;
     }
     if (op.state === "requested") {
+      const capacity = op.demand
+        ? await validateDemand(c, env, op, id, routingLabel)
+        : undefined;
+      if (op.demand && !capacity) {
+        await update({
+          issue:
+            "The approved queue demand is no longer eligible. Review, cancel, or wait for the same job to become eligible again.",
+        });
+        return;
+      }
       const issue =
         op.templateHash !== configured.hash
           ? "The provisioning template changed. Cancel and review a new request."
-          : await launchChecks(api, op);
+          : await launchChecks(api, op, capacity);
       if (issue || !fresh(await server(c, id))) {
         await update({
           issue: issue ?? "The worker entry has changed and is no longer fresh",
+        });
+        return;
+      }
+      if (
+        op.demand &&
+        !(await validateDemand(c, env, op, id, routingLabel, true))
+      ) {
+        await update({
+          issue: "The triggering job changed while checking provider readiness",
         });
         return;
       }

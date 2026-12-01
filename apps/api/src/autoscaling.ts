@@ -1,16 +1,13 @@
 import express from "express";
-import { z } from "zod";
 import { transaction, type DB } from "@self-hosted-ci/database";
 import {
   compatible,
   fits,
-  policySchema,
   pendingSwitchStates,
   selectCandidates,
   serverConfigSchema,
 } from "@self-hosted-ci/shared";
 import { readSettings, workerHealth } from "./scheduler.js";
-import { desiredRouting } from "./runner-routing.js";
 import {
   privateAdmission,
   runAfterRepositoryReview,
@@ -23,23 +20,13 @@ import {
   cloudPowerSettings,
 } from "./cloud-power.js";
 import type { Environment } from "./config.js";
-
-const autoscaleSettings = z.strictObject({
-  apply: z.boolean().default(false),
-  hourlyBudgetCents: z.number().int().positive().max(1_000_000),
-  workerHourlyCents: z
-    .record(z.uuid(), z.number().int().positive().max(100_000))
-    .refine((rates) => {
-      const count = Object.keys(rates).length;
-      return count > 0 && count <= 50;
-    }),
-  waitSeconds: z.number().int().min(30).max(3600).default(120),
-  idleMinutes: z.number().int().min(5).max(1440).default(20),
-});
-
-export function parseAutoscaling(raw: string | undefined) {
-  return raw ? autoscaleSettings.parse(JSON.parse(raw)) : undefined;
-}
+import { parseAutoscaling, loadAutoscaleJobs } from "./autoscaling-policy.js";
+import {
+  cloudDemandConfig,
+  cloudWorkerKey,
+  requestCloudForDemand,
+  tryLockCloudWorkers,
+} from "./cloud-workers.js";
 
 const stateKey = "ci-autoscale";
 
@@ -51,12 +38,16 @@ export async function scaleRunnerPool(
   const setup = parseAutoscaling(env.CI_AUTOSCALE);
   if (!setup) return;
   const cloud = cloudPowerSettings(env);
+  const cloudDemand = cloudDemandConfig(env);
   await transaction(db, async (c) => {
     // Share the scheduler's lock order so parking a worker cannot race a reservation.
     const locked = (
       await c.query("SELECT pg_try_advisory_xact_lock(3458100) AS locked")
     ).rows[0].locked;
     if (!locked) return;
+    // Cloud lifecycle reconciliation locks cloud state before scheduler settings and workers.
+    const demand =
+      cloudDemand && (await tryLockCloudWorkers(c)) ? cloudDemand : undefined;
     const settings = readSettings(
       (
         await c.query(
@@ -67,29 +58,21 @@ export async function scaleRunnerPool(
     if (settings.paused || settings.mode !== "automatic") return;
     const ids = Object.keys(setup.workerHourlyCents);
     const fleet = await c.query(
-      `SELECT s.*,m.value AS managed,
+      `SELECT s.*,m.value AS managed,p.value AS provision,
        (SELECT count(*)::int FROM job_reservations WHERE server_id=s.id) AS reserved,
        (SELECT count(*)::int FROM runner_instances ri WHERE ri.server_id=s.id AND ri.state NOT IN ('destroyed','failed','orphaned')) AS active_runners,
        (SELECT max(updated_at) FROM runner_instances WHERE server_id=s.id) AS last_work,
        EXISTS(SELECT 1 FROM server_switch_operations op WHERE (op.source_id=s.id OR op.target_id=s.id)
          AND op.state=ANY($3::text[])) AS switching
-       FROM servers s LEFT JOIN scheduler_state m ON m.key=$1::text||s.id::text WHERE s.state IN ('active','standby','draining') OR s.id=ANY($2::uuid[]) FOR UPDATE OF s`,
-      [workerKey, ids, pendingSwitchStates],
+       FROM servers s LEFT JOIN scheduler_state m ON m.key=$1::text||s.id::text
+       LEFT JOIN scheduler_state p ON p.key=$4::text||s.id::text WHERE s.state IN ('active','standby','draining') OR s.id=ANY($2::uuid[]) FOR UPDATE OF s`,
+      [workerKey, ids, pendingSwitchStates, cloudWorkerKey],
     );
-    const queued = await c.query(
-      `SELECT j.repo_id,j.labels,f.attempts AS failures,(SELECT count(*)::int FROM runner_instances ri WHERE ri.repo_id=j.repo_id AND ri.state NOT IN ('destroyed','failed','orphaned')) AS running,r.policy,r.metadata,wr.workflow_id,wr.branch,wr.event
-       FROM jobs j JOIN repositories r ON r.id=j.repo_id JOIN workflow_runs wr ON wr.id=j.run_id
-       LEFT JOIN registration_failures f ON f.job_id=j.id
-       WHERE j.status='queued' AND j.attempt=wr.attempt AND wr.head_repo_id=r.id
-         AND ${privateAdmission} AND ${runAfterRepositoryReview}
-         AND j.labels ? 'self-hosted' AND j.labels ? $1
-         AND (f.retry_after IS NULL OR f.retry_after<=now())
-         AND NOT EXISTS(SELECT 1 FROM job_reservations jr WHERE jr.job_id=j.id)
-         AND coalesce(CASE WHEN pg_input_is_valid(j.metadata->>'queued_at','timestamptz')
-           THEN (j.metadata->>'queued_at')::timestamptz END,j.updated_at)
-           BETWEEN now()-$3::int*interval '1 hour' AND now()-$2::int*interval '1 second'
-       ORDER BY j.updated_at,j.id LIMIT 100`,
-      [instance, setup.waitSeconds, settings.maxQueueAgeHours],
+    const readyJobs = await loadAutoscaleJobs(
+      c,
+      settings,
+      setup.waitSeconds,
+      instance,
     );
     const profiles = await c.query(
       "SELECT name,architecture,image,cpu,memory_mb,disk_gb FROM runner_profiles WHERE approved",
@@ -107,26 +90,16 @@ export async function scaleRunnerPool(
     const hourlyCents = workers
       .filter(
         ({ row }) =>
-          ["active", "standby", "draining"].includes(row.state) ||
+          (row.provision &&
+            !["cancelled", "retired"].includes(row.provision.state)) ||
+          (["active", "standby", "draining"].includes(row.state) &&
+            (row.id !== cloudDemand?.workerId ||
+              row.credential_hash ||
+              row.heartbeat_at)) ||
           row.managed?.state === "cloud-starting" ||
           row.managed?.state === "cloud-stopping",
       )
       .reduce((sum, worker) => sum + worker.cents, 0);
-    const readyJobs = queued.rows.flatMap((job) => {
-      const policy = policySchema.safeParse(job.policy).data;
-      return policy?.trusted &&
-        policy.enabled &&
-        !policy.paused &&
-        job.running < policy.maximum &&
-        (job.failures == null ||
-          job.failures < (policy.provisionRetries ?? 3)) &&
-        policy.branches.includes(job.branch) &&
-        policy.events.includes(job.event) &&
-        desiredRouting(job.policy, true, job.workflow_id, job.metadata) ===
-          "self-hosted"
-        ? [{ job, policy }]
-        : [];
-    });
     const matches = (
       worker: (typeof workers)[number],
       { job, policy }: (typeof readyJobs)[number],
@@ -242,6 +215,22 @@ export async function scaleRunnerPool(
       : undefined;
     const scaleUp = reserved < settings.maximum ? affordable : undefined;
     const chosen = scaleUp ?? park;
+    const provision =
+      demand &&
+      !chosen &&
+      reserved < settings.maximum &&
+      !workers.some(({ row }) => row.managed?.state === "cloud-starting")
+        ? await requestCloudForDemand(
+            c,
+            env,
+            demand,
+            settings,
+            uncovered,
+            instance,
+            hourlyCents,
+            setup,
+          )
+        : undefined;
     const target = scaleUp ? "standby" : "paused";
     const cloudAction =
       chosen && cloud?.instances[chosen.row.id]
@@ -279,15 +268,17 @@ export async function scaleRunnerPool(
           ),
         };
       });
-    const reason = scaleUp
-      ? "Queued jobs need a compatible idle worker"
-      : park
-        ? "An extra worker has been idle and the queue is empty"
-        : eligibleSpare.length && !affordable
-          ? "Activating a spare would exceed the hourly budget"
-          : reserved >= settings.maximum
-            ? "The global runner limit is already allocated"
-            : "No capacity change is needed or eligible";
+    const reason = provision
+      ? "An approved queued job needs the reviewed Linode worker"
+      : scaleUp
+        ? "Queued jobs need a compatible idle worker"
+        : park
+          ? "An extra worker has been idle and the queue is empty"
+          : eligibleSpare.length && !affordable
+            ? "Activating a spare would exceed the hourly budget"
+            : reserved >= settings.maximum
+              ? "The global runner limit is already allocated"
+              : "No capacity change is needed or eligible";
     if (chosen && setup.apply) {
       await c.query("UPDATE servers SET state=$2 WHERE id=$1", [
         chosen.row.id,
@@ -322,8 +313,15 @@ export async function scaleRunnerPool(
         stateKey,
         {
           action:
-            cloudAction ?? (chosen ? (scaleUp ? "resume" : "park") : "hold"),
-          worker: chosen?.row.name ?? null,
+            cloudAction ??
+            (provision
+              ? "cloud-create"
+              : chosen
+                ? scaleUp
+                  ? "resume"
+                  : "park"
+                : "hold"),
+          worker: provision?.name ?? chosen?.row.name ?? null,
           reason,
           hourlyCents,
           budgetCents: setup.hourlyBudgetCents,

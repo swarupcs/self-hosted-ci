@@ -3,13 +3,14 @@ import { expect, it } from "vitest";
 import { database, migrate } from "../../packages/database/src/index.js";
 import { createApp } from "../../apps/api/src/app.js";
 import { csrfToken } from "../../apps/api/src/auth.js";
+import { scaleRunnerPool } from "../../apps/api/src/autoscaling.js";
 import { reconcileCloudWorkers } from "../../apps/api/src/cloud-workers.js";
 import { envSchema } from "../../apps/api/src/config.js";
 import { hash } from "../../apps/api/src/crypto.js";
 
 const url = process.env.TEST_DATABASE_URL;
 it.skipIf(!url)(
-  "reconciles an approved Linode exactly once and retires only a fenced, idle, owned VM",
+  "reconciles reviewed manual and queue-driven Linode lifecycle operations",
   async () => {
     const namespace = "cloud_workers_" + randomUUID().replaceAll("-", "");
     const base = database(url!);
@@ -46,7 +47,9 @@ it.skipIf(!url)(
     let exists = false,
       firewallAttached = false,
       owned = true,
-      expensive = true;
+      expensive = true,
+      undersized = false;
+    let duringProviderChecks: (() => Promise<unknown>) | undefined;
     let remote: { label: string; tags: string[]; status: string } | undefined;
     const rule = {
       id: plan.firewall,
@@ -64,12 +67,16 @@ it.skipIf(!url)(
       if (method !== "GET") writes.push(method + " " + target);
       switch (target) {
         case "/account":
+          await duringProviderChecks?.();
           return Response.json({ euuid: plan.account.toUpperCase() });
         case "/account/settings":
           return Response.json({ backups_enabled: false });
         case "/linode/types/" + plan.type:
           return Response.json({
             id: plan.type,
+            vcpus: 2,
+            memory: undersized ? 1024 : 8192,
+            disk: 65536,
             price: { hourly: 0.005 },
             region_prices: [
               { id: plan.region, hourly: expensive ? 0.04 : 0.018 },
@@ -272,6 +279,129 @@ it.skipIf(!url)(
       }).expect(202);
       await tick();
       expect(writes).toHaveLength(4);
+
+      const automatic = randomUUID();
+      const image = "ghcr.io/example/node@sha256:" + "b".repeat(64);
+      await db.pool.query(
+        `INSERT INTO servers(id,name,mode,configuration)
+         VALUES($1,'queue fixture','dedicated',$2)`,
+        [
+          automatic,
+          {
+            maximum: 1,
+            reserveCpu: 0.5,
+            reserveMemoryMb: 1536,
+            minimumFreeDiskGb: 15,
+          },
+        ],
+      );
+      await db.pool.query(
+        `INSERT INTO runner_profiles(id,name,architecture,image,cpu,memory_mb,disk_gb,timeout_minutes,approved)
+         VALUES($1,'node','amd64',$2,1,2048,4,15,true)`,
+        [randomUUID(), image],
+      );
+      await db.pool.query(
+        `INSERT INTO repositories(id,name,eligible,metadata,policy)
+         VALUES(4100,'staging',true,$1,$2)`,
+        [
+          { visibility: "private", private: true, installed: true },
+          {
+            trusted: true,
+            enabled: true,
+            branches: ["main"],
+            events: ["push"],
+          },
+        ],
+      );
+      await db.pool.query(
+        `INSERT INTO workflow_runs(id,repo_id,attempt,status,branch,event,head_repo_id,metadata)
+         VALUES(4101,4100,1,'in_progress','main','push',4100,'{}');
+         INSERT INTO jobs(id,repo_id,run_id,attempt,status,labels,metadata,updated_at)
+         VALUES(4102,4100,4101,1,'queued','["self-hosted","linux","personal-ci","node"]',jsonb_build_object('queued_at',now()-interval '5 minutes'),now());`,
+      );
+      const setPause = (paused: boolean) =>
+        db.pool.query(
+          "UPDATE system_settings SET value=value || jsonb_build_object('paused',$1::boolean,'mode','automatic') WHERE key='scheduler'",
+          [paused],
+        );
+      await setPause(false);
+      const reviewed = {
+        workerId: automatic,
+        repositoryIds: ["4100"],
+        profile: "node",
+        architecture: "amd64",
+        image,
+      };
+      const scaled = (apply: boolean, hourlyBudgetCents = 2) => ({
+        ...env,
+        CI_AUTOSCALE: JSON.stringify({
+          apply,
+          hourlyBudgetCents,
+          workerHourlyCents: { [automatic]: 2 },
+        }),
+        CI_LINODE_DEMAND: JSON.stringify(reviewed),
+      });
+      const operation = () =>
+        runner
+          .get("/api/v1/servers/" + automatic + "/cloud-worker")
+          .set("Cookie", cookie);
+      await scaleRunnerPool(db, scaled(false));
+      const advice = (
+        await db.pool.query(
+          "SELECT value FROM scheduler_state WHERE key='ci-autoscale'",
+        )
+      ).rows[0]?.value;
+      expect(advice).toMatchObject({
+        action: "cloud-create",
+        apply: false,
+        worker: "queue fixture",
+      });
+      expect((await operation()).body.operation).toBeNull();
+      await scaleRunnerPool(db, scaled(true, 1));
+      expect((await operation()).body.operation).toBeNull();
+      await db.pool.query(
+        "UPDATE jobs SET updated_at=now()-interval '10 minutes' WHERE id=4102",
+      );
+      await scaleRunnerPool(db, scaled(true));
+      expect((await operation()).body.operation).toBeNull();
+      await db.pool.query("UPDATE jobs SET updated_at=now() WHERE id=4102");
+      await scaleRunnerPool(db, scaled(true));
+      expect((await operation()).body.operation).toMatchObject({
+        state: "requested",
+        triggeredByQueue: true,
+      });
+      await scaleRunnerPool(db, scaled(true));
+      const runDemand = () =>
+        reconcileCloudWorkers(db, scaled(true), transport, "personal-ci");
+      await setPause(true);
+      await runDemand();
+      await setPause(false);
+      await reconcileCloudWorkers(db, scaled(true), transport);
+      expect(writes).toHaveLength(4);
+      undersized = true;
+      await runDemand();
+      expect((await operation()).body.operation.issue).toContain(
+        "lacks capacity",
+      );
+      undersized = false;
+      duringProviderChecks = () =>
+        db.pool.query("UPDATE jobs SET status='completed' WHERE id=4102");
+      await runDemand();
+      expect((await operation()).body.operation.issue).toContain(
+        "triggering job changed",
+      );
+      expect(writes).toHaveLength(4);
+      duringProviderChecks = undefined;
+      await db.pool.query("UPDATE jobs SET status='queued' WHERE id=4102");
+      await runDemand();
+      expect(writes).toHaveLength(5);
+      expect(writes.at(-1)).toBe("POST /linode/instances");
+      await runDemand();
+      expect((await operation()).body.operation).toMatchObject({
+        state: "booting",
+        triggeredByQueue: true,
+      });
+      expect(writes).toHaveLength(5);
     } finally {
       await db.pool.end();
       await base.pool.query(`DROP SCHEMA IF EXISTS ${namespace} CASCADE`);
