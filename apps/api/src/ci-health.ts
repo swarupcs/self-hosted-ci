@@ -2,10 +2,32 @@ import express from "express";
 import { z } from "zod";
 import type { DB } from "@self-hosted-ci/database";
 import { markdownText } from "./report-markdown.js";
+import { notFound } from "./errors.js";
 import { privateAdmission } from "./repository-policy.js";
 
 const day = 86_400_000;
 const range = z.enum(["7", "30"]).default("7").transform(Number);
+const repositoryId = z
+  .string()
+  .regex(/^[1-9]\d{0,17}$/)
+  .optional();
+const reportQuery = z.object({ days: range, repository: repositoryId });
+type RepositoryScope = { id: string; name: string } | null;
+
+async function reportScope(
+  db: DB,
+  id: string | undefined,
+): Promise<RepositoryScope> {
+  if (!id) return null;
+  const {
+    rows: [repository],
+  } = await db.pool.query<{ id: string; name: string }>(
+    `SELECT r.id::text,r.name FROM repositories r WHERE r.id=$1 AND ${privateAdmission}`,
+    [id],
+  );
+  if (!repository) throw notFound("CI report repository unavailable");
+  return repository;
+}
 
 // Only called with fixed SQL column expressions. PostgreSQL accepts non-finite timestamps.
 function timestamp(value: string) {
@@ -32,7 +54,12 @@ type Trend = {
   currentQueue: number | null;
   previousQueue: number | null;
 };
-async function workflowTrends(db: DB, days: number, now: Date) {
+async function workflowTrends(
+  db: DB,
+  days: number,
+  now: Date,
+  scope: RepositoryScope,
+) {
   const current = new Date(+now - days * day);
   const previous = new Date(+now - 2 * days * day);
   const { rows } = await db.pool.query<
@@ -44,7 +71,7 @@ async function workflowTrends(db: DB, days: number, now: Date) {
         ${workflowName} AS workflow,${timestamp("wr.metadata->>'created_at'")} AS created
       FROM workflow_runs wr JOIN repositories r ON r.id=wr.repo_id
       LEFT JOIN workflows w ON w.id=wr.workflow_id AND w.repo_id=r.id
-      WHERE ${owned} AND wr.updated_at>=$1 AND wr.workflow_id IS NOT NULL
+      WHERE ${owned} AND ($5::bigint IS NULL OR r.id=$5) AND wr.updated_at>=$1 AND wr.workflow_id IS NOT NULL
         AND wr.status='completed' AND wr.event='push' AND wr.branch=coalesce(r.metadata->>'default_branch','main')
     ), selected AS (
       SELECT e.*,wr.conclusion FROM eligible e JOIN workflow_runs wr ON wr.id=e.id
@@ -79,7 +106,7 @@ async function workflowTrends(db: DB, days: number, now: Date) {
     )
     SELECT *,count(*) OVER()::int AS total,(SELECT count(*)::int FROM selected) AS sampled FROM grouped
     ORDER BY "currentRuns"-"currentSuccesses" DESC,"currentRuns" DESC,"repositoryId","workflowId" LIMIT 50`,
-    [previous, current, now, observed],
+    [previous, current, now, observed, scope?.id ?? null],
   );
   let capped = false;
   const workflows = rows.map(({ total, sampled, ...row }) => {
@@ -99,7 +126,12 @@ type Flake = {
   failedAttempt: number;
   passedAttempt: number;
 };
-async function flakyTests(db: DB, days: number, now: Date) {
+async function flakyTests(
+  db: DB,
+  days: number,
+  now: Date,
+  scope: RepositoryScope,
+) {
   const result = (
     await db.pool.query<{ tests: Flake[]; sampled: number; total: number }>(
       `
@@ -109,7 +141,7 @@ async function flakyTests(db: DB, days: number, now: Date) {
       FROM ci_observations o JOIN workflow_runs wr ON wr.id=o.run_id JOIN repositories r ON r.id=wr.repo_id
       JOIN workflow_run_attempts a ON a.run_id=o.run_id AND a.attempt=o.attempt AND a.status='completed'
       LEFT JOIN workflows w ON w.id=wr.workflow_id AND w.repo_id=r.id
-      WHERE o.created_at >= $1 AND o.created_at < $2 AND o.kind='junit' AND wr.attempt>1 AND ${owned}
+      WHERE o.created_at >= $1 AND o.created_at < $2 AND o.kind='junit' AND wr.attempt>1 AND ${owned} AND ($4::bigint IS NULL OR r.id=$4)
         AND wr.metadata->>'head_sha' ~ '^[a-fA-F0-9]{40}$'
         AND coalesce(a.metadata->>'head_sha',wr.metadata->>'head_sha')=wr.metadata->>'head_sha'
       ORDER BY o.created_at DESC,o.id DESC LIMIT $3+1
@@ -142,7 +174,7 @@ async function flakyTests(db: DB, days: number, now: Date) {
     SELECT coalesce((SELECT jsonb_agg(to_jsonb(list)-'at' ORDER BY occurrences DESC,at DESC,"runId",source,name)
         FROM (SELECT * FROM summary ORDER BY occurrences DESC,at DESC,"runId",source,name LIMIT 50) list),'[]') AS tests,
       (SELECT count(*)::int FROM summary) AS total,(SELECT count(*)::int FROM selected) AS sampled`,
-      [new Date(+now - days * day), now, junitLimit],
+      [new Date(+now - days * day), now, junitLimit, scope?.id ?? null],
     )
   ).rows[0]!;
   return {
@@ -151,7 +183,12 @@ async function flakyTests(db: DB, days: number, now: Date) {
   };
 }
 
-async function runnerUsage(db: DB, days: number, now: Date) {
+async function runnerUsage(
+  db: DB,
+  days: number,
+  now: Date,
+  scope: RepositoryScope,
+) {
   const start = new Date(+now - days * day);
   const { rows } = await db.pool.query<{
     architecture: string;
@@ -171,25 +208,25 @@ async function runnerUsage(db: DB, days: number, now: Date) {
         WHERE ri.actual_job_id=j.id AND ri.github_id=j.runner_id AND ri.repo_id=j.repo_id AND ri.started_at IS NOT NULL
         ORDER BY ri.created_at DESC,ri.name LIMIT 1
       ) evidence ON true
-      WHERE ${owned} AND j.status='completed' AND j.updated_at >= $1
+      WHERE ${owned} AND ($3::bigint IS NULL OR r.id=$3) AND j.status='completed' AND j.updated_at >= $1
     ), durations AS (
       SELECT architecture,CASE WHEN finished >= started THEN extract(epoch FROM finished-started)::float8 END AS seconds
       FROM matched WHERE coalesce(finished,runner_finished) >= $1 AND coalesce(finished,runner_finished) < $2
     )
     SELECT architecture,count(*)::int AS jobs,count(seconds)::int AS measured,coalesce(sum(seconds),0)::float8 AS seconds
     FROM durations GROUP BY architecture ORDER BY architecture`,
-    [start, now],
+    [start, now, scope?.id ?? null],
   );
   return { start, to: now, usage: rows };
 }
 
-async function report(db: DB, days: number) {
+async function report(db: DB, days: number, scope: RepositoryScope) {
   const now = new Date();
   const [trends, flakes] = await Promise.all([
-    workflowTrends(db, days, now),
-    flakyTests(db, days, now),
+    workflowTrends(db, days, now, scope),
+    flakyTests(db, days, now, scope),
   ]);
-  return { days, trends, flakes };
+  return { days, trends, flakes, repository: scope };
 }
 
 const successRate = (success: number, count: number) =>
@@ -200,6 +237,7 @@ const time = (seconds: number | null) =>
 function weeklyMarkdown({
   trends,
   flakes,
+  repository,
 }: Awaited<ReturnType<typeof report>>) {
   const format = (date: Date) => date.toISOString().slice(0, 10);
   const table = (headers: string[], rows: string[][]) => [
@@ -210,6 +248,9 @@ function weeklyMarkdown({
   return [
     "# Weekly CI summary",
     "",
+    ...(repository
+      ? [`Repository · ${markdownText(repository.name)}`, ""]
+      : []),
     `Current period (UTC) · ${format(trends.current)} to ${format(trends.to)}`,
     `Previous period (UTC) · ${format(trends.previous)} to ${format(trends.current)}`,
     "",
@@ -268,14 +309,35 @@ function weeklyMarkdown({
 
 export function ciHealthRoutes(db: DB): express.Router {
   const router = express.Router();
+  router.get("/analytics/ci-health/repositories", async (_req, res) => {
+    const { rows } = await db.pool
+      .query(`SELECT r.id::text,r.name FROM repositories r
+      WHERE ${privateAdmission} ORDER BY lower(r.name),r.id`);
+    res.json({ repositories: rows });
+  });
   router.get("/analytics/ci-health", async (req, res) => {
-    res.json(await report(db, range.parse(req.query.days)));
+    const query = reportQuery.parse(req.query);
+    res.json(
+      await report(db, query.days, await reportScope(db, query.repository)),
+    );
   });
   router.get("/analytics/ci-cost", async (req, res) => {
-    res.json(await runnerUsage(db, range.parse(req.query.days), new Date()));
+    const query = reportQuery.parse(req.query);
+    res.json(
+      await runnerUsage(
+        db,
+        query.days,
+        new Date(),
+        await reportScope(db, query.repository),
+      ),
+    );
   });
-  router.get("/analytics/ci-health/weekly.md", async (_req, res) => {
-    const summary = await report(db, 7);
+  router.get("/analytics/ci-health/weekly.md", async (req, res) => {
+    const scope = await reportScope(
+      db,
+      repositoryId.parse(req.query.repository),
+    );
+    const summary = await report(db, 7, scope);
     res.attachment(
       `ci-weekly-${summary.trends.to.toISOString().slice(0, 10)}.md`,
     );

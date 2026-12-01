@@ -5,6 +5,7 @@ import Link from "next/link";
 import { toast } from "sonner";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { api, request } from "../../lib/api";
+import { updateViewParams, useViewParams } from "../../lib/view-params";
 import { Failure, Loading, duration } from "../ui";
 
 type Trend = {
@@ -166,13 +167,13 @@ type Usage = {
   seconds: number;
 };
 
-function RunnerCost({ days }: { days: number }) {
+function RunnerCost({ filters }: { filters: string }) {
   const [hourly, setHourly] = useState("");
   const [minute, setMinute] = useState("");
   const [currency, setCurrency] = useState("USD");
   const q = useQuery<{ usage: Usage[] }>({
-    queryKey: ["ci-cost", days],
-    queryFn: () => request(`analytics/ci-cost?days=${days}`),
+    queryKey: ["ci-cost", filters],
+    queryFn: () => request(`analytics/ci-cost?${filters}`),
   });
   const usage = q.data?.usage ?? [];
   const seconds = usage.reduce((sum, line) => sum + line.seconds, 0);
@@ -285,11 +286,13 @@ function RunnerCost({ days }: { days: number }) {
   );
 }
 
-function WeeklyDownload() {
+function WeeklyDownload({ repository }: { repository: string }) {
   const download = useMutation({
     mutationFn: async () => {
       const response = await fetch(
-        api + "/api/v1/analytics/ci-health/weekly.md",
+        api +
+          "/api/v1/analytics/ci-health/weekly.md" +
+          (repository ? "?" + new URLSearchParams({ repository }) : ""),
         { credentials: "include", cache: "no-store" },
       );
       if (!response.ok) throw new Error("Weekly summary download failed");
@@ -317,26 +320,83 @@ function WeeklyDownload() {
 }
 
 export function CiHealth() {
-  const [days, setDays] = useState(7);
+  const params = useViewParams();
+  const days = params.get("days") === "30" ? "30" : "7";
+  const candidate = params.get("repository") ?? "";
+  const repository = /^[1-9]\d{0,17}$/.test(candidate) ? candidate : "";
+  const filters = new URLSearchParams({ days });
+  if (repository) filters.set("repository", repository);
+  const query = filters.toString();
+  const repositories = useQuery<{
+    repositories: { id: string; name: string }[];
+  }>({
+    queryKey: ["ci-health-repositories"],
+    queryFn: () => request("analytics/ci-health/repositories"),
+  });
   const q = useQuery<Report>({
-    queryKey: ["ci-health", days],
-    queryFn: () => request(`analytics/ci-health?days=${days}`),
+    queryKey: ["ci-health", query],
+    queryFn: () => request(`analytics/ci-health?${query}`),
   });
   return (
     <>
       <div className="toolbar">
         <label>
+          Repository{" "}
+          <select
+            aria-label="CI health repository"
+            value={repository}
+            onChange={(e) =>
+              updateViewParams({ repository: e.target.value || null })
+            }
+          >
+            <option value="">All eligible repositories</option>
+            {repository &&
+              !repositories.data?.repositories.some(
+                (r) => r.id === repository,
+              ) && <option value={repository}>Selected repository</option>}
+            {repositories.data?.repositories.map((r) => (
+              <option key={r.id} value={r.id}>
+                {r.name}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label>
           Report period{" "}
           <select
+            aria-label="CI health report period"
             value={days}
-            onChange={(e) => setDays(Number(e.target.value))}
+            onChange={(e) =>
+              updateViewParams({
+                days: e.target.value === "7" ? null : e.target.value,
+              })
+            }
           >
             <option value={7}>Last 7 days</option>
             <option value={30}>Last 30 days</option>
           </select>
         </label>
-        <WeeklyDownload />
+        <WeeklyDownload repository={repository} />
+        <button
+          type="button"
+          onClick={async () => {
+            try {
+              await navigator.clipboard.writeText(window.location.href);
+              toast.success("Report link copied");
+            } catch {
+              toast.error("Copy the report link from the address bar");
+            }
+          }}
+        >
+          Copy report link
+        </button>
       </div>
+      {repositories.error && (
+        <Failure
+          error={repositories.error}
+          retry={() => repositories.refetch()}
+        />
+      )}
       {q.isLoading && <Loading />}
       {q.error && <Failure error={q.error} retry={() => q.refetch()} />}
       {q.data && (
@@ -345,7 +405,7 @@ export function CiHealth() {
           <FlakyTests data={q.data.flakes} />
         </>
       )}
-      <RunnerCost days={days} />
+      <RunnerCost filters={query} />
     </>
   );
 }
