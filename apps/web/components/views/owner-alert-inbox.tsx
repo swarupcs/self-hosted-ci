@@ -156,6 +156,7 @@ export function OwnerAlertInbox() {
         <label>
           Repository{" "}
           <select
+            aria-label="Filter by repository"
             value={repository}
             onChange={(e) =>
               updateViewParams({
@@ -175,6 +176,7 @@ export function OwnerAlertInbox() {
         <label>
           Status{" "}
           <select
+            aria-label="Filter by alert status"
             value={status}
             onChange={(e) =>
               updateViewParams({ status: e.target.value, page: null })

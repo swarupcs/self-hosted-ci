@@ -1106,7 +1106,9 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
     await expect(
       page.getByRole("heading", { name: "Owner alert inbox" }),
     ).toBeVisible();
-    await page.getByLabel("Repository", { exact: true }).selectOption(repo);
+    await page
+      .getByLabel("Filter by repository", { exact: true })
+      .selectOption(repo);
     await expect(page.getByText("alert-fixture · Owner build")).toBeVisible();
     await page.getByText("Webhook delivery", { exact: true }).click();
     await expect(page.getByText("retrying", { exact: true })).toBeVisible();
@@ -1130,12 +1132,14 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
     await editor.getByRole("button", { name: "Acknowledge alert" }).click();
     await expect(editor).toBeHidden();
     await page
-      .getByLabel("Status", { exact: true })
+      .getByLabel("Filter by alert status", { exact: true })
       .selectOption("acknowledged");
     await expect(
       page.getByText("Looking into the runtime failure.", { exact: false }),
     ).toBeVisible();
-    await page.getByLabel("Status", { exact: true }).selectOption("recovered");
+    await page
+      .getByLabel("Filter by alert status", { exact: true })
+      .selectOption("recovered");
     await expect(
       page.getByText("alert-fixture · Recovered tests"),
     ).toBeVisible();
