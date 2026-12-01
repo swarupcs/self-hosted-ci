@@ -9,6 +9,18 @@ const routes: [method: string, path: string, auth: Auth, summary: string][] = [
     "List owner alerts by repository and status",
   ],
   [
+    "get",
+    "/api/v1/owner-alerts/inbox/{incident}/activity",
+    "session",
+    "Read owner alert activity for a current occurrence",
+  ],
+  [
+    "get",
+    "/api/v1/owner-alerts/inbox/{incident}/handoff.md",
+    "session",
+    "Download an owner alert handoff as Markdown",
+  ],
+  [
     "put",
     "/api/v1/owner-alerts/inbox/{incident}/acknowledgement",
     "session",

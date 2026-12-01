@@ -1,9 +1,10 @@
 "use client";
 
 import Link from "next/link";
+import { useState } from "react";
 import { toast } from "sonner";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { request } from "../../lib/api";
+import { api, request } from "../../lib/api";
 import { updateViewParams, useViewParams } from "../../lib/view-params";
 import { Badge, Editor, Failure, Loading, timeAgo } from "../ui";
 
@@ -132,6 +133,83 @@ function Acknowledgement({ item }: { item: Incident }) {
   );
 }
 
+type AlertActivity = {
+  activity: { at: string | null; title: string; runId?: string }[];
+  capped: boolean;
+};
+function IncidentActivity({ id }: { id: string }) {
+  const [open, setOpen] = useState(false);
+  const path = `owner-alerts/inbox/${encodeURIComponent(id)}`;
+  const q = useQuery<AlertActivity>({
+    queryKey: ["owner-alert-inbox", id, "activity"],
+    queryFn: () => request(path + "/activity"),
+    enabled: open,
+    refetchInterval: 30000,
+  });
+  const handoff = useMutation({
+    mutationFn: async () => {
+      const response = await fetch(api + "/api/v1/" + path + "/handoff.md", {
+        credentials: "include",
+        cache: "no-store",
+      });
+      if (!response.ok) throw new Error("Incident handoff download failed");
+      const url = URL.createObjectURL(await response.blob());
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `ci-owner-alert-${id.replaceAll(":", "-")}.md`;
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    },
+    onError: (error) => toast.error(error.message),
+  });
+  return (
+    <details onToggle={(event) => setOpen(event.currentTarget.open)}>
+      <summary>Incident activity</summary>
+      {open && q.isLoading && <Loading />}
+      {q.error && !q.data && (
+        <Failure error={q.error} retry={() => q.refetch()} />
+      )}
+      {q.data && (
+        <>
+          {q.data.capped && (
+            <p>Showing the latest 100 retained acknowledgement changes.</p>
+          )}
+          <ol className="list">
+            {q.data.activity.map((entry, index) => (
+              <li key={index}>
+                {entry.at ? (
+                  <time dateTime={entry.at}>
+                    {new Date(entry.at).toLocaleString()}
+                  </time>
+                ) : (
+                  "Time unavailable"
+                )}
+                {" · "}
+                {entry.title}
+                {entry.runId && (
+                  <>
+                    {" · "}
+                    <Link href={`/runs/${entry.runId}`}>
+                      Run #{entry.runId}
+                    </Link>
+                  </>
+                )}
+              </li>
+            ))}
+          </ol>
+          <button
+            type="button"
+            disabled={handoff.isPending}
+            onClick={() => handoff.mutate()}
+          >
+            Download handoff
+          </button>
+        </>
+      )}
+    </details>
+  );
+}
+
 export function OwnerAlertInbox() {
   const params = useViewParams();
   const repository = params.get("repository") ?? "";
@@ -243,6 +321,7 @@ export function OwnerAlertInbox() {
                 </p>
                 <Acknowledgement item={item} />
                 <WebhookDeliveries deliveries={item.deliveries} />
+                <IncidentActivity id={item.id} />
               </li>
             ))}
           </ul>

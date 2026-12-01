@@ -38,7 +38,13 @@ function older(run: Run, previous: Run) {
     (run.id === previous.id && run.attempt < previous.attempt)
   );
 }
-type Incident = { first: Run; last: Run; count: number; open: boolean };
+type Incident = {
+  first: Run;
+  last: Run;
+  count: number;
+  open: boolean;
+  recovery?: { id: string; finished: string };
+};
 type Alert = {
   event: "ci.failure.opened" | "ci.failure.recovered";
   run: Run;
@@ -125,7 +131,19 @@ export async function collectOwnerAlerts(db: DB, env: Environment) {
           previous && (!failed || previous.open) ? previous.first : run;
         const last =
           previous?.open && older(run, previous.last) ? previous.last : run;
-        const incident: Incident = { first, last, count, open: failed };
+        // Keep the original recovery even when later successful runs advance the watermark.
+        const recovery = failed
+          ? undefined
+          : previous?.open
+            ? { id: run.id, finished: run.finished }
+            : previous?.recovery;
+        const incident: Incident = {
+          first,
+          last,
+          count,
+          open: failed,
+          recovery,
+        };
         await c.query(
           `INSERT INTO scheduler_state(key,value) VALUES($1,$2)
           ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=now()`,
@@ -237,7 +255,7 @@ export async function deliverOwnerAlerts(
       } catch {
         failed = true;
         await c.query(
-          `UPDATE scheduler_state SET value=value||jsonb_build_object('attempts',$2::int),updated_at=now()+$2::int*interval '2 minutes' WHERE key=$1`,
+          `UPDATE scheduler_state SET value=value||jsonb_build_object('attempts',$2::int,'lastFailedAt',now()),updated_at=now()+$2::int*interval '2 minutes' WHERE key=$1`,
           [key, attempts + 1],
         );
       }

@@ -4,6 +4,11 @@ import { transaction, type DB } from "@self-hosted-ci/database";
 import { privateAdmission } from "./repository-policy.js";
 import { sanitizeLog } from "./failure-evidence.js";
 import { conflict, notFound } from "./errors.js";
+import {
+  ownerAlertActivity,
+  ownerAlertHandoff,
+  type AlertEvidence,
+} from "./owner-alert-activity.js";
 import { audit } from "./queue.js";
 
 const numericId = z.string().regex(/^[1-9]\d{0,17}$/);
@@ -123,6 +128,51 @@ export function ownerAlertInbox(
         team: destinations[item.repositoryId]?.team ?? "",
       })),
     });
+  });
+
+  async function activity(raw: unknown) {
+    const incident = incidentId.parse(raw);
+    const repository = incident.split(":")[0]!;
+    const route = configured()[repository];
+    if (!route) throw notFound("Owner alert unavailable");
+    const {
+      rows: [record],
+    } = await db.pool.query<AlertEvidence>(
+      `
+      WITH matched AS (
+        SELECT r.id AS repo_id,r.name AS repository,s.value,${occurrence} AS id
+        ${visibleGroup} AND r.id=$1 AND ${occurrence}=$2
+      )
+      SELECT m.id,m.repository,m.value#>>'{first,name}' AS workflow,m.value#>>'{first,branch}' AS branch,
+        m.value->'first' AS first,m.value->'last' AS last,m.value->'recovery' AS recovery,
+        (m.value->>'count')::int AS count,(m.value->>'open')::boolean AS open,
+        a.value->>'note' AS note,
+        coalesce((SELECT jsonb_agg(to_jsonb(log)-'id' ORDER BY at DESC,id DESC)
+          FROM (SELECT id,created_at AS at,action FROM audit_logs WHERE target=m.id
+            AND action IN ('owner_alert.acknowledged','owner_alert.acknowledgement_removed')
+            ORDER BY created_at DESC,id DESC LIMIT 101) log),'[]') AS audit,
+        coalesce((SELECT jsonb_agg(jsonb_build_object(
+            'event',d.value#>>'{alert,event}', 'run',jsonb_build_object(
+              'id',d.value#>>'{alert,run,id}','finished',d.value#>>'{alert,run,finished}'),
+            'failures',(d.value->>'attempts')::int,'deliveredAt',d.value->>'deliveredAt',
+            'lastFailedAt',d.value->>'lastFailedAt'
+          ) ORDER BY d.key)
+          FROM scheduler_state d WHERE d.key LIKE 'ci-owner-alert:delivery:%'
+            AND d.value#>>'{alert,incident}'=m.id AND d.value#>>'{alert,run,repo}'=m.repo_id::text),'[]') AS deliveries
+      FROM matched m LEFT JOIN scheduler_state a ON a.key=$3||m.id LIMIT 1`,
+      [repository, incident, ackPrefix],
+    );
+    if (!record) throw notFound("Owner alert unavailable");
+    return ownerAlertActivity(record, route.team);
+  }
+  router.get("/owner-alerts/inbox/:incident/activity", async (req, res) => {
+    res.json(await activity(req.params.incident));
+  });
+  router.get("/owner-alerts/inbox/:incident/handoff.md", async (req, res) => {
+    const record = await activity(req.params.incident);
+    res.attachment(`ci-owner-alert-${record.id.replaceAll(":", "-")}.md`);
+    res.set("Cache-Control", "private, no-store");
+    res.type("text/markdown").send(ownerAlertHandoff(record));
   });
 
   router
