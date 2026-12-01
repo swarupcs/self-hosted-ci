@@ -1031,6 +1031,22 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
     await expect(
       page.getByRole("table", { name: "Flaky-test evidence" }),
     ).toContainText("Health check spec");
+    await page.getByLabel("CI health repository").selectOption(String(repo));
+    await page.getByLabel("CI health report period").selectOption("30");
+    await expect(page).toHaveURL(/repository=871.*days=30/);
+    await page
+      .context()
+      .grantPermissions(["clipboard-read", "clipboard-write"]);
+    await page.getByRole("button", { name: "Copy report link" }).click();
+    await expect(page.getByText("Report link copied")).toBeVisible();
+    const copied = await page.evaluate(() => navigator.clipboard.readText());
+    expect(copied).toBe(page.url());
+    await page.goto(copied);
+    await expect(page.getByLabel("CI health repository")).toHaveValue("871");
+    await expect(page.getByLabel("CI health report period")).toHaveValue("30");
+    const csv = page.waitForEvent("download");
+    await page.getByRole("button", { name: "Download workflow CSV" }).click();
+    expect((await csv).suggestedFilename()).toBe("ci-workflows-30d.csv");
     await page.getByLabel("Self-hosted rate per hour").fill("2");
     await page.getByLabel("GitHub-hosted rate per minute").fill("0.2");
     await expect(page.getByText("$5.00", { exact: true })).toBeVisible();

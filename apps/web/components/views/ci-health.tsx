@@ -328,8 +328,7 @@ function ReportDownload({
 export function CiHealth() {
   const params = useViewParams();
   const days = params.get("days") === "30" ? "30" : "7";
-  const candidate = params.get("repository") ?? "";
-  const repository = /^[1-9]\d{0,17}$/.test(candidate) ? candidate : "";
+  const repository = params.get("repository") ?? "";
   const filters = new URLSearchParams({ days });
   if (repository) filters.set("repository", repository);
   const query = filters.toString();
@@ -399,7 +398,14 @@ export function CiHealth() {
           type="button"
           onClick={async () => {
             try {
-              await navigator.clipboard.writeText(window.location.href);
+              const link = new URL(
+                window.location.pathname,
+                window.location.origin,
+              );
+              link.searchParams.set("tab", "ci-health");
+              if (repository) link.searchParams.set("repository", repository);
+              if (days !== "7") link.searchParams.set("days", days);
+              await navigator.clipboard.writeText(link.href);
               toast.success("Report link copied");
             } catch {
               toast.error("Copy the report link from the address bar");

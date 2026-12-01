@@ -205,12 +205,90 @@ it.skipIf(!url)(
       );
       expect(reportFile.text).toContain("0% → 100%");
       expect(reportFile.text).not.toMatch(/public-demo|<img|\[links\]/);
+      await db.pool.query(
+        "INSERT INTO repositories(id,name,eligible,metadata,policy) VALUES(12,'second-private',true,'{}','{}')",
+      );
+      await db.pool.query(
+        "INSERT INTO workflows(id,repo_id,name,path,state) VALUES(8,12,$1,'.github/workflows/ci.yml','active')",
+        [' =SUM(1,2) "workflow"'],
+      );
+      await db.pool.query(
+        `INSERT INTO workflow_runs(id,repo_id,workflow_id,attempt,status,conclusion,branch,event,head_repo_id,metadata)
+        VALUES(25,12,8,1,'completed','failure','main','push',12,$1)`,
+        [{ head_sha: source, created_at: ago(2) }],
+      );
+      await db.pool.query(
+        "UPDATE workflow_runs SET attempt=2,conclusion='success' WHERE id=25",
+      );
+      await report(25, 1, "old", "failed");
+      await report(25, 2, "new", "passed");
+      await db.pool.query(
+        `INSERT INTO jobs(id,repo_id,run_id,attempt,status,conclusion,labels,metadata,runner_id)
+        VALUES (36,12,25,2,'completed','success','[]',$1,106)`,
+        [current],
+      );
+      await db.pool.query(
+        `INSERT INTO runner_instances(name,server_id,repo_id,job_id,actual_job_id,profile_id,github_id,state,cpu,memory_mb,disk_gb,started_at,completed_at)
+        VALUES ('second-runner',$1,12,36,36,$2,106,'destroyed',1,2048,8,now()-interval '3 hours',now()-interval '2 hours')`,
+        [worker, profile],
+      );
+      expect(
+        (await get("analytics/ci-health/repositories").expect(200)).body
+          .repositories,
+      ).toEqual([
+        { id: "10", name: "private-demo" },
+        { id: "12", name: "second-private" },
+      ]);
+      const scopedHealth = await get(
+        "analytics/ci-health?days=30&repository=12",
+      ).expect(200);
+      expect(
+        scopedHealth.body.trends.workflows.map(
+          (w: { repositoryId: string }) => w.repositoryId,
+        ),
+      ).toEqual(["12"]);
+      expect(scopedHealth.body.flakes.tests).toEqual([
+        expect.objectContaining({ runId: "25" }),
+        expect.objectContaining({ runId: "25" }),
+      ]);
+      expect(
+        (await get("analytics/ci-cost?repository=12").expect(200)).body.usage,
+      ).toEqual([
+        { architecture: "arm64", jobs: 1, measured: 1, seconds: 1800 },
+      ]);
+      const weekly = await get(
+        "analytics/ci-health/weekly.md?repository=12",
+      ).expect(200);
+      expect(weekly.text).toContain("Repository · second-private");
+      expect(weekly.text).not.toContain("private-demo");
+      const csv = await get(
+        "analytics/ci-health/workflows.csv?days=30&repository=12",
+      ).expect(200);
+      expect(csv.headers["content-disposition"]).toContain(
+        "ci-workflows-30d.csv",
+      );
+      expect(csv.headers["cache-control"]).toBe("private, no-store");
+      expect(csv.text).toContain("previous_median_queue_seconds");
+      expect(csv.text).toContain(`"second-private","' =SUM(1,2) ""workflow"""`);
+      expect(csv.text).not.toContain("private-demo");
+      await app.get("/api/v1/analytics/ci-health/workflows.csv").expect(401);
+      for (const path of [
+        "analytics/ci-health",
+        "analytics/ci-cost",
+        "analytics/ci-health/weekly.md",
+        "analytics/ci-health/workflows.csv",
+      ]) {
+        await get(path + "?repository=11").expect(404);
+        await get(path + "?repository=999").expect(404);
+        await get(path + "?repository=invalid").expect(400);
+      }
       await db.pool
         .query(`INSERT INTO ci_observations(run_id,attempt,kind,source,key,payload,created_at)
         SELECT 20,2,'junit','unit','extra-'||n,'{"cases":[]}',now()-interval '30 minutes'
         FROM generate_series(1,125)n`);
       expect(
-        (await get("analytics/ci-health").expect(200)).body.flakes,
+        (await get("analytics/ci-health?repository=10").expect(200)).body
+          .flakes,
       ).toEqual({ capped: true, tests: [] });
     } finally {
       await db.pool.end();
