@@ -1,4 +1,6 @@
+import { readFileSync } from "node:fs";
 import { expect, it } from "vitest";
+import { parse } from "yaml";
 import {
   matchesRunnerGroup,
   verifyRunnerGroup,
@@ -12,6 +14,38 @@ const expected = {
   workflow: ".github/workflows/ci.yml",
   commit: "a".repeat(40),
 };
+
+it("keeps the public staging probe manual and scoped to its dedicated group", () => {
+  const definition = parse(
+    readFileSync(
+      new URL(
+        "../../config/self-hosted-ci-public-boundary.example.yml",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  );
+  expect(Object.keys(definition.on)).toEqual(["workflow_dispatch"]);
+  expect(definition.permissions).toEqual({});
+  const jobs = Object.keys(definition.jobs);
+  expect(jobs).toEqual(["staging"]);
+  const job = definition.jobs.staging;
+  expect(job["runs-on"]).toEqual({
+    group: "ci-public-boundary-staging",
+    labels: ["self-hosted", "linux"],
+  });
+  expect(job.if).toContain("github.event.repository.visibility == 'public'");
+  expect(job.if).toContain("github.ref_protected");
+  expect(job.if).toContain(
+    "github.ref_name == github.event.repository.default_branch",
+  );
+  expect(job.if).toContain(
+    "CI_PUBLIC_BOUNDARY_STAGING_REPOSITORY_ID == format('{0}', github.repository_id)",
+  );
+  expect(
+    job.steps.every((step: object) => "run" in step && !("uses" in step)),
+  ).toBe(true);
+});
 const reference =
   "Example/Project/" + expected.workflow + "@" + expected.commit;
 const group = {

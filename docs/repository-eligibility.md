@@ -25,6 +25,52 @@ First-party build cache, CI observation uploads, and automatic failure handling 
 
 Enabling public workloads in a future release requires a GitHub assignment boundary for approved workflows and refs, plus dedicated, verified isolation for public jobs. Repository approval, runner labels, and after-assignment auditing alone cannot enforce this boundary.
 
+### Verify a public staging runner group's restrictions
+
+Use the built checkout to read a reviewed **organization** runner group.
+Set `CI_RUNNER_GROUP_GITHUB_TOKEN` through the protected environment.
+Use a credential with the organization's **Self-hosted runners: read**
+permission and GitHub read access to the reviewed staging repository.
+
+```sh
+pnpm verify:runner-group --organization "$STAGING_ORG" \
+  --repository "$STAGING_REPOSITORY" --repository-id "$STAGING_REPOSITORY_ID" \
+  --group-id "$STAGING_RUNNER_GROUP_ID" \
+  --workflow .github/workflows/public-boundary-smoke.yml \
+  --commit "$STAGING_COMMIT_SHA"
+```
+
+The verifier expects a dedicated, non-inherited group with public
+repositories allowed, exactly one selected repository, and workflow
+restrictions containing only the exact `ORG/REPO/PATH@FULL_SHA`. The
+repository must be active, public, organization-owned, and on the reviewed
+protected default-branch revision. The Git tree must contain a regular
+workflow file at that revision. The verifier checks the mutable settings
+again before reporting success.
+
+The JSON report records observations at the time of the check. Exit 0
+means verified, 1 means a setting did not match, and 2 means the input or
+evidence was unavailable. Public scheduling requires separate live
+assignment and worker-isolation acceptance. The current scheduler retains
+its private-repository requirement.
+[GitHub runner group API](https://docs.github.com/en/rest/actions/self-hosted-runner-groups#get-a-self-hosted-runner-group-for-an-organization)
+
+For live acceptance, use a disposable organization repository, dedicated
+runner group, and disposable isolated Linux worker. Copy
+`config/self-hosted-ci-public-boundary.example.yml` to the workflow path
+above. Match the literal group name to the reviewed runner group. Set
+`CI_PUBLIC_BOUNDARY_STAGING_REPOSITORY_ID` to the exact numeric repository
+ID, protect the default branch, and pin the group to the reviewed commit.
+The workflow uses manual dispatch, zero repository token permissions, and
+a fixed capability probe. Review group restrictions before making a
+disposable runner available.
+
+After dispatch, record the workflow URL, attempt, commit, job and runner
+IDs, and GitHub-reported runner group. Confirm cleanup and that a different
+workflow or revision cannot be assigned using the organization's staging
+procedure. Complete the host and network checks in
+[distributed acceptance](distributed-acceptance.md) separately.
+
 ## Deploy to Dokploy and Vercel
 
 1. In Dokploy, redeploy the API from the release commit. Keep the existing PostgreSQL URL, GitHub App settings, webhook secret, session settings, and allowed origins. The repository policy is stored under `repository-policy` in the existing PostgreSQL `system_settings` table. This release adds no database migration. If upgrading from a version behind the current migrations, run `pnpm db:migrate` from the checked-out release using the existing `MIGRATION_DATABASE_URL` before starting the API. Check `/health/ready` after deployment.
