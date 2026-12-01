@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { stagingIsolationStep } from "./staging-acceptance.js";
 
 export const stagingRepositoryName = z
   .string()
@@ -18,6 +19,16 @@ const job = z.object({
   runner_id: githubId,
   status: z.literal("completed"),
   conclusion: z.literal("success"),
+  steps: z
+    .array(
+      z.object({
+        name: z.string(),
+        status: z.string(),
+        conclusion: z.string().nullable(),
+      }),
+    )
+    .max(100)
+    .optional(),
 });
 const jobs = z.object({
   total_count: z.number().int().min(1).max(2),
@@ -38,6 +49,7 @@ type CompletedSmoke = {
   commit: string;
   jobId: string;
   githubRunnerId: string;
+  isolationVerified?: true;
 };
 
 export async function verifyStagingOnGitHub(
@@ -97,6 +109,20 @@ export async function verifyStagingOnGitHub(
       reason:
         "GitHub did not confirm the recorded job, commit, attempt and runner assignment",
     };
+  if (evidence.isolationVerified) {
+    const steps = assigned.steps?.filter(
+      ({ name }) => name === stagingIsolationStep,
+    );
+    if (
+      steps?.length !== 1 ||
+      steps[0]?.status !== "completed" ||
+      steps[0].conclusion !== "success"
+    )
+      return {
+        status: "failed" as const,
+        reason: "GitHub did not confirm a successful runner isolation step",
+      };
+  }
 
   const { total_count, runners } = runnerList.parse(
     await get("/actions/runners?per_page=100"),

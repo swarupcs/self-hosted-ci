@@ -15,9 +15,20 @@ export const stagingRun = z.strictObject({
 });
 
 type StagingRun = z.infer<typeof stagingRun>;
+export const stagingMatrix = z
+  .tuple([stagingRun, stagingRun])
+  .refine(
+    ([first, second]) =>
+      first.repository === second.repository &&
+      first.commit === second.commit &&
+      first.architecture !== second.architecture &&
+      first.run !== second.run &&
+      first.worker.toLowerCase() !== second.worker.toLowerCase(),
+  );
 export const stagingWorkflowPath =
   ".github/workflows/self-hosted-ci-staging.yml";
 const smokeStep = "Verify managed runner";
+export const stagingIsolationStep = "Verify runner isolation";
 
 type RunRow = {
   eligible: boolean;
@@ -41,6 +52,7 @@ type JobRow = {
   conclusion: string | null;
   labels: string[];
   smoke_passed: boolean;
+  isolation_passed: boolean;
 };
 
 type RunnerRow = {
@@ -58,7 +70,11 @@ type RunnerRow = {
   has_reservation: boolean;
 };
 
-export async function inspectStagingRun(db: DB, expected: StagingRun) {
+export async function inspectStagingRun(
+  db: DB,
+  expected: StagingRun,
+  requireIsolation = false,
+) {
   const report = (status: "pending" | "failed", reason: string) => ({
     status,
     reason,
@@ -121,7 +137,9 @@ export async function inspectStagingRun(db: DB, expected: StagingRun) {
     const { rows: jobs } = await client.query<JobRow>(
       `SELECT id::text,runner_id::text,status,conclusion,labels,
        coalesce(metadata->'steps' @> jsonb_build_array(jsonb_build_object(
-         'name',$5::text,'status','completed','conclusion','success')),false) AS smoke_passed
+         'name',$5::text,'status','completed','conclusion','success')),false) AS smoke_passed,
+       coalesce(metadata->'steps' @> jsonb_build_array(jsonb_build_object(
+         'name',$6::text,'status','completed','conclusion','success')),false) AS isolation_passed
        FROM jobs WHERE repo_id=$1 AND run_id=$2 AND attempt=$3 AND metadata->>'name'=$4
        ORDER BY id LIMIT 2`,
       [
@@ -130,6 +148,7 @@ export async function inspectStagingRun(db: DB, expected: StagingRun) {
         expected.attempt,
         `Managed worker smoke (${expected.architecture})`,
         smokeStep,
+        stagingIsolationStep,
       ],
     );
     if (!jobs.length || jobs[0]?.status !== "completed")
@@ -153,6 +172,11 @@ export async function inspectStagingRun(db: DB, expected: StagingRun) {
       return report(
         "pending",
         "Waiting for GitHub's successful smoke-step evidence",
+      );
+    if (requireIsolation && !job.isolation_passed)
+      return report(
+        "pending",
+        "Waiting for GitHub's successful runner isolation step. Use the current staging smoke workflow.",
       );
 
     const { rows: runners } = await client.query<RunnerRow>(
@@ -213,6 +237,7 @@ export async function inspectStagingRun(db: DB, expected: StagingRun) {
       status: "passed" as const,
       jobId: job.id,
       githubRunnerId: job.runner_id,
+      ...(requireIsolation ? { isolationVerified: true as const } : {}),
       runnerName: runner.name,
       reservedAt: runner.reserved_at,
       registeredAt: runner.registered_at,

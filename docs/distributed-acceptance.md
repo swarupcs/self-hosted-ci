@@ -23,8 +23,9 @@ and select the worker in the staging scheduler.
 
 1. Copy `config/self-hosted-ci-staging.example.yml` to
    `.github/workflows/self-hosted-ci-staging.yml` in the staging repository.
-   Keep the job and step names. Match the installation label with your
-   staging deployment. Protect the default branch and set the repository's
+   Keep the job and step names, including **Verify runner isolation**. Match
+   the installation label with your staging deployment. Protect the default
+   branch and set the repository's
    `SELF_HOSTED_CI_STAGING_REPOSITORY_ID` Actions variable to its numeric ID.
 2. Review and merge the workflow, then run **Self-hosted CI staging smoke**
    from the protected default branch with `amd64` or `arm64`. Record the
@@ -39,23 +40,55 @@ pnpm build:engine
 pnpm build:packages
 pnpm --filter @self-hosted-ci/api build
 pnpm verify:staging --repository "$STAGING_REPOSITORY_ID" \
+  --repository-name "$STAGING_REPOSITORY_NAME" --require-isolation \
   --run "$STAGING_RUN_ID" --attempt "$STAGING_RUN_ATTEMPT" \
   --commit "$STAGING_COMMIT_SHA" --worker "$STAGING_WORKER_ID" \
   --architecture "$STAGING_ARCHITECTURE" --wait-seconds 300
 ```
 
+Set `STAGING_REPOSITORY_NAME` to `OWNER/REPO` and provide
+`STAGING_GITHUB_TOKEN` through the protected environment. Scope the
+credential to the staging repository with **Actions: read** and
+**Administration: read**.
+
 The report compares the GitHub-observed successful smoke job and runner ID
 with the controller's intended assignment, the identified worker's start and
 removal events, the scheduler's remote cleanup transition, and reservation
-release. It omits logs, commands, credentials and event bodies. For an
-independent GitHub check, add `--repository-name OWNER/REPO` and supply
-`STAGING_GITHUB_TOKEN` through the protected environment. Scope this
-credential to the staging repository with **Actions: read** and
-**Administration: read**. The verifier confirms the private repository ID,
+release. It omits logs, commands, credentials and event bodies. The
+direct GitHub check confirms the private repository ID,
 the exact attempt's completed job and runner ID, and the runner's absence
 from GitHub's complete repository runner list. A disposable staging
 repository can have at most 100 registered runners for this check. A report
-with `githubVerified: true` passed the direct check.
+with `githubVerified: true` passed the direct check. The current smoke
+also checks the actual runner's capabilities, seccomp, no-new-privileges,
+read-only root, restricted temporary mounts, memory, CPU and process limits,
+and absence of the known Docker, broker and credential paths. With
+`--require-isolation`, the verifier requires a successful isolation step
+from both database inventory and the exact GitHub attempt. A passing
+report includes `isolationVerified: true` and `githubVerified: true`.
+Use the command without `--require-isolation` to inspect an older smoke's
+assignment and cleanup. Network and host-side isolation checks are covered
+by step 3.
+
+### Verify both native architectures together
+
+Use `--matrix staging-runs.json` in place of the individual run arguments
+after dispatching both architectures. The JSON file must be an array of two
+objects with `repository`, `run`, `attempt`, `commit`, `worker`, and
+`architecture` fields. Use string values for GitHub IDs, a number for the
+attempt, and distinct run IDs and worker UUIDs. Both runs must use the
+same private repository and reviewed commit. Each architecture must appear
+once. The file contains run identifiers only.
+
+```sh
+pnpm verify:staging --matrix staging-runs.json \
+  --repository-name "$STAGING_REPOSITORY_NAME" --wait-seconds 300
+```
+
+Matrix mode requires direct GitHub verification and successful isolation
+evidence for both runs. The output contains each run's report and a combined
+status. Either failed run fails the matrix. The matrix stays pending until
+both runs pass.
 
 Exit status
 `0` means passed, `1` means evidence disagreed, `2` means invalid input or

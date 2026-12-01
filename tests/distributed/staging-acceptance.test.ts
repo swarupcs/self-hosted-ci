@@ -1,13 +1,108 @@
 import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { runInNewContext } from "node:vm";
 import { expect, it } from "vitest";
+import { parse } from "yaml";
 import { database, migrate } from "../../packages/database/src/index.js";
 import {
   inspectStagingRun,
+  stagingIsolationStep,
+  stagingMatrix,
   stagingRun,
   stagingWorkflowPath,
 } from "../../apps/api/src/staging-acceptance.js";
 
 import { verifyStagingOnGitHub } from "../../apps/api/src/staging-github.js";
+
+it("requires separate native runs and workers from the same reviewed commit", () => {
+  const first = {
+    repository: "1701",
+    run: "1702",
+    attempt: 1,
+    commit: "a".repeat(40),
+    worker: randomUUID(),
+    architecture: "amd64",
+  };
+  const second = {
+    ...first,
+    run: "1703",
+    worker: randomUUID(),
+    architecture: "arm64",
+  };
+  expect(stagingMatrix.safeParse([first, second]).success).toBe(true);
+  for (const mismatch of [
+    { architecture: first.architecture },
+    { worker: first.worker.toUpperCase() },
+    { run: first.run },
+    { commit: "b".repeat(40) },
+    { repository: "1801" },
+  ]) {
+    expect(
+      stagingMatrix.safeParse([first, { ...second, ...mismatch }]).success,
+    ).toBe(false);
+  }
+});
+
+it("checks runner isolation on both native smoke jobs", () => {
+  const workflow = parse(
+    readFileSync(
+      new URL(
+        "../../config/self-hosted-ci-staging.example.yml",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  );
+  const script = (architecture: string): string =>
+    workflow.jobs[architecture].steps.find(
+      (step: { name: string }) => step.name === stagingIsolationStep,
+    ).run;
+  expect(script("amd64")).toEqual(script("arm64"));
+  const source = script("amd64").match(/node <<'JS'\n([\s\S]+?)\nJS\n/)?.[1];
+  expect(source).toBeDefined();
+  const guardedStatus =
+    "CapPrm:\t0000\nCapEff:\t0000\nCapBnd:\t0000\nNoNewPrivs:\t1\nSeccomp:\t2\n";
+  const mounts =
+    "overlay / overlay ro,relatime 0 0\n" +
+    "tmpfs /runner tmpfs rw,nosuid,nodev 0 0\n" +
+    "tmpfs /tmp tmpfs rw,nosuid,nodev,noexec 0 0\n";
+  const files = new Map([
+    ["/proc/self/status", guardedStatus],
+    ["/proc/mounts", mounts],
+    ["/sys/fs/cgroup/memory.max", "2147483648"],
+    ["/sys/fs/cgroup/cpu.max", "150000 100000"],
+    ["/sys/fs/cgroup/pids.max", "128"],
+  ]);
+  const run = (present?: string) =>
+    runInNewContext(source!, {
+      process: {
+        env: { CI_RUNNER_MEMORY_MB: "2048", CI_RUNNER_CPU_LIMIT: "1.5" },
+      },
+      require: (name: string) => {
+        expect(name).toBe("node:fs");
+        return {
+          readFileSync: (file: string) => files.get(file),
+          lstatSync: (path: string) => {
+            if (path === present) return {};
+            throw Object.assign(new Error("Missing entry"), { code: "ENOENT" });
+          },
+        };
+      },
+    });
+  expect(() => run()).not.toThrow();
+  expect(() => run("/run/docker.sock")).toThrow("Unexpected host entry");
+  files.set(
+    "/proc/self/status",
+    guardedStatus.replace("CapEff:\t0000", "CapEff:\t0001"),
+  );
+  expect(() => run()).toThrow("CapEff must be zero");
+  files.set("/proc/self/status", guardedStatus);
+  files.set("/proc/mounts", mounts.replace("overlay ro", "overlay rw"));
+  expect(() => run()).toThrow("Root filesystem is writable");
+  files.set("/proc/mounts", mounts);
+  files.set("/sys/fs/cgroup/pids.max", "max");
+  expect(() => run()).toThrow("Runner process count is unbounded");
+});
 
 it("checks GitHub's exact attempt with a read-only request and a complete cleanup inventory", async () => {
   const evidence = {
@@ -60,6 +155,35 @@ it("checks GitHub's exact attempt with a read-only request and a complete cleanu
   const verify = () =>
     verifyStagingOnGitHub(evidence, "example/staging", "test-token", transport);
   await expect(verify()).resolves.toEqual({
+    status: "passed",
+    githubVerified: true,
+  });
+  const strict = () =>
+    verifyStagingOnGitHub(
+      { ...evidence, isolationVerified: true },
+      "example/staging",
+      "test-token",
+      transport,
+    );
+  await expect(strict()).resolves.toMatchObject({
+    status: "failed",
+    reason: expect.stringContaining("runner isolation step"),
+  });
+  const isolation = {
+    name: stagingIsolationStep,
+    status: "completed",
+    conclusion: "success",
+  };
+  replies.set(attempt, {
+    total_count: 1,
+    jobs: [{ ...observedJob, steps: [isolation, isolation] }],
+  });
+  await expect(strict()).resolves.toMatchObject({ status: "failed" });
+  replies.set(attempt, {
+    total_count: 1,
+    jobs: [{ ...observedJob, steps: [isolation] }],
+  });
+  await expect(strict()).resolves.toMatchObject({
     status: "passed",
     githubVerified: true,
   });
@@ -241,6 +365,30 @@ it.skipIf(!connection)(
         reconciledAt: expect.any(Date),
       });
       expect(JSON.stringify(passed)).not.toContain("sensitive-fixture");
+      await expect(
+        inspectStagingRun(db, expected, true),
+      ).resolves.toMatchObject({
+        status: "pending",
+        reason: expect.stringContaining("runner isolation step"),
+      });
+      await db.pool.query(
+        "UPDATE jobs SET metadata=jsonb_set(metadata,'{steps}',metadata->'steps' || $1::jsonb) WHERE id=1704",
+        [
+          JSON.stringify([
+            {
+              name: stagingIsolationStep,
+              status: "completed",
+              conclusion: "success",
+            },
+          ]),
+        ],
+      );
+      await expect(
+        inspectStagingRun(db, expected, true),
+      ).resolves.toMatchObject({
+        status: "passed",
+        isolationVerified: true,
+      });
       await db.pool.query("UPDATE workflow_runs SET attempt=2 WHERE id=1702");
       await expect(smoke()).resolves.toMatchObject({
         status: "failed",
