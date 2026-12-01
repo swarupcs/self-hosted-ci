@@ -214,6 +214,7 @@ existing installer. Prepare the image without an enrolled identity, shared
 SSH host keys, or CI credentials. Keep the wrapper, source archive and
 configuration under root ownership and outside runner mounts.
 
+The API Dockerfile and default Dokploy Nixpacks build include OpenSSH.
 On the **control plane**, mount the enrollment private key read-only, owned by
 the API process and readable only by that account. Set
 `CI_LINODE_ENROLLMENT_SSH` to a protected JSON object with these values.

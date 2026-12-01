@@ -58,7 +58,7 @@ export async function matchesEnrollmentKey(review: SshReview) {
   if (!(await sshIdentityIsPrivate(review.identityFile))) return false;
   try {
     const { stdout } = await promisify(execFile)(
-      "/usr/bin/ssh-keygen",
+      "ssh-keygen",
       ["-y", "-P", "", "-f", review.identityFile],
       { timeout: 5000, maxBuffer: 8192 },
     );
@@ -127,9 +127,9 @@ export async function submitSshEnrollment(
       flag: "wx",
     });
     return await new Promise<boolean>((resolve) => {
-      const child = spawn("/usr/bin/ssh", pinnedSshArgs(review, hostsFile), {
+      const child = spawn("ssh", pinnedSshArgs(review, hostsFile), {
         stdio: ["pipe", "ignore", "ignore"],
-        env: { PATH: "/usr/bin:/bin", LANG: "C" },
+        env: { PATH: process.env.PATH, LANG: "C" },
         signal: signal
           ? AbortSignal.any([signal, AbortSignal.timeout(900_000)])
           : AbortSignal.timeout(900_000),

@@ -5,7 +5,7 @@ NPM_CONFIG_PRODUCTION = "false"
 CI = "true"
 
 [phases.setup]
-nixPkgs = ["nodejs_24", "pnpm", "python3", "gnumake", "gcc", "postgresql"]
+nixPkgs = ["nodejs_24", "pnpm", "python3", "gnumake", "gcc", "postgresql", "openssh"]
 
 [phases.install]
 cmds = ["pnpm install --frozen-lockfile"]
