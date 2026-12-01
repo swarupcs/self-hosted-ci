@@ -286,23 +286,29 @@ function RunnerCost({ filters }: { filters: string }) {
   );
 }
 
-function WeeklyDownload({ repository }: { repository: string }) {
+function ReportDownload({
+  path,
+  label,
+  filename,
+}: {
+  path: string;
+  label: string;
+  filename: string;
+}) {
   const download = useMutation({
     mutationFn: async () => {
-      const response = await fetch(
-        api +
-          "/api/v1/analytics/ci-health/weekly.md" +
-          (repository ? "?" + new URLSearchParams({ repository }) : ""),
-        { credentials: "include", cache: "no-store" },
-      );
-      if (!response.ok) throw new Error("Weekly summary download failed");
+      const response = await fetch(api + "/api/v1/" + path, {
+        credentials: "include",
+        cache: "no-store",
+      });
+      if (!response.ok) throw new Error("Report download failed");
       const url = URL.createObjectURL(await response.blob());
       const link = document.createElement("a");
       link.href = url;
       link.download =
         response.headers
           .get("content-disposition")
-          ?.match(/ci-weekly-\d{4}-\d{2}-\d{2}\.md/)?.[0] ?? "ci-weekly.md";
+          ?.match(/ci-weekly-\d{4}-\d{2}-\d{2}\.md/)?.[0] ?? filename;
       link.click();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
     },
@@ -314,7 +320,7 @@ function WeeklyDownload({ repository }: { repository: string }) {
       disabled={download.isPending}
       onClick={() => download.mutate()}
     >
-      Download weekly summary
+      {label}
     </button>
   );
 }
@@ -376,7 +382,19 @@ export function CiHealth() {
             <option value={30}>Last 30 days</option>
           </select>
         </label>
-        <WeeklyDownload repository={repository} />
+        <ReportDownload
+          path={
+            "analytics/ci-health/weekly.md" +
+            (repository ? "?" + new URLSearchParams({ repository }) : "")
+          }
+          filename="ci-weekly.md"
+          label="Download weekly summary"
+        />
+        <ReportDownload
+          path={`analytics/ci-health/workflows.csv?${query}`}
+          filename={`ci-workflows-${days}d.csv`}
+          label="Download workflow CSV"
+        />
         <button
           type="button"
           onClick={async () => {

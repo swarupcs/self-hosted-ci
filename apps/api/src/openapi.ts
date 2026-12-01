@@ -34,6 +34,18 @@ const routes: [method: string, path: string, auth: Auth, summary: string][] = [
   ],
   [
     "get",
+    "/api/v1/analytics/ci-health/repositories",
+    "session",
+    "List eligible private repositories for CI reports",
+  ],
+  [
+    "get",
+    "/api/v1/analytics/ci-health/workflows.csv",
+    "session",
+    "Download the filtered workflow trends as CSV",
+  ],
+  [
+    "get",
     "/api/v1/analytics/ci-health",
     "session",
     "Workflow trends and retry-confirmed JUnit failures",

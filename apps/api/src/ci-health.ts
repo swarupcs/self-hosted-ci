@@ -307,6 +307,59 @@ function weeklyMarkdown({
   ].join("\n");
 }
 
+function csvCell(value: string | number | boolean | null) {
+  if (value === null) return "";
+  if (typeof value !== "string") return String(value);
+  // Spreadsheet applications recognize formula prefixes even after whitespace.
+  const safe = /^[\s\p{Cc}\p{Cf}]*[=+\-@＝＋－＠]|^[\t\r\n]/u.test(value)
+    ? "'" + value
+    : value;
+  return '"' + safe.replaceAll('"', '""') + '"';
+}
+
+function trendsCsv(data: Awaited<ReturnType<typeof workflowTrends>>) {
+  const columns = [
+    "repository",
+    "workflow",
+    "previous_start_utc",
+    "current_start_utc",
+    "current_end_utc",
+    "previous_completed_runs",
+    "current_completed_runs",
+    "previous_successful_runs",
+    "current_successful_runs",
+    "previous_median_job_span_seconds",
+    "current_median_job_span_seconds",
+    "previous_median_queue_seconds",
+    "current_median_queue_seconds",
+    "report_capped",
+  ];
+  return [
+    columns.join(","),
+    ...data.workflows.map((row) =>
+      [
+        row.repository,
+        row.workflow,
+        data.previous.toISOString(),
+        data.current.toISOString(),
+        data.to.toISOString(),
+        row.previousRuns,
+        row.currentRuns,
+        row.previousSuccesses,
+        row.currentSuccesses,
+        row.previousDuration,
+        row.currentDuration,
+        row.previousQueue,
+        row.currentQueue,
+        data.capped,
+      ]
+        .map(csvCell)
+        .join(","),
+    ),
+    "",
+  ].join("\r\n");
+}
+
 export function ciHealthRoutes(db: DB): express.Router {
   const router = express.Router();
   router.get("/analytics/ci-health/repositories", async (_req, res) => {
@@ -331,6 +384,18 @@ export function ciHealthRoutes(db: DB): express.Router {
         await reportScope(db, query.repository),
       ),
     );
+  });
+  router.get("/analytics/ci-health/workflows.csv", async (req, res) => {
+    const query = reportQuery.parse(req.query);
+    const data = await workflowTrends(
+      db,
+      query.days,
+      new Date(),
+      await reportScope(db, query.repository),
+    );
+    res.attachment(`ci-workflows-${query.days}d.csv`);
+    res.set("Cache-Control", "private, no-store");
+    res.type("text/csv").send(trendsCsv(data));
   });
   router.get("/analytics/ci-health/weekly.md", async (req, res) => {
     const scope = await reportScope(
