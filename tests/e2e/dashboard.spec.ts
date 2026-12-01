@@ -49,6 +49,13 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
         COMMAND_ENCRYPTION_KEY: "ab".repeat(32),
         WEB_ORIGINS: "http://localhost:3015",
         COOKIE_SAME_SITE: "lax",
+        CI_OWNER_ALERTS: JSON.stringify({
+          "897": {
+            team: "Runtime team",
+            url: "https://receiver.example.test",
+            secret: "synthetic-dashboard-owner-alert-signing-key",
+          },
+        }),
       },
       new Scheduler(db, github, cipher("ab".repeat(32))),
     ).listen(4015);
@@ -1031,6 +1038,96 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
     expect((await download).suggestedFilename()).toMatch(
       /^ci-weekly-\d{4}-\d{2}-\d{2}\.md$/,
     );
+  });
+
+  test("filters, acknowledges and checks delivery for an owner alert", async ({
+    page,
+  }) => {
+    const repo = "897";
+    await db.pool.query(
+      "INSERT INTO repositories(id,name,eligible,metadata,policy) VALUES($1,'alert-fixture',true,'{}','{}')",
+      [repo],
+    );
+    const first = {
+      id: "8970",
+      repo,
+      workflow: "1",
+      name: "Owner build",
+      branch: "main",
+      attempt: 1,
+      finished: new Date().toISOString(),
+      conclusion: "failure",
+    };
+    const recovered = {
+      ...first,
+      id: "8972",
+      workflow: "2",
+      name: "Recovered tests",
+    };
+    await db.pool.query(
+      `INSERT INTO scheduler_state(key,value) VALUES
+        ('ci-owner-alert:group:897:1:main',$1),('ci-owner-alert:group:897:2:main',$2),
+        ('ci-owner-alert:delivery:897:8970:1:ci.failure.opened',$3)`,
+      [
+        { first, last: first, count: 2, open: true },
+        {
+          first: recovered,
+          last: { ...recovered, id: "8973", conclusion: "success" },
+          count: 1,
+          open: false,
+        },
+        {
+          alert: {
+            event: "ci.failure.opened",
+            run: first,
+            incident: "897:8970:1",
+            failures: 2,
+          },
+          attempts: 1,
+        },
+      ],
+    );
+    await page.goto("/incidents?tab=owner-alerts");
+    await page.getByLabel("Email", { exact: true }).fill("browser@example.com");
+    await page
+      .getByLabel("Password", { exact: true })
+      .fill("browser-test-password-only");
+    await page.getByRole("button", { name: "Sign in", exact: true }).click();
+    await expect(
+      page.getByRole("heading", { name: "Owner alert inbox" }),
+    ).toBeVisible();
+    await page.getByLabel("Repository", { exact: true }).selectOption(repo);
+    await expect(page.getByText("alert-fixture · Owner build")).toBeVisible();
+    await page.getByText("Webhook delivery", { exact: true }).click();
+    await expect(page.getByText("retrying", { exact: true })).toBeVisible();
+    await page
+      .getByRole("button", { name: "Acknowledge", exact: true })
+      .click();
+    const editor = page.getByRole("dialog", {
+      name: "Acknowledge owner alert",
+    });
+    await editor.getByRole("button", { name: "Acknowledge alert" }).click();
+    await expect(
+      page.getByRole("button", { name: "Remove acknowledgement" }),
+    ).toBeVisible();
+    await page.getByRole("button", { name: "Remove acknowledgement" }).click();
+    await page
+      .getByRole("button", { name: "Acknowledge", exact: true })
+      .click();
+    await editor
+      .getByLabel("Handoff note")
+      .fill("Looking into the runtime failure.");
+    await editor.getByRole("button", { name: "Acknowledge alert" }).click();
+    await page
+      .getByLabel("Status", { exact: true })
+      .selectOption("acknowledged");
+    await expect(
+      page.getByText("Looking into the runtime failure.", { exact: false }),
+    ).toBeVisible();
+    await page.getByLabel("Status", { exact: true }).selectOption("recovered");
+    await expect(
+      page.getByText("alert-fixture · Recovered tests"),
+    ).toBeVisible();
   });
 
   test("opens the scoped operator console without administrator navigation", async ({
