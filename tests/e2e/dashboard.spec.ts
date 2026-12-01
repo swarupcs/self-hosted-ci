@@ -958,6 +958,81 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
     ).toHaveAttribute("href", "/runs/8701");
   });
 
+  test("reviews CI health, estimates runner costs and downloads the weekly summary", async ({
+    page,
+  }) => {
+    const repo = 871,
+      worker = randomUUID(),
+      profile = randomUUID();
+    await db.pool.query(
+      "INSERT INTO repositories(id,name,eligible,metadata,policy) VALUES($1,'health-fixture',true,'{}','{}')",
+      [repo],
+    );
+    await db.pool.query(
+      `INSERT INTO workflow_runs(id,repo_id,workflow_id,attempt,status,conclusion,branch,event,head_repo_id,metadata)
+        VALUES(8711,$1,871,1,'completed','failure','main','push',$1,
+        jsonb_build_object('name','Health checks','created_at',now()-interval '2 hours','head_sha',repeat('a',40)))`,
+      [repo],
+    );
+    await db.pool.query(
+      "UPDATE workflow_runs SET attempt=2,conclusion='success' WHERE id=8711",
+    );
+    await db.pool.query(
+      `INSERT INTO jobs(id,repo_id,run_id,attempt,status,conclusion,labels,runner_id,metadata)
+        VALUES(8712,$1,8711,2,'completed','success','[]',871100,
+         jsonb_build_object('name','build','queued_at',now()-interval '2 hours',
+          'started_at',now()-interval '90 minutes','completed_at',now()-interval '1 hour'))`,
+      [repo],
+    );
+    await db.pool.query(
+      "INSERT INTO servers(id,name,mode,state,configuration,capabilities) VALUES($1,'cost-fixture','dedicated','standby','{}','{}')",
+      [worker],
+    );
+    await db.pool.query(
+      "INSERT INTO runner_profiles(id,name,architecture,image,cpu,memory_mb,disk_gb,timeout_minutes,approved) VALUES($1,'health-cost','arm64',$2,1,2048,8,20,true)",
+      [profile, "ghcr.io/example/runner@sha256:" + "a".repeat(64)],
+    );
+    await db.pool.query(
+      `INSERT INTO runner_instances(name,server_id,repo_id,job_id,actual_job_id,profile_id,github_id,state,cpu,memory_mb,disk_gb,started_at,completed_at)
+        VALUES('health-cost',$1,$2,8712,8712,$3,871100,'destroyed',1,2048,8,now()-interval '90 minutes',now()-interval '1 hour')`,
+      [worker, repo, profile],
+    );
+    for (const [attempt, outcome] of [
+      [1, "failed"],
+      [2, "passed"],
+    ] as const) {
+      await db.pool.query(
+        "INSERT INTO ci_observations(run_id,attempt,kind,source,key,payload) VALUES(8711,$1,'junit','tests','report',$2)",
+        [
+          attempt,
+          {
+            cases: [{ id: "b".repeat(64), name: "Health check spec", outcome }],
+          },
+        ],
+      );
+    }
+    await page.goto("/analytics?tab=ci-health");
+    await page.getByLabel("Email", { exact: true }).fill("browser@example.com");
+    await page
+      .getByLabel("Password", { exact: true })
+      .fill("browser-test-password-only");
+    await page.getByRole("button", { name: "Sign in", exact: true }).click();
+    await expect(
+      page.getByRole("table", { name: "Workflow trends" }),
+    ).toContainText("health-fixture · Health checks");
+    await expect(
+      page.getByRole("table", { name: "Flaky-test evidence" }),
+    ).toContainText("Health check spec");
+    await page.getByLabel("Self-hosted rate per hour").fill("2");
+    await page.getByLabel("GitHub-hosted rate per minute").fill("0.2");
+    await expect(page.getByText("$5.00", { exact: true })).toBeVisible();
+    const download = page.waitForEvent("download");
+    await page.getByRole("button", { name: "Download weekly summary" }).click();
+    expect((await download).suggestedFilename()).toMatch(
+      /^ci-weekly-\d{4}-\d{2}-\d{2}\.md$/,
+    );
+  });
+
   test("opens the scoped operator console without administrator navigation", async ({
     page,
   }) => {

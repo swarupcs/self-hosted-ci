@@ -205,6 +205,13 @@ it.skipIf(!url)(
       );
       expect(reportFile.text).toContain("0% → 100%");
       expect(reportFile.text).not.toMatch(/public-demo|<img|\[links\]/);
+      await db.pool
+        .query(`INSERT INTO ci_observations(run_id,attempt,kind,source,key,payload,created_at)
+        SELECT 20,2,'junit','unit','extra-'||n,'{"cases":[]}',now()-interval '30 minutes'
+        FROM generate_series(1,125)n`);
+      expect(
+        (await get("analytics/ci-health").expect(200)).body.flakes,
+      ).toEqual({ capped: true, tests: [] });
     } finally {
       await db.pool.end();
       await root.pool.query(`DROP SCHEMA IF EXISTS ${space} CASCADE`);
