@@ -81,6 +81,7 @@ import {
   approveWorkerRollout,
   requestWorkerRollback,
   setWorkerRollout,
+  workerReleaseCatalog,
   workerRolloutStatus,
 } from "./worker-rollout.js";
 import { openapi } from "./openapi.js";
@@ -930,6 +931,9 @@ export function createApp(
     next();
   });
   admin.use(sessionRoutes(db, env, cookie));
+  admin.get("/worker-rollout/releases", async (_req, res) =>
+    res.json({ items: await workerReleaseCatalog(db) }),
+  );
   admin.get("/worker-rollout", async (_req, res) =>
     res.json(await workerRolloutStatus(db)),
   );

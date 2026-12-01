@@ -190,6 +190,30 @@ const routes: [method: string, path: string, auth: Auth, summary: string][] = [
   ],
   [
     "post",
+    "/api/v1/auth/passkey/reauthenticate/options",
+    "session",
+    "Create a session-bound passkey confirmation challenge",
+  ],
+  [
+    "post",
+    "/api/v1/auth/passkey/reauthenticate",
+    "session",
+    "Confirm recent authentication with a passkey",
+  ],
+  [
+    "get",
+    "/api/v1/worker-rollout/releases",
+    "session",
+    "List previously approved worker release manifests",
+  ],
+  [
+    "post",
+    "/api/v1/runs/{id}/release-verification/{artifact}/publish",
+    "session+recent",
+    "Upload a verified archive to a pinned GitHub draft release",
+  ],
+  [
+    "post",
     "/api/v1/auth/reauthenticate",
     "session",
     "Confirm password for sensitive operations",

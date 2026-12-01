@@ -793,6 +793,22 @@ export function WorkerRollout() {
     queryFn: () => request("worker-rollout"),
     refetchInterval: 5000,
   });
+  const catalog = useQuery({
+    queryKey: ["worker-release-catalog"],
+    queryFn: () =>
+      request<{
+        items: {
+          id: string;
+          version: string;
+          architecture: string;
+          sequence: number;
+        }[];
+      }>("worker-rollout/releases"),
+  });
+  const workers = useQuery({
+    queryKey: ["servers", "rollback"],
+    queryFn: () => request("servers?size=200"),
+  });
   const canApprove = !data?.current && data?.status !== "running";
   const promoteApproval =
     canApprove &&
@@ -909,27 +925,47 @@ export function WorkerRollout() {
               <Editor
                 title="Roll back a worker"
                 label="Roll back worker"
-                description="Enter the worker ID and the signed manifest for an older compatible release. The worker drains before installation."
+                description="Choose an enrolled worker and a previously approved older release for its architecture. The worker drains before installation."
                 initial={{
                   worker: "",
-                  signedManifest: "",
+                  releaseId: "",
                   windowStartUtc: "",
                   windowEndUtc: "",
                 }}
+                options={{
+                  worker: [
+                    { value: "", label: "Choose a worker" },
+                    ...(workers.data?.items ?? []).map(
+                      (worker: { id: string; name: string }) => ({
+                        value: worker.id,
+                        label: worker.name,
+                      }),
+                    ),
+                  ],
+                  releaseId: [
+                    { value: "", label: "Choose a release" },
+                    ...(catalog.data?.items ?? []).map((release) => ({
+                      value: release.id,
+                      label: `${release.version} · ${release.architecture} · #${release.sequence}`,
+                    })),
+                  ],
+                }}
                 submit={({
                   worker,
-                  signedManifest,
+                  releaseId,
                   windowStartUtc,
                   windowEndUtc,
-                }) =>
-                  request("worker-rollout/rollback", "POST", {
+                }) => {
+                  if (!worker || !releaseId)
+                    throw new Error("Choose a worker and release.");
+                  return request("worker-rollout/rollback", "POST", {
                     worker,
-                    manifest: JSON.parse(signedManifest),
+                    releaseId,
                     ...(windowStartUtc || windowEndUtc
                       ? { window: { start: windowStartUtc, end: windowEndUtc } }
                       : {}),
-                  })
-                }
+                  });
+                }}
               />
             )}
             {data && data.status !== "revoked" && (
@@ -1610,7 +1646,19 @@ export function ServerDetail({ id }: { id: string }) {
           [
             "Configuration",
             <section key="c">
-              <pre>{JSON.stringify(s.configuration, null, 2)}</pre>
+              <KeyValues
+                entries={[
+                  ["Maximum runners", s.configuration?.maximum],
+                  ["Reserved CPU", s.configuration?.reserveCpu],
+                  ["Reserved memory (MB)", s.configuration?.reserveMemoryMb],
+                  [
+                    "Minimum free disk (GB)",
+                    s.configuration?.minimumFreeDiskGb,
+                  ],
+                  ["Maximum CPU use (%)", s.configuration?.maxCpuPercent],
+                  ["Maximum memory use (%)", s.configuration?.maxMemoryPercent],
+                ]}
+              />
               <div className="actions">
                 <Confirm
                   label="Deploy signed policy"

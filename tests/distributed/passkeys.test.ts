@@ -169,6 +169,40 @@ it.skipIf(!url)(
         (await db.pool.query("SELECT counter FROM passkeys WHERE id=$1", [id]))
           .rows[0].counter,
       ).toBe("1");
+      await db.pool.query(
+        "UPDATE sessions SET authenticated_at=now()-interval '1 hour' WHERE method='password'",
+      );
+      const options = await mutate(
+        "/api/v1/auth/passkey/reauthenticate/options",
+      ).send({});
+      expect(options.status).toBe(200);
+      expect(options.body.allowCredentials).toMatchObject([{ id }]);
+      const secondData = clientData("webauthn.get", options.body.challenge);
+      const secondAuthData = head(0x05, 2);
+      const confirm = () =>
+        mutate("/api/v1/auth/passkey/reauthenticate").send({
+          ...common,
+          response: {
+            clientDataJSON: encoded(secondData),
+            authenticatorData: encoded(secondAuthData),
+            signature: encoded(
+              sign(
+                "sha256",
+                Buffer.concat([secondAuthData, digest(secondData)]),
+                privateKey,
+              ),
+            ),
+          },
+        });
+      expect((await confirm()).status).toBe(204);
+      expect((await confirm()).status).toBe(401);
+      expect(
+        (
+          await db.pool.query(
+            "SELECT (authenticated_at>now()-interval '1 minute') AS recent FROM sessions WHERE method='password'",
+          )
+        ).rows[0].recent,
+      ).toBe(true);
     } finally {
       await db.pool.end();
       await root.pool.query(`DROP SCHEMA IF EXISTS ${space} CASCADE`);

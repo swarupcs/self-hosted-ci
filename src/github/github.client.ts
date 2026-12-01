@@ -35,7 +35,7 @@ export class GitHub {
                 : request.endpoint.merge(route);
             if (
               endpoint.url &&
-              endpoint.request?.scopedRunnerAuthorization &&
+              endpoint.request?.scopedRepositoryAuthorization &&
               endpoint.headers.authorization
             )
               return request({ ...endpoint, url: endpoint.url });
@@ -247,13 +247,17 @@ export class GitHub {
     }
   }
   /** Keep fleet discovery on the installation client and bind runner writes to one repository. */
-  private async runnerAuthorization(
+  async repositoryAuthorization(
     repositoryId: number,
-    administration: "read" | "write",
+    permissions: {
+      administration?: "read" | "write";
+      actions?: "read" | "write";
+      contents?: "read" | "write";
+    },
   ) {
     if (!Number.isSafeInteger(repositoryId) || repositoryId <= 0)
       throw new Error(
-        "Runner authorization requires an immutable repository ID",
+        "GitHub authorization requires an immutable repository ID",
       );
     if (!this.appAuthentication) return undefined;
     if (Date.now() < this.blockedUntil)
@@ -262,21 +266,20 @@ export class GitHub {
       const auth = (await this.api.auth({
         type: "installation",
         repositoryIds: [repositoryId],
-        permissions: { administration },
+        permissions,
       })) as { token?: string };
       if (!auth.token) throw new Error("Installation token unavailable");
       return {
         headers: { authorization: `token ${auth.token}` },
-        request: { scopedRunnerAuthorization: true },
+        request: { scopedRepositoryAuthorization: true },
       };
     } catch (error) {
       const status = (error as { status?: number }).status;
       if (status === 429 || status === 403 || status === 401)
         this.blockedUntil = Math.max(this.blockedUntil, Date.now() + 60_000);
-      throw Object.assign(
-        new Error("GitHub repository runner authorization failed"),
-        { status },
-      );
+      throw Object.assign(new Error("GitHub repository authorization failed"), {
+        status,
+      });
     }
   }
   async jit(
@@ -286,7 +289,9 @@ export class GitHub {
     repositoryId: number,
   ) {
     const { owner } = this.c.github;
-    const authorization = await this.runnerAuthorization(repositoryId, "write");
+    const authorization = await this.repositoryAuthorization(repositoryId, {
+      administration: "write",
+    });
     const { data } = await this.api.request("GET /repos/{owner}/{repo}", {
       owner,
       repo,
@@ -328,7 +333,9 @@ export class GitHub {
     const authorization =
       repositoryId === undefined
         ? undefined
-        : await this.runnerAuthorization(repositoryId, "read");
+        : await this.repositoryAuthorization(repositoryId, {
+            administration: "read",
+          });
     return this.api.paginate("GET /repos/{owner}/{repo}/actions/runners", {
       owner: this.c.github.owner,
       repo,
@@ -340,7 +347,9 @@ export class GitHub {
     const authorization =
       repositoryId === undefined
         ? undefined
-        : await this.runnerAuthorization(repositoryId, "write");
+        : await this.repositoryAuthorization(repositoryId, {
+            administration: "write",
+          });
     try {
       await this.api.request(
         "DELETE /repos/{owner}/{repo}/actions/runners/{runner_id}",

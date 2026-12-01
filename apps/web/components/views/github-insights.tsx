@@ -373,6 +373,7 @@ export function Incidents() {
 }
 
 type ReleaseVerificationData = {
+  publisherEnabled?: boolean;
   configured: boolean;
   attempt: number;
   candidate: boolean;
@@ -477,6 +478,28 @@ export function ReleaseVerification({ id }: { id: string }) {
                     })
                   }
                 />
+                {data.publisherEnabled &&
+                  artifact.proof?.usable &&
+                  artifact.proof.promotedAt && (
+                    <Editor
+                      title="Upload verified artifact"
+                      label="Upload to draft release"
+                      description="Enter the numeric ID of an existing GitHub draft release with a version tag pinned to this commit."
+                      initial={{ releaseId: "" }}
+                      submit={({ releaseId }) => {
+                        if (!/^[1-9]\d*$/.test(String(releaseId)))
+                          throw new Error("Enter a numeric release ID.");
+                        return request(
+                          `${path}/${artifact.id}/publish`,
+                          "POST",
+                          {
+                            releaseId: Number(releaseId),
+                            attempt: data.attempt,
+                          },
+                        );
+                      }}
+                    />
+                  )}
                 {artifact.proof?.usable && !artifact.proof.promotedAt && (
                   <Confirm
                     label="Record promotion"

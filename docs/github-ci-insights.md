@@ -34,4 +34,8 @@ openssl pkeyutl -sign -rawin -inkey release-private.pem -in statement.json |
   openssl base64 -A | tr '+/' '-_' | tr -d '='
 ```
 
-Verification checks the signature, the current GitHub artifact metadata, and the SHA-256 of the downloaded archive. Downloads are capped at 256 MiB. Promotion requires recent administrator authentication and rechecks the artifact, key, and run attempt. The recorded promotion is an audited decision inside Self-Hosted CI. Publishing to a package registry or creating a GitHub release remains a separate release step.
+Verification checks the signature, the current GitHub artifact metadata, and the SHA-256 of the downloaded archive. Downloads are capped at 256 MiB. Promotion requires recent administrator authentication and rechecks the artifact, key, and run attempt. The recorded promotion is an audited decision inside Self-Hosted CI. Registry publishing and creating or publishing a GitHub Release remain separate steps.
+
+## Upload a promoted archive to a GitHub draft release
+
+Enable `RELEASE_PUBLISH_REPOS` with a comma-separated list of private repository IDs and grant the GitHub App repository Contents write access. In GitHub, create the version tag directly at the verified source commit and create a draft release targeting that exact commit and tag. In **Release verification**, record promotion, then enter the numeric release ID through **Upload to draft release**. The API rechecks the signature, trusted run, repository, reference, and download digest before uploading. Uploads are limited to 64 MiB. A matching existing asset can be accepted on retry and a conflicting digest blocks replacement. Publish the draft from GitHub after reviewing its assets.

@@ -185,3 +185,5 @@ denied. The higher sequence remains recorded as the minimum for subsequent
 ordinary upgrades. Deploy the updated agent and installer to a worker before
 using this rollback control on it. An older rollback target may require a
 normal upgrade before the control can be used on that worker again.
+
+The dashboard rollback form lists manifests retained from signed rollout approvals made after this update. The API verifies the selected manifest again and checks architecture, sequence and revocation. Previously issued signed manifests can still be submitted through the existing API for older releases missing from the picker.

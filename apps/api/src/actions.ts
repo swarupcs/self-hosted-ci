@@ -66,6 +66,10 @@ export async function signedLocation(
     .request(route, {
       ...params,
       request: {
+        scopedRepositoryAuthorization: !!(
+          params.request as
+            { scopedRepositoryAuthorization?: boolean } | undefined
+        )?.scopedRepositoryAuthorization,
         redirect: "manual",
         fetch: async (url: string, init: RequestInit) => {
           const destination = new URL(url);
@@ -155,6 +159,11 @@ export function actions(db: DB, sync: GitHubSync | undefined): express.Router {
     return sync;
   };
   const record = recordGitHubOperation.bind(null, db);
+  const repositoryActions = (
+    s: GitHubSync,
+    repoId: string | number,
+    level: "read" | "write",
+  ) => s.github.repositoryAuthorization?.(Number(repoId), { actions: level });
   router.get("/github/permissions", async (_req, res) => {
     const granted = await permissions(db);
     res.json({
@@ -204,13 +213,14 @@ export function actions(db: DB, sync: GitHubSync | undefined): express.Router {
         run.repo_id,
         res.locals.session.userId,
         { attempt: run.attempt, status: run.status },
-        () =>
+        async () =>
           s.github.api.request(
             `POST /repos/{owner}/{repo}/actions/runs/{run_id}/${paths[input.action]}`,
             {
               owner: s.github.c.github.owner,
               repo: run.name,
               run_id: id,
+              ...(await repositoryActions(s, run.repo_id, "write")),
             },
           ),
       ),
@@ -238,13 +248,14 @@ export function actions(db: DB, sync: GitHubSync | undefined): express.Router {
         job.repo_id,
         res.locals.session.userId,
         { attempt: job.run_attempt, jobId: id },
-        () =>
+        async () =>
           s.github.api.request(
             "POST /repos/{owner}/{repo}/actions/jobs/{job_id}/rerun",
             {
               owner: s.github.c.github.owner,
               repo: job.name,
               job_id: id,
+              ...(await repositoryActions(s, job.repo_id, "write")),
             },
           ),
       ),
@@ -286,13 +297,14 @@ export function actions(db: DB, sync: GitHubSync | undefined): express.Router {
         w.repo_id,
         res.locals.session.userId,
         { ref: input.ref, since: Date.now() },
-        () =>
+        async () =>
           s.github.api.request(
             "POST /repos/{owner}/{repo}/actions/workflows/{workflow_id}/dispatches",
             {
               owner: s.github.c.github.owner,
               repo: w.repo_name,
               workflow_id: id,
+              ...(await repositoryActions(s, w.repo_id, "write")),
               ...input,
             },
           ),
@@ -323,13 +335,14 @@ export function actions(db: DB, sync: GitHubSync | undefined): express.Router {
         w.repo_id,
         res.locals.session.userId,
         {},
-        () =>
+        async () =>
           s.github.api.request(
             `PUT /repos/{owner}/{repo}/actions/workflows/{workflow_id}/${kind}`,
             {
               owner: s.github.c.github.owner,
               repo: w.repo_name,
               workflow_id: id,
+              ...(await repositoryActions(s, w.repo_id, "write")),
             },
           ),
       ),
@@ -341,7 +354,7 @@ export function actions(db: DB, sync: GitHubSync | undefined): express.Router {
     const id = z.coerce.number().int().positive().parse(req.params.id);
     const run = (
       await db.pool.query(
-        "SELECT r.name FROM workflow_runs w JOIN repositories r ON r.id=w.repo_id WHERE w.id=$1",
+        "SELECT r.name,r.id AS repo_id FROM workflow_runs w JOIN repositories r ON r.id=w.repo_id WHERE w.id=$1",
         [id],
       )
     ).rows[0];
@@ -357,6 +370,7 @@ export function actions(db: DB, sync: GitHubSync | undefined): express.Router {
           repo: run.name,
           run_id: id,
           per_page: 100,
+          ...(await repositoryActions(s, run.repo_id, "read")),
         },
       )
     ).data;
@@ -379,7 +393,7 @@ export function actions(db: DB, sync: GitHubSync | undefined): express.Router {
       artifact = z.coerce.number().int().positive().parse(req.params.artifact);
     const run = (
       await db.pool.query(
-        "SELECT r.name FROM workflow_runs w JOIN repositories r ON r.id=w.repo_id WHERE w.id=$1",
+        "SELECT r.name,r.id AS repo_id FROM workflow_runs w JOIN repositories r ON r.id=w.repo_id WHERE w.id=$1",
         [id],
       )
     ).rows[0];
@@ -387,12 +401,14 @@ export function actions(db: DB, sync: GitHubSync | undefined): express.Router {
       res.sendStatus(404);
       return;
     }
+    const authorization = await repositoryActions(s, run.repo_id, "read");
     const owned = await s.github.api.request(
       "GET /repos/{owner}/{repo}/actions/artifacts/{artifact_id}",
       {
         owner: s.github.c.github.owner,
         repo: run.name,
         artifact_id: artifact,
+        ...authorization,
       },
     );
     if (owned.data.workflow_run?.id !== id) {
@@ -407,6 +423,7 @@ export function actions(db: DB, sync: GitHubSync | undefined): express.Router {
         repo: run.name,
         artifact_id: artifact,
         archive_format: "zip",
+        ...authorization,
       },
     );
     await transaction(db, (c) =>
@@ -429,8 +446,8 @@ export function actions(db: DB, sync: GitHubSync | undefined): express.Router {
       const row = (
         await db.pool.query(
           kind === "runs"
-            ? "SELECT r.name FROM workflow_runs w JOIN repositories r ON r.id=w.repo_id WHERE w.id=$1"
-            : "SELECT r.name FROM jobs j JOIN repositories r ON r.id=j.repo_id WHERE j.id=$1",
+            ? "SELECT r.name,r.id AS repo_id FROM workflow_runs w JOIN repositories r ON r.id=w.repo_id WHERE w.id=$1"
+            : "SELECT r.name,r.id AS repo_id FROM jobs j JOIN repositories r ON r.id=j.repo_id WHERE j.id=$1",
           [id],
         )
       ).rows[0];
@@ -446,6 +463,7 @@ export function actions(db: DB, sync: GitHubSync | undefined): express.Router {
         {
           owner: s.github.c.github.owner,
           repo: row.name,
+          ...(await repositoryActions(s, row.repo_id, "read")),
           ...(kind === "runs" ? { run_id: id } : { job_id: id }),
         },
       );

@@ -415,6 +415,13 @@ export function sessionRoutes(
         .update(schema.sessions)
         .set({ csrfHash: hash(csrf) })
         .where(eq(schema.sessions.tokenHash, session.tokenHash));
+    const passkey =
+      cookie.secure &&
+      passkeySettings(env) &&
+      (await db.orm.query.passkeys.findFirst({
+        columns: { id: true },
+        where: eq(schema.passkeys.userId, session.userId),
+      }));
     res.json({
       userId: session.userId,
       csrf,
@@ -423,6 +430,7 @@ export function sessionRoutes(
       method: session.method,
       recentAuthSeconds: env.RECENT_AUTH_SECONDS,
       twoStep: !!user?.totpEnabledAt,
+      ...(passkey && { passkey: true }),
     });
   });
   router.post(

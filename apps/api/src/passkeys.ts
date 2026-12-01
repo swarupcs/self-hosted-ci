@@ -1,3 +1,4 @@
+import type { PoolClient } from "pg";
 import type express from "express";
 import { and, eq, gt, sql } from "drizzle-orm";
 import { z } from "zod";
@@ -7,7 +8,7 @@ import {
   verifyAuthenticationResponse,
   verifyRegistrationResponse,
 } from "@simplewebauthn/server";
-import { schema, transaction, type DB } from "@self-hosted-ci/database";
+import { ormFor, schema, transaction, type DB } from "@self-hosted-ci/database";
 import { databaseRateLimit } from "./auth.js";
 import type { Environment } from "./config.js";
 import { hash, token } from "./crypto.js";
@@ -33,7 +34,7 @@ const browserAuthentication = browserRegistration
       clientDataJSON: z.string().max(4096),
       authenticatorData: z.string().max(4096),
       signature: z.string().max(4096),
-      userHandle: keyId,
+      userHandle: keyId.nullish().transform((value) => value ?? undefined),
     }),
   });
 const cookieName = "__Host-ci_passkey";
@@ -78,6 +79,57 @@ async function claim(db: DB, binding: string) {
   return result.challenge;
 }
 
+async function verifyAssertion(
+  c: PoolClient,
+  assertion: z.infer<typeof browserAuthentication>,
+  expectedChallenge: string,
+  settings: NonNullable<ReturnType<typeof passkeySettings>>,
+  expectedUser?: string,
+) {
+  const tx = ormFor(c);
+  const { origin, rpID } = settings;
+  const [credential] = await tx
+    .select()
+    .from(schema.passkeys)
+    .where(eq(schema.passkeys.id, assertion.id))
+    .for("update");
+  if (
+    !credential ||
+    (expectedUser !== undefined && credential.userId !== expectedUser) ||
+    (assertion.response.userHandle != null
+      ? assertion.response.userHandle !==
+        Buffer.from(credential.userId).toString("base64url")
+      : expectedUser === undefined)
+  )
+    return undefined;
+  try {
+    const result = await verifyAuthenticationResponse({
+      response: assertion,
+      expectedChallenge,
+      expectedOrigin: origin,
+      expectedRPID: rpID,
+      requireUserVerification: true,
+      credential: {
+        id: credential.id,
+        counter: credential.counter,
+        publicKey: Buffer.from(credential.publicKey, "base64url"),
+      },
+    });
+    if (!result.verified) return undefined;
+    await tx
+      .update(schema.passkeys)
+      .set({
+        counter: result.authenticationInfo.newCounter,
+        usedAt: sql`now()`,
+      })
+      .where(eq(schema.passkeys.id, credential.id));
+    return credential.userId;
+  } catch {
+    await audit(c, credential.userId, "auth.passkey.failed");
+    return undefined;
+  }
+}
+
 export function publicPasskeyRoutes(
   router: express.Router,
   db: DB,
@@ -120,45 +172,9 @@ export function publicPasskeyRoutes(
     if (!ticket.success)
       throw new HttpError(401, "Start passkey sign-in again");
     const expectedChallenge = await claim(db, hash("login:" + ticket.data));
-    const userId = await transaction(db, async (c, tx) => {
-      const [credential] = await tx
-        .select()
-        .from(schema.passkeys)
-        .where(eq(schema.passkeys.id, assertion.id))
-        .for("update");
-      if (
-        !credential ||
-        assertion.response.userHandle !==
-          Buffer.from(credential.userId).toString("base64url")
-      )
-        return undefined;
-      try {
-        const result = await verifyAuthenticationResponse({
-          response: assertion,
-          expectedChallenge,
-          expectedOrigin: origin,
-          expectedRPID: rpID,
-          requireUserVerification: true,
-          credential: {
-            id: credential.id,
-            counter: credential.counter,
-            publicKey: Buffer.from(credential.publicKey, "base64url"),
-          },
-        });
-        if (!result.verified) return undefined;
-        await tx
-          .update(schema.passkeys)
-          .set({
-            counter: result.authenticationInfo.newCounter,
-            usedAt: sql`now()`,
-          })
-          .where(eq(schema.passkeys.id, credential.id));
-        return credential.userId;
-      } catch {
-        await audit(c, credential.userId, "auth.passkey.failed");
-        return undefined;
-      }
-    });
+    const userId = await transaction(db, (c) =>
+      verifyAssertion(c, assertion, expectedChallenge, settings),
+    );
     if (!userId) throw new HttpError(401, "Passkey verification failed");
     res.json({
       csrf: await issueSession(db, res, env, cookie, userId, "passkey"),
@@ -182,6 +198,69 @@ export function sessionPasskeyRoutes(
     req.get("origin") === origin
       ? next()
       : next(new HttpError(403, "Passkey origin required"));
+  const reauthLimit = databaseRateLimit(db, "passkey-reauth", 30);
+  const reauthBinding = (session: { tokenHash: string }) =>
+    hash("reauth:" + session.tokenHash);
+  router.post(
+    "/auth/passkey/reauthenticate/options",
+    originRequired,
+    reauthLimit,
+    async (_req, res) => {
+      const session = res.locals.session;
+      const keys = await db.orm
+        .select({ id: schema.passkeys.id })
+        .from(schema.passkeys)
+        .where(eq(schema.passkeys.userId, session.userId));
+      if (!keys.length)
+        throw conflict("No passkey is registered for this account");
+      const options = await generateAuthenticationOptions({
+        rpID,
+        userVerification: "required",
+        timeout: 300000,
+        allowCredentials: keys,
+      });
+      await remember(db, reauthBinding(session), options.challenge);
+      res.json(options);
+    },
+  );
+  router.post(
+    "/auth/passkey/reauthenticate",
+    originRequired,
+    reauthLimit,
+    async (req, res) => {
+      const assertion = browserAuthentication.parse(req.body);
+      const session = res.locals.session;
+      const expected = await claim(db, reauthBinding(session));
+      const accepted = await transaction(db, async (c, tx) => {
+        const user = await verifyAssertion(
+          c,
+          assertion,
+          expected,
+          settings,
+          session.userId,
+        );
+        if (!user) return false;
+        const [row] = await tx
+          .update(schema.sessions)
+          .set({ authenticatedAt: sql`now()` })
+          .where(
+            and(
+              eq(schema.sessions.tokenHash, session.tokenHash),
+              eq(schema.sessions.userId, user),
+              gt(schema.sessions.expiresAt, sql`now()`),
+            ),
+          )
+          .returning({ user: schema.sessions.userId });
+        if (!row) return false;
+        await audit(c, user, "auth.reauthenticated", undefined, {
+          method: "passkey",
+        });
+        return true;
+      });
+      if (!accepted) throw new HttpError(401, "Passkey confirmation failed");
+      res.sendStatus(204);
+    },
+  );
   router.get("/auth/passkeys", async (_req, res) => {
     const keys = schema.passkeys;
     res.json({

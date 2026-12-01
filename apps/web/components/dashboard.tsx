@@ -418,9 +418,11 @@ function Login({ onLogin }: { onLogin: () => void }) {
 function Reauthenticate({
   method,
   twoStep,
+  passkey,
 }: {
   method: string;
   twoStep: boolean;
+  passkey: boolean;
 }) {
   const [open, setOpen] = useState(false),
     [password, setPassword] = useState(""),
@@ -446,6 +448,27 @@ function Reauthenticate({
     resolver.current = null;
     setOpen(false);
   };
+  const confirmWithPasskey = async () => {
+    setBusy(true);
+    try {
+      const { startAuthentication } = await import("@simplewebauthn/browser");
+      const optionsJSON = await request(
+        "auth/passkey/reauthenticate/options",
+        "POST",
+        {},
+      );
+      await request(
+        "auth/passkey/reauthenticate",
+        "POST",
+        await startAuthentication({ optionsJSON }),
+      );
+      finish(true);
+    } catch (error) {
+      toast.error((error as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
   return (
     <Dialog.Root open={open} onOpenChange={(v) => !v && finish(false)}>
       <Dialog.Portal>
@@ -453,8 +476,17 @@ function Reauthenticate({
         <Dialog.Content className="dialog" onInteractOutside={keepOpen}>
           <Dialog.Title>Confirm your identity</Dialog.Title>
           <Dialog.Description>
-            This operation is sensitive. Confirm your password to continue.
+            Confirm your identity to continue with this operation.
           </Dialog.Description>
+          {passkey && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void confirmWithPasskey()}
+            >
+              Confirm with passkey
+            </button>
+          )}
           {method === "github" ? (
             <p>
               You signed in with GitHub.{" "}
@@ -1612,7 +1644,11 @@ function Shell({ section, id }: { section: string; id?: string }) {
           )}
         </main>
       </div>
-      <Reauthenticate method={session.method} twoStep={!!session.twoStep} />
+      <Reauthenticate
+        method={session.method}
+        twoStep={!!session.twoStep}
+        passkey={!!session.passkey}
+      />
     </div>
   );
 }

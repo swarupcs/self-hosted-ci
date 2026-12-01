@@ -82,6 +82,7 @@ it.skipIf(!url)(
       BLOCKED_CHECKS_REPOS: "10",
       WORKFLOW_PREFLIGHT_REPOS: "10",
       RELEASE_ATTESTATION_PUBLIC_KEY_FILE: keyFile,
+      RELEASE_PUBLISH_REPOS: "10",
     });
     const create = vi.fn(async () => ({ data: { id: 400 } }));
     const update = vi.fn(async () => ({ data: { id: 400 } }));
@@ -105,6 +106,17 @@ it.skipIf(!url)(
       head: { sha: src },
       changed_files: 1,
     };
+    let draft = false,
+      tagTarget = src;
+    const assets: { id: number; name: string; digest: string }[] = [];
+    const upload = vi.fn(
+      async ({ name, data }: { name: string; data: Buffer }) => {
+        expect(data.toString()).toBe(archive);
+        const asset = { id: 5, name, digest };
+        assets.push(asset);
+        return { data: asset };
+      },
+    );
     const github = {
       blockedUntil: 0,
       c: {
@@ -112,6 +124,7 @@ it.skipIf(!url)(
         instance: { name: "personal-ci" },
       },
       api: {
+        paginate: async () => assets,
         request: async (route: string, params: { job_id?: number }) => ({
           headers: {
             location:
@@ -134,6 +147,16 @@ it.skipIf(!url)(
           repos: {
             get: async () => ({ data: { id: 10, private: true } }),
             getContent,
+            getRelease: async () => ({
+              data: { draft, tag_name: "v1.0.0", target_commitish: src },
+            }),
+            listReleaseAssets: async () => ({ data: assets }),
+            uploadReleaseAsset: upload,
+          },
+          git: {
+            getRef: async () => ({
+              data: { object: { type: "commit", sha: tagTarget } },
+            }),
           },
           actions: {
             getArtifact: async () => ({
@@ -422,6 +445,26 @@ it.skipIf(!url)(
       );
       await post(release + "/102/promote", { attempt: 1 }).expect(204);
       await post(release + "/102/promote", { attempt: 1 }).expect(204);
+      const publish = () =>
+        post(release + "/102/publish", { attempt: 1, releaseId: 4 });
+      await publish().expect(409);
+      draft = true;
+      tagTarget = "b".repeat(40);
+      await publish().expect(409);
+      tagTarget = src;
+      remoteArchive = "wrong bytes";
+      await publish().expect(409);
+      remoteArchive = archive;
+      await publish().expect(200);
+      await publish().expect(200);
+      expect(upload).toHaveBeenCalledTimes(1);
+      expect(
+        (
+          await db.pool.query(
+            "SELECT 1 FROM audit_logs WHERE action='release.artifact.published'",
+          )
+        ).rowCount,
+      ).toBe(1);
       const proof = (await get(release).expect(200)).body.artifacts[0].proof;
       expect(proof).toMatchObject({
         verifiedAt: expect.any(String),

@@ -23,6 +23,7 @@ const signatureSchema = z.string().regex(/^[A-Za-z0-9_-]{86}$/);
 const positiveAttempt = z.number().int().positive().max(2147483647);
 const sha = /^[a-f0-9]{40}$/i;
 const reportPrefix = "release-proof:";
+const maxUpload = 64 * 1024 * 1024;
 const maxArchive = 256 * 1024 * 1024;
 type Artifact = {
   id: string;
@@ -187,13 +188,22 @@ async function checkArtifact(sync: GitHubSync, run: Run, signed: Attestation) {
   const owner = sync.github.c.github.owner;
   const repo = run.repo;
   const api = sync.github.api.rest;
-  const { data: repository } = await api.repos.get({ owner, repo });
+  const authorization = await sync.github.repositoryAuthorization?.(
+    Number(signed.repoId),
+    { actions: "read" },
+  );
+  const { data: repository } = await api.repos.get({
+    owner,
+    repo,
+    ...authorization,
+  });
   if (!repository.private || String(repository.id) !== signed.repoId)
     throw conflict("GitHub repository identity changed");
   const { data } = await api.actions.getArtifact({
     owner,
     repo,
     artifact_id: Number(signed.artifact),
+    ...authorization,
   });
   if (
     String(data.workflow_run?.id) !== signed.id ||
@@ -210,10 +220,15 @@ async function checkArtifact(sync: GitHubSync, run: Run, signed: Attestation) {
       413,
       "Release archive exceeds the verification size limit",
     );
-  return { owner, repo, artifact_id: Number(signed.artifact) };
+  return {
+    owner,
+    repo,
+    artifact_id: Number(signed.artifact),
+    ...authorization,
+  };
 }
 
-async function archiveDigest(
+async function archiveStream(
   sync: GitHubSync,
   params: Awaited<ReturnType<typeof checkArtifact>>,
 ) {
@@ -245,7 +260,43 @@ async function archiveDigest(
   });
   if (!response.ok || !response.body)
     throw new HttpError(502, "GitHub artifact archive is unavailable");
-  return hashReleaseArchive(response.body);
+  return response.body;
+}
+
+async function archiveDigest(
+  sync: GitHubSync,
+  params: Awaited<ReturnType<typeof checkArtifact>>,
+) {
+  return hashReleaseArchive(await archiveStream(sync, params));
+}
+
+async function verifiedReleaseBytes(
+  stream: ReadableStream<Uint8Array>,
+  expected: string,
+) {
+  const reader = stream.getReader();
+  const digest = createHash("sha256");
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    for (;;) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      size += chunk.value.byteLength;
+      if (size > maxUpload)
+        throw new HttpError(
+          413,
+          "Release asset exceeds the 64 MiB publishing limit",
+        );
+      digest.update(chunk.value);
+      chunks.push(chunk.value);
+    }
+    if ("sha256:" + digest.digest("hex") !== expected)
+      throw conflict("Archive bytes no longer match the promoted digest");
+    return Buffer.concat(chunks, size);
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
 }
 
 export function releaseVerificationRoutes(
@@ -267,6 +318,9 @@ export function releaseVerificationRoutes(
     res.json({
       configured: !!trusted,
       candidate: run.candidate,
+      publisherEnabled: !!env.RELEASE_PUBLISH_REPOS?.split(",").includes(
+        run.repoId,
+      ),
       attempt: run.attempt,
       artifacts: run.artifacts.map((artifact) => {
         const signed =
@@ -428,6 +482,146 @@ export function releaseVerificationRoutes(
         );
       });
       res.sendStatus(204);
+    },
+  );
+  router.post(
+    "/runs/:id/release-verification/:artifact/publish",
+    recent,
+    async (req, res) => {
+      if (!sync)
+        throw conflict("Configure the GitHub App to publish release assets");
+      const run = await knownRun(db.pool, id.parse(req.params.id));
+      if (!env.RELEASE_PUBLISH_REPOS?.split(",").includes(run.repoId))
+        throw conflict("Release publishing is disabled for this repository");
+      const input = z
+        .strictObject({
+          attempt: positiveAttempt,
+          releaseId: z.number().int().positive(),
+        })
+        .parse(req.body);
+      if (input.attempt !== run.attempt) throw conflict("Run attempt changed");
+      const signed = statement(run, id.parse(req.params.artifact));
+      const key = proofKey(signed);
+      if (verifying.size >= 2 || verifying.has(key))
+        throw conflict(
+          "An artifact operation is already in progress. Retry shortly.",
+        );
+      verifying.add(key);
+      try {
+        const proof = (
+          await db.pool.query<{ value: Proof }>(
+            "SELECT value FROM scheduler_state WHERE key=$1",
+            [key],
+          )
+        ).rows[0]?.value;
+        const { key: signingKey, keyId } = await trustedKey(env);
+        if (
+          !proof?.promotedAt ||
+          proof.keyId !== keyId ||
+          proof.digest !== signed.digest ||
+          !verifiesRelease(signed, proof.signature, signingKey)
+        )
+          throw conflict("Promote this verified artifact before publishing");
+        const params = await checkArtifact(sync, run, signed);
+        const content = await verifiedReleaseBytes(
+          await archiveStream(sync, params),
+          signed.digest,
+        );
+        const api = sync.github.api.rest;
+        const authorization = await sync.github.repositoryAuthorization?.(
+          Number(run.repoId),
+          { contents: "write" },
+        );
+        const target = {
+          owner: params.owner,
+          repo: params.repo,
+          release_id: input.releaseId,
+          ...authorization,
+        };
+        const latestKey = await trustedKey(env);
+        if (latestKey.keyId !== keyId)
+          throw conflict("The trusted release key changed");
+        const latest = statement(
+          await knownRun(db.pool, run.id),
+          signed.artifact,
+        );
+        if (releaseStatement(latest) !== releaseStatement(signed))
+          throw conflict("Release candidate changed");
+        const { data: release } = await api.repos.getRelease(target);
+        if (
+          !release.draft ||
+          release.target_commitish.toLowerCase() !==
+            signed.source.toLowerCase() ||
+          !/^v[0-9][A-Za-z0-9._-]{0,62}$/.test(release.tag_name)
+        )
+          throw conflict(
+            "Choose a draft release with a version tag pinned to the verified commit",
+          );
+        const { data: ref } = await api.git.getRef({
+          owner: params.owner,
+          repo: params.repo,
+          ref: "tags/" + release.tag_name,
+          ...authorization,
+        });
+        if (
+          ref.object.type !== "commit" ||
+          ref.object.sha.toLowerCase() !== signed.source.toLowerCase()
+        )
+          throw conflict(
+            "The release tag must point directly to the verified commit",
+          );
+        const name = `ci-run-${run.id}-attempt-${run.attempt}-artifact-${signed.artifact}.zip`;
+        const assets = await sync.github.api.paginate(
+          api.repos.listReleaseAssets,
+          { ...target, per_page: 100 },
+        );
+        const existing = assets.find((asset) => asset.name === name);
+        if (existing && githubChecksum(existing.digest) !== signed.digest)
+          throw conflict(
+            "A release asset with this name already exists with a different digest",
+          );
+        const asset =
+          existing ??
+          (
+            await api.repos.uploadReleaseAsset({
+              ...target,
+              name,
+              data: content as unknown as string,
+              headers: {
+                ...authorization?.headers,
+                "content-type": "application/zip",
+                "content-length": content.length,
+              },
+            })
+          ).data;
+        if (githubChecksum(asset.digest) !== signed.digest)
+          throw conflict(
+            "GitHub has not confirmed the uploaded digest. Review the release asset.",
+          );
+        await transaction(db, async (c) => {
+          const record = `release-published:${run.id}:${run.attempt}:${signed.artifact}:${input.releaseId}`;
+          const inserted = await c.query(
+            "INSERT INTO scheduler_state(key,value) VALUES($1,$2) ON CONFLICT DO NOTHING",
+            [record, { assetId: asset.id, digest: signed.digest }],
+          );
+          if (inserted.rowCount)
+            await audit(
+              c,
+              res.locals.session.userId,
+              "release.artifact.published",
+              run.id,
+              {
+                releaseId: input.releaseId,
+                artifactId: signed.artifact,
+                assetId: asset.id,
+                digest: signed.digest,
+              },
+            );
+        });
+        res.json({ assetId: asset.id, name });
+      } finally {
+        verifying.delete(key);
+      }
     },
   );
   return router;

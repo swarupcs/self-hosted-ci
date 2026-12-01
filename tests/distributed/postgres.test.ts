@@ -14,6 +14,7 @@ import {
   approveWorkerRollout,
   requestWorkerRollback,
   setWorkerRollout,
+  workerReleaseCatalog,
   workerRolloutStatus,
 } from "../../apps/api/src/worker-rollout.js";
 import { releaseDocument } from "../../src/security/releases.js";
@@ -812,7 +813,19 @@ describe.skipIf(!url)(
             hash(rollbackCredential),
           ],
         );
-        await requestWorkerRollback(db, keyPath, { worker, manifest }, "test");
+        await db.pool.query(
+          "INSERT INTO scheduler_state(key,value) VALUES($1,$2)",
+          ["worker-release-catalog:" + older.id, manifest],
+        );
+        expect(await workerReleaseCatalog(db)).toMatchObject([
+          { id: older.id, sequence: 1 },
+        ]);
+        await requestWorkerRollback(
+          db,
+          keyPath,
+          { worker, releaseId: older.id },
+          "test",
+        );
         await tick();
         await heartbeat(installed);
         await tick();
