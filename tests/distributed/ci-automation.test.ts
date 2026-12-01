@@ -3,6 +3,10 @@ import { expect, it, vi } from "vitest";
 import { database, migrate } from "../../packages/database/src/index.js";
 import { envSchema } from "../../apps/api/src/config.js";
 import { scaleRunnerPool } from "../../apps/api/src/autoscaling.js";
+import {
+  autoscaleWorkerKey,
+  reconcileCloudPower,
+} from "../../apps/api/src/cloud-power.js";
 import { balanceTestShards } from "../../apps/api/src/test-shards.js";
 import {
   queuePreview,
@@ -276,4 +280,104 @@ it.skipIf(!url)(
     }
   },
   30000,
+);
+
+it.skipIf(!url)(
+  "requires a matching Linode identity and preserves the pause across cloud power actions",
+  async () => {
+    const root = database(url!);
+    const scoped = new URL(url!);
+    const space = "ci_power_" + randomUUID().replaceAll("-", "");
+    scoped.searchParams.set("options", "-csearch_path=" + space);
+    const db = database(scoped.toString());
+    const id = randomUUID();
+    const env = envSchema.parse({
+      DATABASE_URL: scoped.toString(),
+      WEB_ORIGINS: "http://localhost:3000",
+      COMMAND_ENCRYPTION_KEY: "de".repeat(32),
+      CI_LINODE_TOKEN: "fixture-token",
+      CI_LINODE_INSTANCES: JSON.stringify({ [id]: 42 }),
+      CI_AUTOSCALE: JSON.stringify({
+        apply: true,
+        hourlyBudgetCents: 100,
+        workerHourlyCents: { [id]: 30 },
+      }),
+    });
+    let tagged = false,
+      status = "running";
+    const calls: string[] = [];
+    const api = vi.fn(
+      async (url: string | URL | Request, options?: RequestInit) => {
+        calls.push(options?.method + " " + String(url));
+        if (options?.method === "POST") return new Response("{}");
+        return Response.json({
+          id: 42,
+          status,
+          tags: tagged ? ["ci-spare-" + id] : [],
+        });
+      },
+    );
+    const reconcile = () => reconcileCloudPower(db, env, api);
+    try {
+      await root.pool.query(`CREATE SCHEMA ${space}`);
+      await migrate(db);
+      await db.pool.query(
+        'UPDATE system_settings SET value=value || \'{"mode":"automatic","paused":false}\'::jsonb WHERE key=\'scheduler\'',
+      );
+      await db.pool.query(
+        "INSERT INTO servers(id,name,mode,state,credential_hash,configuration) VALUES($1,'dedicated spare','dedicated','paused','fixture','{}')",
+        [id],
+      );
+      const key = autoscaleWorkerKey + id;
+      const request = (state: string) =>
+        db.pool.query(
+          "INSERT INTO scheduler_state(key,value) VALUES($1,$2) ON CONFLICT (key) DO UPDATE SET value=excluded.value",
+          [key, { state, changedAt: new Date().toISOString() }],
+        );
+      await request("cloud-stopping");
+      await reconcile();
+      expect(calls).toEqual([
+        "GET https://api.linode.com/v4/linode/instances/42",
+      ]);
+      tagged = true;
+      await reconcile();
+      await reconcile(); // The durable cooldown suppresses a repeat while the provider still reports running.
+      expect(calls.filter((call) => call.startsWith("POST"))).toEqual([
+        "POST https://api.linode.com/v4/linode/instances/42/shutdown",
+      ]);
+      expect(
+        (await db.pool.query("SELECT state FROM servers WHERE id=$1", [id]))
+          .rows[0].state,
+      ).toBe("paused");
+      status = "offline";
+      await reconcile();
+      expect(
+        (
+          await db.pool.query(
+            "SELECT value FROM scheduler_state WHERE key=$1",
+            [key],
+          )
+        ).rows[0].value.state,
+      ).toBe("paused");
+      await request("cloud-starting");
+      await reconcile();
+      expect(calls.at(-1)).toBe(
+        "POST https://api.linode.com/v4/linode/instances/42/boot",
+      );
+      status = "running";
+      await reconcile();
+      expect(
+        (
+          await db.pool.query(
+            "SELECT value FROM scheduler_state WHERE key=$1",
+            [key],
+          )
+        ).rows[0].value.state,
+      ).toBe("cloud-starting");
+    } finally {
+      await db.pool.end();
+      await root.pool.query(`DROP SCHEMA IF EXISTS ${space} CASCADE`);
+      await root.pool.end();
+    }
+  },
 );

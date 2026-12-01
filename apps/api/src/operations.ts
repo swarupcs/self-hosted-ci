@@ -586,8 +586,10 @@ export function operations(
       kind === "runs"
         ? (
             await db.pool.query(
-              "SELECT j.id,j.status,j.conclusion,j.labels,j.metadata->>'name' AS name,d.reason AS waiting_reason,ri.name AS runner_name,s.name AS server_name FROM jobs j LEFT JOIN job_scheduling_decisions d ON d.job_id=j.id LEFT JOIN runner_instances ri ON ri.actual_job_id=j.id LEFT JOIN servers s ON s.id=ri.server_id WHERE j.run_id=$1 ORDER BY j.id",
-              [row.id],
+              `SELECT j.id,j.status,j.conclusion,j.labels,j.metadata->>'name' AS name,
+                CASE WHEN j.status='in_progress' THEN (SELECT step->>'name' FROM jsonb_array_elements(CASE WHEN jsonb_typeof(j.metadata->'steps')='array' THEN j.metadata->'steps' ELSE '[]'::jsonb END) step WHERE step->>'status'='in_progress' LIMIT 1) END AS active_step,
+                d.reason AS waiting_reason,ri.name AS runner_name,s.name AS server_name FROM jobs j LEFT JOIN job_scheduling_decisions d ON d.job_id=j.id LEFT JOIN runner_instances ri ON ri.actual_job_id=j.id LEFT JOIN servers s ON s.id=ri.server_id WHERE j.run_id=$1 AND j.attempt=$2 ORDER BY j.id`,
+              [row.id, row.attempt],
             )
           ).rows
         : kind === "jobs"

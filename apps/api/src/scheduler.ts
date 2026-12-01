@@ -712,10 +712,11 @@ export class Scheduler {
         // Only stale intents are abandoned; a fresh one may still be registering in this tick.
         if (Date.now() - new Date(r.updated_at).getTime() < 60000) continue;
         try {
-          const remote = (await this.github.runners(r.repo_name)).find(
-            (runner) => runner.name === r.name,
-          );
-          if (remote) await this.github.remove(r.repo_name, remote.id);
+          const remote = (
+            await this.github.runners(r.repo_name, Number(r.repo_id))
+          ).find((runner) => runner.name === r.name);
+          if (remote)
+            await this.github.remove(r.repo_name, remote.id, Number(r.repo_id));
         } catch {
           // Retain this reservation when GitHub removal cannot be confirmed.
           continue;
@@ -743,12 +744,21 @@ export class Scheduler {
         // directly. GitHub returns 404 when an ephemeral runner already left.
         try {
           if (r.github_id)
-            await this.github.remove(r.repo_name, Number(r.github_id));
-          else {
-            const remote = (await this.github.runners(r.repo_name)).find(
-              (runner) => runner.name === r.name,
+            await this.github.remove(
+              r.repo_name,
+              Number(r.github_id),
+              Number(r.repo_id),
             );
-            if (remote) await this.github.remove(r.repo_name, remote.id);
+          else {
+            const remote = (
+              await this.github.runners(r.repo_name, Number(r.repo_id))
+            ).find((runner) => runner.name === r.name);
+            if (remote)
+              await this.github.remove(
+                r.repo_name,
+                remote.id,
+                Number(r.repo_id),
+              );
           }
         } catch {
           continue;
@@ -777,10 +787,14 @@ export class Scheduler {
         // Fenced by a forced cutover. Remove the registration when GitHub allows it and
         // terminate the container once the old worker reconnects at its new generation.
         const remote = (
-          await this.github.runners(r.repo_name).catch(() => [])
+          await this.github
+            .runners(r.repo_name, Number(r.repo_id))
+            .catch(() => [])
         ).find((x) => x.name === r.name);
         if (remote && !remote.busy)
-          await this.github.remove(r.repo_name, remote.id).catch(() => {});
+          await this.github
+            .remove(r.repo_name, remote.id, Number(r.repo_id))
+            .catch(() => {});
         if (this.fresh(r))
           await transaction(this.db, async (c) => {
             await enqueue(
@@ -893,9 +907,9 @@ export class Scheduler {
       )
     ).rows;
     for (const r of idle) {
-      const remote = (await this.github.runners(r.repo_name)).find(
-        (x) => x.name === r.name,
-      );
+      const remote = (
+        await this.github.runners(r.repo_name, Number(r.repo_id))
+      ).find((x) => x.name === r.name);
       if (remote?.busy) continue;
       await this.terminate(r.name, r.server_id, r.generation);
     }

@@ -424,34 +424,41 @@ function ServerActions({ server }: { server: any }) {
     </>
   );
 }
+type WorkerEnrollment = { enrollmentToken: string; command?: string };
+
 function RenewEnrollment({ server }: { server: any }) {
-  const [token, setToken] = useState<string | null>(null);
+  const [enrollment, setEnrollment] = useState<WorkerEnrollment | null>(null);
   return (
     <>
       <Confirm
         label="New enrollment token"
         detail="Invalidate any previous token and create a new 15-minute single-use token."
         run={async () =>
-          setToken(
-            (await request(`servers/${server.id}/enrollment`, "POST", {}))
-              .enrollmentToken,
+          setEnrollment(
+            await request(`servers/${server.id}/enrollment`, "POST", {}),
           )
         }
       />
-      {token && (
-        <EnrollmentNotice token={token} onDismiss={() => setToken(null)} />
+      {enrollment && (
+        <EnrollmentNotice
+          enrollment={enrollment}
+          onDismiss={() => setEnrollment(null)}
+        />
       )}
     </>
   );
 }
 export function EnrollmentNotice({
-  token,
+  enrollment,
   onDismiss,
 }: {
-  token: string;
+  enrollment: WorkerEnrollment;
   onDismiss: () => void;
 }) {
-  const command = `sudo install -m 600 /dev/stdin /root/enrollment-token   # paste the token, then Ctrl-D\nsudo bash scripts/install-agent.sh --api-url ${api} --enrollment-token-file /root/enrollment-token --config /root/worker.yaml --reuse-existing-runtime`;
+  const token = enrollment.enrollmentToken;
+  const command =
+    enrollment.command ??
+    `sudo bash scripts/install-agent.sh --api-url ${api} --config /root/worker.yaml --reuse-existing-runtime`;
   return (
     <div className="notice">
       <h3>Enrollment token — shown once</h3>
@@ -480,8 +487,9 @@ export function EnrollmentNotice({
         Copy installation command
       </button>
       <p className="muted">
-        Use a reviewed, checksum-verified release. Use --fresh-install on a
-        dedicated new VPS. See docs/agent-installation.md.
+        {enrollment.command
+          ? "The command verifies the pinned source archive and asks for the token in a hidden prompt."
+          : "Run from a reviewed, checksum-verified release after preparing the worker configuration."}
       </p>
       <button onClick={onDismiss}>Dismiss token</button>
     </div>
@@ -505,7 +513,7 @@ export function AddServer() {
       />
       {result && (
         <EnrollmentNotice
-          token={result.enrollmentToken}
+          enrollment={result}
           onDismiss={() => setResult(null)}
         />
       )}
@@ -994,6 +1002,92 @@ type Readiness = {
   seedCandidates: string[];
 };
 
+type WorkerProfile = {
+  name: string;
+  image: string;
+  cpu: number;
+  memoryMb: number;
+  diskGb: number;
+  timeoutMinutes: number;
+  architecture: string;
+};
+type ProfileImport = {
+  fingerprint?: string;
+  outcomes: {
+    kind: "insert" | "match" | "skip" | "conflict";
+    profile: WorkerProfile;
+    reasons?: string[];
+    differences?: string[];
+  }[];
+};
+
+function WorkerProfileImport({ id }: { id: string }) {
+  const endpoint = `servers/${id}/profile-import`;
+  const q = useQuery({
+    queryKey: ["worker-profile-import", id],
+    queryFn: () => request<ProfileImport>(endpoint),
+  });
+  if (q.error) return <Failure error={q.error} retry={() => q.refetch()} />;
+  const snapshot = q.data;
+  if (!snapshot?.fingerprint) return null;
+  return (
+    <section aria-label="Profiles reported by this worker">
+      <h4>Profiles reported by this worker</h4>
+      <ul className="list">
+        {snapshot.outcomes.map(({ kind, profile, differences, reasons }) => (
+          <li key={profile.name}>
+            <strong>{profile.name}</strong>{" "}
+            <Badge
+              value={
+                kind === "insert"
+                  ? "ready for review"
+                  : kind === "match"
+                    ? "approved"
+                    : kind
+              }
+            />
+            <p>
+              {profile.architecture} · {profile.cpu} CPU · {profile.memoryMb} MB
+              · {profile.diskGb} GB · {profile.timeoutMinutes} min
+            </p>
+            <code>{profile.image}</code>
+            {(differences ?? reasons)?.map((reason) => (
+              <p key={reason}>{reason}</p>
+            ))}
+            {kind === "insert" && (
+              <Confirm
+                label={`Approve ${profile.name}`}
+                detail="Review the image and worker limits before adding this profile to central scheduling."
+                run={async () => {
+                  const result = await request<ProfileImport>(
+                    endpoint,
+                    "POST",
+                    {
+                      fingerprint: snapshot.fingerprint,
+                      names: [profile.name],
+                    },
+                  );
+                  const outcome = result.outcomes[0];
+                  if (
+                    !outcome ||
+                    outcome.kind === "conflict" ||
+                    outcome.kind === "skip"
+                  )
+                    throw new Error(
+                      outcome?.differences?.join(", ") ??
+                        outcome?.reasons?.join(", ") ??
+                        "The profile changed. Refresh the report.",
+                    );
+                }}
+              />
+            )}
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
+
 function WorkerReadiness({
   id,
   readiness,
@@ -1084,6 +1178,7 @@ function WorkerReadiness({
           <Link href="/profiles">Review runner profiles</Link>
         </p>
       )}
+      <WorkerProfileImport id={id} />
       {seedCandidates.length > 0 && (
         <p className="muted">
           The worker verified images for{" "}

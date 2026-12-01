@@ -22,3 +22,5 @@ permissions on the installation. See [repository onboarding](repository-onboardi
 for the supported workflow contracts and reviewed migration procedure.
 
 For repository visibility and routing settings, see [Repository eligibility and runner routing](repository-eligibility.md).
+
+Runner registration and cleanup use short-lived GitHub App credentials scoped to the immutable repository ID and the required Administration permission. Discovery and inventory retain installation-level access. Configure the App installation with Administration write for private runner lifecycle operations.

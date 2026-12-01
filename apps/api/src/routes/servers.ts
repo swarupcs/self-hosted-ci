@@ -1,11 +1,12 @@
 import express from "express";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
 import { and, desc, eq, isNull, sql } from "drizzle-orm";
 import { schema, transaction, type DB } from "@self-hosted-ci/database";
 import {
   serverConfigSchema,
   hostResourcesSchema,
+  workerProfilesSchema,
   connectionState,
   pendingSwitchStates,
   type CommandPayload,
@@ -16,7 +17,13 @@ import { enqueue, audit } from "../queue.js";
 import { conflict, HttpError, notFound } from "../errors.js";
 import type { Environment } from "../config.js";
 import { readSettings, workerHealth, type Scheduler } from "../scheduler.js";
-import { classifySeedProfiles } from "../profile-seed.js";
+import {
+  applySeedInTransaction,
+  classifySeedProfiles,
+  planSeed,
+} from "../profile-seed.js";
+import { autoscaleWorkerKey } from "../cloud-power.js";
+import { workerEnrollmentCommand } from "../worker-enrollment.js";
 import { recentAuth } from "./auth.js";
 import { resourcePolicyKey, resourcePolicySchema } from "../resource-policy.js";
 
@@ -65,6 +72,112 @@ export function servers(
       );
     return scheduler;
   };
+  const enrollmentCommand = (mode: string) =>
+    workerEnrollmentCommand({
+      commit: env.WORKER_BOOTSTRAP_COMMIT,
+      checksum: env.WORKER_BOOTSTRAP_SHA256,
+      owner: scheduler?.github.c.github.owner,
+      installationId: scheduler?.github.c.github.installation_id,
+      origin: env.API_URL,
+      mode,
+    });
+  const readProfileReport = (s: Record<string, any>) => {
+    const health = workerHealth(s, env.AGENT_OFFLINE_THRESHOLD_SECONDS);
+    const profiles = workerProfilesSchema.safeParse(
+      s.agent_state?.workerProfiles,
+    ).data;
+    if (
+      !profiles?.length ||
+      !health.capabilities ||
+      health.issues.length ||
+      ["revoked", "decommissioned"].includes(s.state)
+    )
+      return undefined;
+    const cap = health.capabilities;
+    const verified = new Set(
+      cap.images.filter((image) => image.verified).map((image) => image.image),
+    );
+    const ordered = profiles.sort((a, b) => a.name.localeCompare(b.name));
+    return {
+      fingerprint: createHash("sha256")
+        .update(
+          JSON.stringify([cap.architecture, ordered, [...verified].sort()]),
+        )
+        .digest("hex"),
+      profiles: ordered.map((profile) => ({
+        ...profile,
+        architecture: cap.architecture,
+        required: false,
+      })),
+      worker: {
+        server: String(s.name),
+        architecture: cap.architecture,
+        verified,
+      },
+      workerProfiles: Object.fromEntries(
+        ordered.map((p) => [
+          p.name,
+          {
+            image: p.image,
+            cpu: p.cpu,
+            memory_mb: p.memoryMb,
+            disk_gb: p.diskGb,
+            timeout_minutes: p.timeoutMinutes,
+          },
+        ]),
+      ),
+    };
+  };
+  router.get("/servers/:id/profile-import", async (req, res) => {
+    const id = z.uuid().parse(req.params.id);
+    const s = (await db.pool.query("SELECT * FROM servers WHERE id=$1", [id]))
+      .rows[0];
+    if (!s) throw notFound("Unknown server");
+    const report = readProfileReport(s);
+    res.json(
+      report
+        ? {
+            fingerprint: report.fingerprint,
+            outcomes: await planSeed(db, report),
+          }
+        : { outcomes: [] },
+    );
+  });
+  router.post("/servers/:id/profile-import", recent, async (req, res) => {
+    const id = z.uuid().parse(req.params.id);
+    const { fingerprint, names } = z
+      .strictObject({
+        fingerprint: z.string().regex(/^[0-9a-f]{64}$/),
+        names: z
+          .array(z.string().regex(/^[a-z][a-z0-9-]{0,23}$/))
+          .min(1)
+          .max(50),
+      })
+      .parse(req.body);
+    const outcomes = await transaction(db, async (c) => {
+      const s = (
+        await c.query("SELECT * FROM servers WHERE id=$1 FOR SHARE", [id])
+      ).rows[0];
+      if (!s) throw notFound("Unknown server");
+      const report = readProfileReport(s);
+      if (!report || report.fingerprint !== fingerprint)
+        throw conflict(
+          "Worker profile verification changed. Refresh and review the new report.",
+        );
+      const selected = new Set(names);
+      const profiles = report.profiles.filter(({ name }) => selected.has(name));
+      if (profiles.length !== selected.size)
+        throw conflict(
+          "A selected profile is missing from the reviewed report.",
+        );
+      return applySeedInTransaction(
+        c,
+        { ...report, profiles },
+        res.locals.session.userId,
+      );
+    });
+    res.json({ outcomes });
+  });
   router.get("/servers/:id", async (req, res) => {
     const id = z.uuid().parse(req.params.id);
     const t = schema.servers;
@@ -327,9 +440,12 @@ export function servers(
         mode: input.mode,
       });
     });
-    res
-      .status(201)
-      .json({ id, enrollmentToken: secret, expiresInSeconds: 900 });
+    res.status(201).json({
+      id,
+      enrollmentToken: secret,
+      expiresInSeconds: 900,
+      command: enrollmentCommand(input.mode),
+    });
   });
   router.patch("/servers/:id", async (req, res) => {
     const id = z.uuid().parse(req.params.id),
@@ -431,6 +547,22 @@ export function servers(
           await c.query("SELECT * FROM servers WHERE id=$1 FOR UPDATE", [id])
         ).rows[0];
         if (!s) throw notFound("Unknown server");
+        if (
+          ["resume", "drain", "maintenance", "leave-maintenance"].includes(
+            input.action,
+          )
+        ) {
+          const power = (
+            await c.query(
+              "SELECT value->>'state' AS state FROM scheduler_state WHERE key=$1",
+              [autoscaleWorkerKey + id],
+            )
+          ).rows[0]?.state;
+          if (power === "cloud-starting" || power === "cloud-stopping")
+            throw conflict(
+              "A cloud power transition is pending. Resolve it before changing scheduling.",
+            );
+        }
         const commands: Record<string, CommandPayload["type"]> = {
           diagnostics: "RUN_DIAGNOSTICS",
           "verify-images": "VERIFY_IMAGES",
@@ -564,11 +696,12 @@ export function servers(
   router.post("/servers/:id/enrollment", async (req, res) => {
     const id = z.uuid().parse(req.params.id),
       secret = token();
-    await transaction(db, async (c, tx) => {
+    const mode = await transaction(db, async (c, tx) => {
       const [s] = await tx
         .select({
           credentialHash: schema.servers.credentialHash,
           state: schema.servers.state,
+          mode: schema.servers.mode,
         })
         .from(schema.servers)
         .where(eq(schema.servers.id, id))
@@ -592,8 +725,13 @@ export function servers(
         "server.enrollment.renewed",
         id,
       );
+      return s.mode;
     });
-    res.json({ enrollmentToken: secret, expiresInSeconds: 900 });
+    res.json({
+      enrollmentToken: secret,
+      expiresInSeconds: 900,
+      command: enrollmentCommand(mode),
+    });
   });
   router.get("/enrollment/tokens", async (_req, res) => {
     const t = schema.serverEnrollmentTokens;

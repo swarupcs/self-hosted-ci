@@ -243,6 +243,23 @@ function Login({ onLogin }: { onLogin: () => void }) {
     queryFn: () => request("auth/providers"),
     retry: false,
   });
+  const [passkeyBusy, setPasskeyBusy] = useState(false);
+  const passkeyLogin = async () => {
+    setPasskeyBusy(true);
+    setError(null);
+    try {
+      const { startAuthentication } = await import("@simplewebauthn/browser");
+      const optionsJSON = await request("auth/passkey/options", "POST", {});
+      const assertion = await startAuthentication({ optionsJSON });
+      const result = await request("auth/passkey/verify", "POST", assertion);
+      setCsrf(result.csrf);
+      onLogin();
+    } catch (error) {
+      setError((error as Error).message);
+    } finally {
+      setPasskeyBusy(false);
+    }
+  };
   const [error, setError] = useState<string | null>(null);
   // Set when the password was accepted and an authenticator code is still needed.
   const [challenge, setChallenge] = useState<string | null>(null),
@@ -374,6 +391,14 @@ function Login({ onLogin }: { onLogin: () => void }) {
                 Sign in
               </button>
             </form>
+            {providers.data?.passkey && (
+              <button
+                disabled={passkeyBusy}
+                onClick={() => void passkeyLogin()}
+              >
+                Sign in with a passkey
+              </button>
+            )}
             {providers.data?.github && (
               <a className="button" href={api + "/api/v1/auth/github/start"}>
                 Sign in with GitHub

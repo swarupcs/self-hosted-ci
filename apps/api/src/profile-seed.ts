@@ -1,8 +1,9 @@
+import type { PoolClient } from "pg";
 import { randomUUID } from "node:crypto";
 import { and, eq, inArray, notInArray } from "drizzle-orm";
 import { parse } from "yaml";
 import { z } from "zod";
-import { schema, transaction, type DB } from "@self-hosted-ci/database";
+import { ormFor, schema, transaction, type DB } from "@self-hosted-ci/database";
 import { profileSchema } from "@self-hosted-ci/shared";
 import { audit } from "./queue.js";
 
@@ -229,50 +230,57 @@ export function classifySeedProfiles(
  * so the seed is safe to rerun and never overrides an administrator's edits.
  */
 export async function applySeed(db: DB, options: SeedOptions, actor = "cli") {
+  return transaction(db, (c) => applySeedInTransaction(c, options, actor));
+}
+
+export async function applySeedInTransaction(
+  c: PoolClient,
+  options: SeedOptions,
+  actor: string,
+) {
   if (!options.workerProfiles || !options.worker)
     throw new Error(
       "Applying requires the worker profile configuration and a server name",
     );
-  return transaction(db, async (c, tx) => {
-    // Serializes concurrent seed runs.
-    await c.query("SELECT pg_advisory_xact_lock(192734,4)");
-    const outcomes = await classify(tx, options);
-    for (const [i, o] of outcomes.entries()) {
-      if (o.kind !== "insert") continue;
-      const { name, architecture, image, cpu, memoryMb, diskGb } = o.profile;
-      const p = {
-        name,
-        architecture,
-        image,
-        cpu,
-        memoryMb,
-        diskGb,
-        timeoutMinutes: o.profile.timeoutMinutes,
+  const tx = ormFor(c);
+  // Serializes concurrent seed runs.
+  await c.query("SELECT pg_advisory_xact_lock(192734,4)");
+  const outcomes = await classify(tx, options);
+  for (const [i, o] of outcomes.entries()) {
+    if (o.kind !== "insert") continue;
+    const { name, architecture, image, cpu, memoryMb, diskGb } = o.profile;
+    const p = {
+      name,
+      architecture,
+      image,
+      cpu,
+      memoryMb,
+      diskGb,
+      timeoutMinutes: o.profile.timeoutMinutes,
+    };
+    const [inserted] = await tx
+      .insert(schema.runnerProfiles)
+      .values({ id: randomUUID(), ...p, approved: true })
+      .onConflictDoNothing({
+        target: [
+          schema.runnerProfiles.name,
+          schema.runnerProfiles.architecture,
+        ],
+      })
+      .returning({ id: schema.runnerProfiles.id });
+    if (!inserted) {
+      outcomes[i] = {
+        kind: "skip",
+        profile: o.profile,
+        reasons: ["created concurrently; rerun to compare"],
       };
-      const [inserted] = await tx
-        .insert(schema.runnerProfiles)
-        .values({ id: randomUUID(), ...p, approved: true })
-        .onConflictDoNothing({
-          target: [
-            schema.runnerProfiles.name,
-            schema.runnerProfiles.architecture,
-          ],
-        })
-        .returning({ id: schema.runnerProfiles.id });
-      if (!inserted) {
-        outcomes[i] = {
-          kind: "skip",
-          profile: o.profile,
-          reasons: ["created concurrently; rerun to compare"],
-        };
-        continue;
-      }
-      await audit(c, actor, "profile.seeded", p.name, {
-        architecture: p.architecture,
-        image: p.image,
-        approved: true,
-      });
+      continue;
     }
-    return outcomes;
-  });
+    await audit(c, actor, "profile.seeded", p.name, {
+      architecture: p.architecture,
+      image: p.image,
+      approved: true,
+    });
+  }
+  return outcomes;
 }

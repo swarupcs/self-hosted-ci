@@ -727,7 +727,19 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
     );
     await db.pool.query(
       "INSERT INTO jobs(id,repo_id,run_id,attempt,status,conclusion,labels,metadata) VALUES(91,9,90,1,'completed','failure','[]',$1)",
-      [JSON.stringify({ name: "typecheck" })],
+      [
+        JSON.stringify({
+          name: "typecheck",
+          steps: [
+            {
+              number: 1,
+              name: "Check TypeScript",
+              status: "completed",
+              conclusion: "failure",
+            },
+          ],
+        }),
+      ],
     );
     await page.goto("/jobs/91");
     await page.getByLabel("Email", { exact: true }).fill("browser@example.com");
@@ -735,6 +747,10 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
       .getByLabel("Password", { exact: true })
       .fill("browser-test-password-only");
     await page.getByRole("button", { name: "Sign in", exact: true }).click();
+    const progress = page.getByRole("region", {
+      name: "Workflow step progress",
+    });
+    await expect(progress.getByText("Check TypeScript")).toBeVisible();
     const diagnosis = page.getByRole("region", { name: "Job diagnosis" });
     await expect(
       diagnosis.getByRole("heading", { name: "Failure cause unknown" }),

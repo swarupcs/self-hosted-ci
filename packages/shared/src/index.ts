@@ -22,6 +22,14 @@ export const profileSchema = resources.extend({
   architecture,
   timeoutMinutes: z.number().int().min(1).max(360),
 });
+export const workerProfilesSchema = z
+  .array(profileSchema.omit({ architecture: true }))
+  .max(50)
+  .refine(
+    (profiles) =>
+      new Set(profiles.map(({ name }) => name)).size === profiles.length,
+    "Duplicate worker profile",
+  );
 export const commandPayload = z.discriminatedUnion("type", [
   z.strictObject({
     type: z.literal("PROVISION_RUNNER"),
@@ -259,6 +267,7 @@ export const heartbeatSchema = z.strictObject({
   capabilities: capabilitiesSchema,
   hostResources: hostResourcesSchema.optional(),
   runtimeStorage: runtimeStorageSchema.optional(),
+  workerProfiles: workerProfilesSchema.optional(),
   runnerResources: z.array(runnerResourceSample).max(32).optional(),
   events: z.array(eventSchema).max(100),
   runners: z

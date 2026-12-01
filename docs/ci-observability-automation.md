@@ -43,3 +43,7 @@ Automatic actions require an eligible, trusted, enabled repository and a permitt
 ## Rollout verification
 
 Run a trusted test that streams output and creates a real JUnit report, then rerun the same commit and examine test-level evidence. Check the worker’s sampled I/O fields on its actual CPU and cgroup configuration. Verify the build-cache deployment and dedicated BuildKit smoke test separately. Warm registration remains optional. The existing scheduler continues using pre-pulled images and creating a fresh isolated container for each job.
+
+## GitHub workflow step progress
+
+The run's Jobs tab displays the current step when GitHub returns an in-progress step. The job page shows each reported step and when it last synchronized using the existing poll and webhook inventory. No repository workflow changes are needed for status. Live stdout remains available through the reviewed observation action, and complete log archives remain available through GitHub after job completion.

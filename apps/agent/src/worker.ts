@@ -7,6 +7,7 @@ import {
   runtimeStorageSchema,
   runtimeVerificationFailureSchema,
   recoveryStatusSchema,
+  workerProfilesSchema,
   fits,
   type Command,
   type RuntimeStorage,
@@ -82,6 +83,7 @@ export class Worker {
     let verifiedAt: number | undefined;
     let checkedAt: number | undefined;
     let runtimeStorage: RuntimeStorage | undefined;
+    let workerProfiles;
     let images: { image: string; verified: boolean }[] = [];
     try {
       const policy = await this.broker.call<{
@@ -94,6 +96,16 @@ export class Worker {
         this.c.profiles = policy.profiles;
         this.c.resources = policy.resources;
         this.c.scheduler.maximum = policy.maximum;
+        workerProfiles = workerProfilesSchema.safeParse(
+          Object.entries(policy.profiles).map(([name, p]) => ({
+            name,
+            image: p.image,
+            cpu: p.cpu,
+            memoryMb: p.memory_mb,
+            diskGb: p.disk_gb,
+            timeoutMinutes: p.timeout_minutes,
+          })),
+        ).data;
       }
       const proof = await this.broker.call<{
         verified: boolean;
@@ -151,6 +163,7 @@ export class Worker {
         images,
       }),
       runtimeStorage,
+      workerProfiles,
     };
   }
   async cleanup(name: string) {

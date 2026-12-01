@@ -17,6 +17,11 @@ import {
   type Factor,
 } from "../mfa.js";
 import { newSecret, otpauthUri, verify } from "../totp.js";
+import {
+  passkeySettings,
+  publicPasskeyRoutes,
+  sessionPasskeyRoutes,
+} from "../passkeys.js";
 import { issueOperatorSession, operatorCookie } from "../operator-session.js";
 
 /** Wrong codes allowed for one password sign-in before it must start again. */
@@ -35,7 +40,7 @@ export async function issueSession(
   env: Environment,
   cookie: SessionCookie,
   userId: string,
-  method: "password" | "github",
+  method: (typeof schema.sessionMethods)[number],
   factor?: Factor,
 ) {
   const session = token(),
@@ -94,8 +99,13 @@ export function publicAuth(
   const crypt = cipher(env.COMMAND_ENCRYPTION_KEY);
   const loginLimit = databaseRateLimit(db, "login", 10);
   router.get("/providers", (_req, res) =>
-    res.json({ password: true, github: oauthConfigured(env) }),
+    res.json({
+      password: true,
+      github: oauthConfigured(env),
+      ...(cookie.secure && passkeySettings(env) && { passkey: true }),
+    }),
   );
+  publicPasskeyRoutes(router, db, env, cookie);
   router.post("/login", loginLimit, async (req, res) => {
     if (!origins.includes(req.get("origin") ?? "")) {
       res.status(403).json({ error: "Origin required" });
@@ -389,6 +399,7 @@ export function sessionRoutes(
   const router = express.Router();
   const crypt = cipher(env.COMMAND_ENCRYPTION_KEY);
   const codeLimit = databaseRateLimit(db, "second-factor", 20);
+  sessionPasskeyRoutes(router, db, env, cookie);
   router.get("/auth/session", async (req, res) => {
     const session = res.locals.session;
     const user = await db.orm.query.users.findFirst({

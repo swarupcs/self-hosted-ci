@@ -269,7 +269,7 @@ it.skipIf(!url)(
           (await db.pool.query("SELECT * FROM job_reservations")).rowCount,
         ).toBe(0),
       );
-      expect(remove).toHaveBeenCalledWith("app", 13);
+      expect(remove).toHaveBeenCalledWith("app", 13, 10);
       const timing = await jobTiming(db, "12");
       expect(timing).toMatchObject({
         stage: "completed",

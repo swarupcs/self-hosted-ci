@@ -30,3 +30,9 @@ Migration `0001_two_step_sign_in` adds the columns and tables. It only adds, so 
 - **CORS** is an explicit allowlist (`WEB_ORIGINS`); credentialed wildcard CORS is never used. Frontend and API on sibling subdomains (`ci.example.com`, `ci-api.example.com`) work with `COOKIE_SAME_SITE=lax`.
 - **Vercel previews**: preview origins are not in `WEB_ORIGINS`, so they cannot call the production API. Point previews at a separate non-production API if needed.
 - Agent credentials authenticate only `/api/v1/agent/*` and can never reach administrator routes.
+
+## Passkey sign-in
+
+Apply migration `0011_passkeys` and deploy the API and dashboard together. Set `PASSKEYS_ENABLED=true` and use the exact public HTTPS dashboard origin as `APP_URL`. Include that origin in `WEB_ORIGINS`. Use the documented cookie setup for your API and dashboard domains so the browser can return the Secure challenge cookie to the API.
+
+In **Settings → Account & sessions → Passkeys**, add a device after confirming your identity. The browser registers a discoverable credential with local verification, such as a PIN or biometric. The sign-in page then accepts registered passkeys. Registration and login verify the configured origin, relying party, and single-use challenge. Existing password sign-in, authenticator/recovery codes, and password-based confirmation for sensitive operations remain available. Removing a passkey blocks new sign-ins with that credential. Revoke existing sessions separately if a device is lost. Changing the dashboard hostname can require new passkeys.

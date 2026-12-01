@@ -19,6 +19,7 @@
     "@self-hosted-ci/database": "workspace:*",
     "@self-hosted-ci/engine": "workspace:*",
     "@self-hosted-ci/shared": "workspace:*",
+    "@simplewebauthn/server": "^13.3.3",
     "cookie-parser": "^1.4.7",
     "drizzle-orm": "^0.45.4",
     "express": "^5.1.0",

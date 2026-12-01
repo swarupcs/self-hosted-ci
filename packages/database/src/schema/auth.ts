@@ -9,7 +9,7 @@ import {
 } from "drizzle-orm/pg-core";
 import { createdAt, fkey, int8, oneOf, tz } from "./columns.js";
 
-export const sessionMethods = ["password", "github"] as const;
+export const sessionMethods = ["password", "github", "passkey"] as const;
 
 export const users = pgTable("users", {
   id: uuid("id").primaryKey(),
@@ -73,6 +73,34 @@ export const sessions = pgTable(
     index("sessions_expiration").on(t.expiresAt),
     check("sessions_method_check", oneOf(t.method, sessionMethods)),
   ],
+);
+
+/** WebAuthn public keys. Platform credentials never expose the user's private key. */
+export const passkeys = pgTable(
+  "passkeys",
+  {
+    id: text("id").primaryKey(),
+    userId: uuid("user_id").notNull(),
+    name: text("name").notNull(),
+    publicKey: text("public_key").notNull(),
+    counter: int8("counter").notNull(),
+    createdAt: createdAt(),
+    usedAt: tz("used_at"),
+  },
+  (t) => [
+    fkey(t.userId, users.id).onDelete("cascade"),
+    index("passkeys_user").on(t.userId),
+  ],
+);
+
+export const passkeyChallenges = pgTable(
+  "passkey_challenges",
+  {
+    binding: text("binding").primaryKey(),
+    challenge: text("challenge").notNull(),
+    expiresAt: tz("expires_at").notNull(),
+  },
+  (t) => [index("passkey_challenges_expiration").on(t.expiresAt)],
 );
 
 /** Browser-bound OAuth state; the PKCE verifier never leaves the API. */

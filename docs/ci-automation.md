@@ -29,3 +29,11 @@ Add the `ci-preview` label to an open, ready-for-review, same-repository pull re
 Set protected `CI_OWNER_ALERTS` on the API to a JSON map from numeric repository IDs to owning team, HTTPS webhook URL and signing secret. An entry has the form `{"123":{"team":"Platform","url":"https://alerts.example.com/ci","secret":"replace-with-at-least-32-random-characters"}}`.
 
 Default-branch push failures on eligible private repositories open one alert per workflow and branch. Additional failures increase the count. A successful rerun or newer successful run sends a recovery with the accumulated failure count. Initial collection includes up to the previous hour, and subsequent collection uses a durable cursor. The receiver verifies `X-CI-Signature` against the raw body using HMAC SHA-256 over `<X-CI-Timestamp>.<body>`. Use the payload's stable `id` to deduplicate webhook retries. The repository Summary displays the owning team and incident history.
+
+## Power enrolled Linode spares
+
+Set `CI_LINODE_INSTANCES` to a JSON map of enrolled worker UUIDs to existing Linode instance IDs and `CI_LINODE_TOKEN` to a protected provider credential allowed to view and power those instances. Tag each intended Linode `ci-spare-<worker UUID>` as an independent identity check. Configure the worker as dedicated and include its rate in `CI_AUTOSCALE.workerHourlyCents`. Begin with advisory mode.
+
+With apply enabled in automatic scheduling mode, sustained eligible demand can boot an enrolled offline spare under the existing capacity budget. The worker remains paused until a new verified heartbeat. After the autoscaler parks an idle spare, it can shut that instance down only after confirming the pause, lack of active runners or reservations, and absence of a switch. Active and failover targets are excluded. Pending power transitions block manual resume. The provider identity and actual status are checked before any command. Inspect the audit log for submitted power actions, provider acceptance, and confirmed state.
+
+This feature manages the power of mapped instances. It leaves instance creation, enrollment, and deletion to the provisioning workflow. Linode may continue billing while an instance is powered off. The existing budget estimates schedulable capacity cost and does not cap the provider invoice.

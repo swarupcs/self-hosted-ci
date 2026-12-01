@@ -42,7 +42,7 @@ sudo -u ci-manager /opt/self-hosted-ci-tools/bin/node \
   --identity /var/lib/self-hosted-ci-agent/identity.json
 ```
 
-The identity and local database are private to ci-manager. Keep an encrypted backup. Loss of identity during enrollment requires revocation and a new pending server; never reset one-time tokens to reusable. If a rotation loses its response, retry within the five-minute previous-credential window. Reviewed automatic image/configuration promotion and unattended release upgrades are not yet implemented.
+The identity and local database are private to ci-manager. Keep an encrypted backup. Loss of identity during enrollment requires revocation and a new pending server; never reset one-time tokens to reusable. If a rotation loses its response, retry within the five-minute previous-credential window. See [worker upgrades](upgrades.md) for signed, drained rollouts, and [runner profiles](runner-profiles.md) for reviewed profile deployment.
 
 ## Recover from DNS failure before enrollment
 
@@ -72,3 +72,11 @@ If registry checks fail, inspect `sudo journalctl -u self-hosted-ci-network.serv
 ## Runtime recovery and upgrades
 
 Use the [runtime recovery runbook](runtime-recovery.md) for the existing-worker upgrade, recovery status, manual retry, and rollback procedures.
+
+## Copy a pinned enrollment command
+
+On the control plane, set `WORKER_BOOTSTRAP_COMMIT` to a reviewed full commit SHA and `WORKER_BOOTSTRAP_SHA256` to the independently verified digest of the exact GitHub source archive for that commit. The commit must contain `scripts/enroll-worker.sh`. Set `API_URL` to the HTTPS controller origin and configure the GitHub App as usual.
+
+**Servers → Add server** then displays a command with the pin and checksum. Copy it to the supported Ubuntu worker. It downloads and verifies the archive before extraction, generates worker YAML for the configured installation, runs the installer dry run, and asks you to review the configuration. The one-time token is entered in the installer's hidden prompt and stays out of the command and shell history. Shared hosts use the reuse installer. A dedicated VPS without Docker, its service, or existing Docker data can use the fresh installer. The command displays the selected mode before it makes changes. The worker enrolls on standby after network and runtime verification.
+
+If any prerequisite cannot be safely configured, the existing installer stops and prints the check that needs attention. Use the documented migration and upgrade paths for enrolled hosts.

@@ -18,6 +18,10 @@ import {
 import { forecastLimit } from "./worker-insights.js";
 import { audit } from "./queue.js";
 import { notifyQueue } from "./queue-signals.js";
+import {
+  autoscaleWorkerKey as workerKey,
+  cloudPowerSettings,
+} from "./cloud-power.js";
 import type { Environment } from "./config.js";
 
 const autoscaleSettings = z.strictObject({
@@ -38,7 +42,6 @@ export function parseAutoscaling(raw: string | undefined) {
 }
 
 const stateKey = "ci-autoscale";
-const workerKey = "ci-autoscale-worker:";
 
 export async function scaleRunnerPool(
   db: DB,
@@ -47,6 +50,7 @@ export async function scaleRunnerPool(
 ) {
   const setup = parseAutoscaling(env.CI_AUTOSCALE);
   if (!setup) return;
+  const cloud = cloudPowerSettings(env);
   await transaction(db, async (c) => {
     // Share the scheduler's lock order so parking a worker cannot race a reservation.
     const locked = (
@@ -101,8 +105,11 @@ export async function scaleRunnerPool(
       cents: setup.workerHourlyCents[row.id] ?? 0,
     }));
     const hourlyCents = workers
-      .filter(({ row }) =>
-        ["active", "standby", "draining"].includes(row.state),
+      .filter(
+        ({ row }) =>
+          ["active", "standby", "draining"].includes(row.state) ||
+          row.managed?.state === "cloud-starting" ||
+          row.managed?.state === "cloud-stopping",
       )
       .reduce((sum, worker) => sum + worker.cents, 0);
     const readyJobs = queued.rows.flatMap((job) => {
@@ -123,6 +130,7 @@ export async function scaleRunnerPool(
     const matches = (
       worker: (typeof workers)[number],
       { job, policy }: (typeof readyJobs)[number],
+      allowOffline = false,
     ) => {
       const { row, cap, config } = worker;
       const resources = cap.capabilities;
@@ -130,7 +138,9 @@ export async function scaleRunnerPool(
         row.switching ||
         !config ||
         !resources ||
-        cap.issues.length ||
+        cap.issues.some(
+          (issue) => !allowOffline || issue !== "No recent heartbeat",
+        ) ||
         (row.agent_state?.scheduling &&
           row.agent_state.scheduling !== "enabled")
       )
@@ -194,7 +204,9 @@ export async function scaleRunnerPool(
           (!worker.row.managed || worker.row.managed.state === "paused") &&
           worker.row.id !== settings.activeServerId &&
           worker.row.id !== settings.failover.fallbackServerId &&
-          uncovered.some((job) => matches(worker, job)),
+          uncovered.some((job) =>
+            matches(worker, job, !!cloud?.instances[worker.row.id]),
+          ),
       )
       .sort((a, b) => a.cents - b.cents || a.row.id.localeCompare(b.row.id));
     const affordable = eligibleSpare.find(
@@ -231,6 +243,14 @@ export async function scaleRunnerPool(
     const scaleUp = reserved < settings.maximum ? affordable : undefined;
     const chosen = scaleUp ?? park;
     const target = scaleUp ? "standby" : "paused";
+    const cloudAction =
+      chosen && cloud?.instances[chosen.row.id]
+        ? park && !scaleUp
+          ? "cloud-stopping"
+          : chosen.cap.issues.includes("No recent heartbeat")
+            ? "cloud-starting"
+            : undefined
+        : undefined;
     const forecasts = online
       .filter(({ cents, config }) => cents > 0 && !!config)
       .map(({ row, config }) => {
@@ -271,20 +291,20 @@ export async function scaleRunnerPool(
     if (chosen && setup.apply) {
       await c.query("UPDATE servers SET state=$2 WHERE id=$1", [
         chosen.row.id,
-        target,
+        cloudAction ? "paused" : target,
       ]);
       await c.query(
         `INSERT INTO scheduler_state(key,value) VALUES($1,$2)
         ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=now()`,
         [
           workerKey + chosen.row.id,
-          { state: target, changedAt: now.toISOString() },
+          { state: cloudAction ?? target, changedAt: now.toISOString() },
         ],
       );
       await audit(
         c,
         "scheduler",
-        "autoscaling." + (scaleUp ? "resumed" : "parked"),
+        "autoscaling." + (cloudAction ?? (scaleUp ? "resumed" : "parked")),
         chosen.row.id,
         {
           reason,
@@ -301,7 +321,8 @@ export async function scaleRunnerPool(
       [
         stateKey,
         {
-          action: chosen ? (scaleUp ? "resume" : "park") : "hold",
+          action:
+            cloudAction ?? (chosen ? (scaleUp ? "resume" : "park") : "hold"),
           worker: chosen?.row.name ?? null,
           reason,
           hourlyCents,

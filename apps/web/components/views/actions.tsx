@@ -320,6 +320,9 @@ export function RunDetail({ id }: { id: string }) {
                   <li key={j.id}>
                     <Link href={`/jobs/${j.id}`}>{j.name ?? j.id}</Link>{" "}
                     <Badge value={j.conclusion ?? j.status} />{" "}
+                    {j.active_step && (
+                      <span className="muted">Running {j.active_step} </span>
+                    )}
                     {j.server_name && (
                       <span className="muted">on {j.server_name}</span>
                     )}{" "}
@@ -575,6 +578,29 @@ export function JobDetail({ id }: { id: string }) {
                 ])}
             />
           </details>
+        </section>
+      )}
+      {Array.isArray(m.steps) && m.steps.length > 0 && (
+        <section className="panel" aria-label="Workflow step progress">
+          <h3>Workflow step progress</h3>
+          <p className="muted">
+            Last synchronized {timeAgo(j.updated_at)}. GitHub provides the
+            complete log after the job finishes.
+          </p>
+          <ol className="list">
+            {m.steps.map(
+              (step: {
+                number: number;
+                name: string;
+                status: string;
+                conclusion?: string;
+              }) => (
+                <li key={step.number}>
+                  {step.name} <Badge value={step.conclusion ?? step.status} />
+                </li>
+              ),
+            )}
+          </ol>
         </section>
       )}
       <JobIntelligence id={id} status={j.status} />

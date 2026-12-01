@@ -138,7 +138,7 @@ describe("demand and failure recovery", () => {
       s.setState(key, JSON.stringify({ ...pending, after: 0 }));
       github.runners.mockResolvedValue([{ name: r.name, id: 123 }]);
       await m.retryRemoteCleanup();
-      expect(github.remove).toHaveBeenCalledWith("app", 123);
+      expect(github.remove).toHaveBeenCalledWith("app", 123, 1);
       expect(s.state(key)).toBeUndefined();
     } finally {
       s.close();
