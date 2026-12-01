@@ -131,12 +131,17 @@ export async function maintain(db: DB) {
   await db.pool.query(
     "DELETE FROM ci_observations WHERE created_at<now()-CASE WHEN kind='log' THEN interval '7 days' ELSE interval '90 days' END",
   );
-  await db.pool.query(`DELETE FROM scheduler_state WHERE
+  await db.pool.query(`DELETE FROM scheduler_state AS stale WHERE
     (key LIKE 'workflow-preflight-task:%' AND updated_at<now()-interval '1 day')
     OR (key LIKE 'ci-preview:record:%' AND value->>'state' IN ('expired','closed') AND updated_at<now()-interval '90 days')
     OR (key LIKE 'ci-owner-alert:seen:%' AND updated_at<now()-interval '90 days')
     OR (key LIKE 'ci-owner-alert:delivery:%' AND updated_at<now()-interval '30 days')
     OR (key LIKE 'ci-owner-alert:group:%' AND value->>'open'='false' AND updated_at<now()-interval '90 days')
+    OR (key LIKE 'ci-owner-alert:ack:%' AND updated_at<now()-interval '90 days'
+      AND NOT EXISTS (SELECT 1 FROM scheduler_state current_group
+        WHERE current_group.key=stale.value->>'group'
+          AND concat_ws(':',current_group.value#>>'{first,repo}',current_group.value#>>'{first,id}',
+                        current_group.value#>>'{first,attempt}')=stale.value->>'incident'))
     OR ((key LIKE 'workflow-preflight-report:%' OR key LIKE 'regression-cache:%')
       AND updated_at<now()-interval '90 days')`);
   const t = schema;

@@ -4,6 +4,24 @@ const routes: [method: string, path: string, auth: Auth, summary: string][] = [
   ["get", "/health/live", "public", "Liveness probe"],
   [
     "get",
+    "/api/v1/owner-alerts/inbox",
+    "session",
+    "List owner alerts by repository and status",
+  ],
+  [
+    "put",
+    "/api/v1/owner-alerts/inbox/{incident}/acknowledgement",
+    "session",
+    "Acknowledge an active owner alert",
+  ],
+  [
+    "delete",
+    "/api/v1/owner-alerts/inbox/{incident}/acknowledgement",
+    "session",
+    "Remove an active owner alert acknowledgement",
+  ],
+  [
+    "get",
     "/api/v1/analytics/ci-health",
     "session",
     "Workflow trends and retry-confirmed JUnit failures",

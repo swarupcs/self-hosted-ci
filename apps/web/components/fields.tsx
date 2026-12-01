@@ -69,6 +69,7 @@ export function Fields({
   labels: fieldLabels = {},
   numberFields = [],
   optionalGroups = [],
+  optionalFields = [],
 }: {
   value: Record<string, any>;
   onChange: (next: Record<string, any>) => void;
@@ -76,6 +77,7 @@ export function Fields({
   labels?: Record<string, string>;
   numberFields?: string[];
   optionalGroups?: string[];
+  optionalFields?: string[];
 }) {
   const all = { ...builtIn, ...options };
   return (
@@ -140,6 +142,7 @@ export function Fields({
               labels={fieldLabels}
               numberFields={numberFields}
               optionalGroups={optionalGroups}
+              optionalFields={optionalFields}
             />
           );
           return optionalGroups.includes(key) ? (
@@ -272,6 +275,7 @@ export function Fields({
               required={
                 item !== null &&
                 !nullableNumber &&
+                !optionalFields.includes(key) &&
                 !["serverId", "provider"].includes(key)
               }
               value={item ?? ""}

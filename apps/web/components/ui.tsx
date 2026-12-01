@@ -393,6 +393,7 @@ export function Editor({
   fieldLabels,
   numberFields,
   optionalGroups,
+  optionalFields,
   controlId,
   reviewChanges = false,
 }: {
@@ -408,6 +409,7 @@ export function Editor({
   fieldLabels?: Record<string, string>;
   numberFields?: string[];
   optionalGroups?: string[];
+  optionalFields?: string[];
   controlId?: string;
   reviewChanges?: boolean;
 }) {
@@ -524,6 +526,7 @@ export function Editor({
                 labels={fieldLabels}
                 numberFields={numberFields}
                 optionalGroups={optionalGroups}
+                optionalFields={optionalFields}
               />
             )}
             {error && (

@@ -1,10 +1,11 @@
 "use client";
 
 import Link from "next/link";
-import { useQuery } from "@tanstack/react-query";
+import { toast } from "sonner";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { request } from "../../lib/api";
 import { updateViewParams, useViewParams } from "../../lib/view-params";
-import { Badge, Failure, Loading, timeAgo } from "../ui";
+import { Badge, Editor, Failure, Loading, timeAgo } from "../ui";
 
 type Run = {
   id: string;
@@ -20,6 +21,8 @@ type Incident = {
   team: string;
   count: number;
   open: boolean;
+  acknowledgement: { at: string; note: string | null } | null;
+  deliveries: Delivery[];
   first: Run;
   last: Run;
 };
@@ -32,9 +35,102 @@ type Inbox = {
 };
 const states = [
   ["active", "Active"],
+  ["unacknowledged", "Needs acknowledgement"],
+  ["acknowledged", "Acknowledged"],
   ["recovered", "Recovered"],
   ["all", "All statuses"],
 ] as const;
+
+type Delivery = {
+  event: "ci.failure.opened" | "ci.failure.recovered";
+  state: "queued" | "retrying" | "delivered" | "exhausted";
+  failures: number;
+  deliveredAt: string | null;
+  retryAt: string | null;
+};
+function WebhookDeliveries({ deliveries }: { deliveries: Delivery[] }) {
+  return (
+    <details>
+      <summary>Webhook delivery</summary>
+      {deliveries.length ? (
+        <ul className="list">
+          {deliveries.map((d) => (
+            <li key={d.event}>
+              {d.event === "ci.failure.opened"
+                ? "Failure notification"
+                : "Recovery notification"}{" "}
+              <Badge value={d.state} />
+              {d.failures > 0 && (
+                <>
+                  {" "}
+                  · {d.failures} failed{" "}
+                  {d.failures === 1 ? "attempt" : "attempts"}
+                </>
+              )}
+              {d.deliveredAt && <> · delivered {timeAgo(d.deliveredAt)}</>}
+              {d.retryAt &&
+                (Date.parse(d.retryAt) > Date.now() ? (
+                  <>
+                    {" "}
+                    · retry eligible at{" "}
+                    <time dateTime={d.retryAt}>
+                      {new Date(d.retryAt).toLocaleString()}
+                    </time>
+                  </>
+                ) : (
+                  <> · eligible to retry</>
+                ))}
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p>No delivery record is available for this occurrence.</p>
+      )}
+    </details>
+  );
+}
+function Acknowledgement({ item }: { item: Incident }) {
+  const client = useQueryClient();
+  const path = `owner-alerts/inbox/${encodeURIComponent(item.id)}/acknowledgement`;
+  const refresh = () =>
+    client.invalidateQueries({ queryKey: ["owner-alert-inbox"] });
+  const remove = useMutation({
+    mutationFn: () => request(path, "DELETE"),
+    onSuccess: refresh,
+    onError: (error) => toast.error(error.message),
+  });
+  if (item.acknowledgement)
+    return (
+      <>
+        <p>
+          <Badge value="Acknowledged" /> · {timeAgo(item.acknowledgement.at)}
+          {item.acknowledgement.note && <> · {item.acknowledgement.note}</>}
+        </p>
+        {item.open && (
+          <button
+            type="button"
+            disabled={remove.isPending}
+            onClick={() => remove.mutate()}
+          >
+            Remove acknowledgement
+          </button>
+        )}
+      </>
+    );
+  if (!item.open) return null;
+  return (
+    <Editor
+      title="Acknowledge owner alert"
+      label="Acknowledge"
+      submitLabel="Acknowledge alert"
+      description="Administrators can see your optional handoff note of up to 500 characters."
+      initial={{ note: "" }}
+      optionalFields={["note"]}
+      fieldLabels={{ note: "Handoff note" }}
+      submit={({ note }) => request(path, "PUT", { note })}
+    />
+  );
+}
 
 export function OwnerAlertInbox() {
   const params = useViewParams();
@@ -115,6 +211,8 @@ export function OwnerAlertInbox() {
                   {timeAgo(item.last.finished)} ·{" "}
                   <Link href={`/runs/${item.last.id}`}>View latest run</Link>
                 </p>
+                <Acknowledgement item={item} />
+                <WebhookDeliveries deliveries={item.deliveries} />
               </li>
             ))}
           </ul>
