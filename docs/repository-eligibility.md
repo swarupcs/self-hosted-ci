@@ -58,18 +58,38 @@ its private-repository requirement.
 For live acceptance, use a disposable organization repository, dedicated
 runner group, and disposable isolated Linux worker. Copy
 `config/self-hosted-ci-public-boundary.example.yml` to the workflow path
-above. Match the literal group name to the reviewed runner group. Set
+above without edits. Use the dedicated group name `ci-public-boundary-staging`. Set
 `CI_PUBLIC_BOUNDARY_STAGING_REPOSITORY_ID` to the exact numeric repository
 ID, protect the default branch, and pin the group to the reviewed commit.
 The workflow uses manual dispatch, zero repository token permissions, and
 a fixed capability probe. Review group restrictions before making a
 disposable runner available.
 
-After dispatch, record the workflow URL, attempt, commit, job and runner
-IDs, and GitHub-reported runner group. Confirm cleanup and that a different
-workflow or revision cannot be assigned using the organization's staging
-procedure. Complete the host and network checks in
-[distributed acceptance](distributed-acceptance.md) separately.
+Record the numeric runner ID from its disposable registration before dispatch.
+After the manual smoke finishes and the runner deregisters, verify the actual
+assignment. The credential also needs **Actions: read** on the repository.
+
+```sh
+pnpm verify:runner-group --organization "$STAGING_ORG" \
+  --repository "$STAGING_REPOSITORY" --repository-id "$STAGING_REPOSITORY_ID" \
+  --group-id "$STAGING_RUNNER_GROUP_ID" \
+  --workflow .github/workflows/public-boundary-smoke.yml --commit "$STAGING_COMMIT_SHA" \
+  --run-id "$STAGING_RUN_ID" --attempt "$STAGING_RUN_ATTEMPT" --runner-id "$STAGING_RUNNER_ID"
+```
+
+The three assignment arguments are required together. The verifier compares
+the pinned Git blob with the shipped workflow and checks the exact run
+attempt, trigger, branch, and source repository. The report includes
+`assignedJobId` when GitHub confirms that the single successful job and its
+isolation step ran on the reviewed group and runner. Read the overall
+`status` for the final result. The verifier also checks deregistration
+against the complete organization runner inventory (up to 10,000 entries)
+and detects a superseding attempt or policy change during verification.
+
+Keep the report with the staging run URL. It records GitHub assignment and
+the restrictions exercised inside that job. Host teardown, network isolation
+and GitHub refusing an alternate workflow require separate staging evidence.
+See [distributed acceptance](distributed-acceptance.md).
 
 ## Deploy to Dokploy and Vercel
 

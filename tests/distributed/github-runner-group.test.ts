@@ -3,6 +3,10 @@ import { readFileSync } from "node:fs";
 import { expect, it } from "vitest";
 import { parse } from "yaml";
 import {
+  publicAssignment,
+  runnerHasDeregistered,
+} from "../../apps/api/src/github-public-assignment.js";
+import {
   matchesRunnerGroup,
   verifyRunnerGroup,
 } from "../../apps/api/src/github-runner-group.js";
@@ -336,4 +340,108 @@ it("verifies the exact public staging attempt, reviewed smoke, runner assignment
     check: "attempt",
     status: "verified",
   });
+});
+
+it("rejects changed public workflow contents, stale attempts and mismatched job evidence", async () => {
+  const changedWorkflow = {
+    truncated: false,
+    tree: [
+      {
+        path: "ci.yml",
+        type: "blob",
+        mode: "100644",
+        size: 100,
+        sha: "d".repeat(40),
+      },
+    ],
+  };
+  const probes: [string, unknown, string][] = [
+    [groupPath, group, "group"],
+    [contentsPath, changedWorkflow, "workflow"],
+    [attemptPath, { ...run, id: assigned.runId + 1 }, "attempt"],
+    [attemptPath, { ...run, run_attempt: 1 }, "attempt"],
+    [runPath, { ...run, run_attempt: 3 }, "attempt"],
+    ...[
+      { path: ".github/workflows/alternate.yml" },
+      { event: "pull_request_target" },
+      { head_branch: "topic" },
+      { head_sha: "d".repeat(40) },
+      { head_repository: { ...repository, id: 1010 } },
+      { pull_requests: [{}] },
+    ].map((change): [string, unknown, string] => [
+      attemptPath,
+      { ...run, ...change },
+      "attempt",
+    ]),
+    ...[
+      { runner_id: assigned.runnerId + 1 },
+      { runner_group_id: expected.groupId + 1 },
+      { runner_group_name: "Default" },
+      { head_sha: "d".repeat(40) },
+      { run_attempt: 1 },
+      { status: "in_progress" },
+      { conclusion: "failure" },
+      { labels: ["linux"] },
+      { steps: [] },
+      { steps: [...job.steps, ...job.steps] },
+      { steps: [{ ...job.steps[0], conclusion: "skipped" }] },
+    ].map((change): [string, unknown, string] => [
+      jobsPath,
+      { total_count: 1, jobs: [{ ...job, ...change }] },
+      "assignment",
+    ]),
+    [jobsPath, { total_count: 2, jobs: [job] }, "assignment"],
+    [
+      runnersPath,
+      { total_count: 1, runners: [{ id: assigned.runnerId }] },
+      "deregistration",
+    ],
+  ];
+  for (const [path, value, check] of probes) {
+    const report = await github(
+      (target, response) => (target === path ? value : response),
+      assigned,
+    ).verify();
+    expect(report.status).toBe("failed");
+    expect(report.checks.at(-1)).toMatchObject({ check, status: "failed" });
+  }
+  const denied = await github(
+    (target, response) =>
+      target === runnersPath
+        ? new Response("private", { status: 403 })
+        : response,
+    assigned,
+  ).verify();
+  expect(denied.status).toBe("unavailable");
+  expect(JSON.stringify(denied)).not.toMatch(/fixture-read-token|"private"/);
+});
+
+it("requires complete, distinct IDs across the organization's runner pages", async () => {
+  const first = Array.from({ length: 100 }, (_, i) => ({ id: i + 1 }));
+  const inspect = (last: unknown) =>
+    runnerHasDeregistered(
+      async (path) =>
+        path.endsWith("page=1") ? { total_count: 101, runners: first } : last,
+      "example",
+      8001,
+    );
+  expect(await inspect({ total_count: 101, runners: [{ id: 102 }] })).toBe(
+    true,
+  );
+  for (const last of [
+    { total_count: 100, runners: [] },
+    { total_count: 101, runners: [] },
+    { total_count: 101, runners: [{ id: 1 }] },
+    { total_count: 101, runners: [{ id: 8001 }] },
+  ])
+    expect(await inspect(last)).toBe(false);
+});
+
+it("requires all assignment identifiers to be positive safe integers", () => {
+  for (const input of [
+    { runId: 1 },
+    { ...assigned, attempt: 0 },
+    { ...assigned, runnerId: Number.MAX_SAFE_INTEGER + 1 },
+  ])
+    expect(publicAssignment.safeParse(input).success).toBe(false);
 });
