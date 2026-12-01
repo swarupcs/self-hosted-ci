@@ -137,12 +137,18 @@ export function OwnerAlertInbox() {
   const repository = params.get("repository") ?? "";
   const status =
     states.find(([key]) => key === params.get("status"))?.[0] ?? "active";
+  const ageParam = params.get("minimumAge");
+  const minimumAge =
+    status !== "recovered" && (ageParam === "1h" || ageParam === "24h")
+      ? ageParam
+      : "";
   const requested = Number(params.get("page") ?? 0);
   const page =
     Number.isInteger(requested) && requested >= 0 && requested <= 10000
       ? requested
       : 0;
   const search = new URLSearchParams({ status, page: String(page) });
+  if (minimumAge) search.set("minimumAge", minimumAge);
   if (/^[1-9]\d{0,17}$/.test(repository)) search.set("repository", repository);
   const q = useQuery<Inbox>({
     queryKey: ["owner-alert-inbox", search.toString()],
@@ -179,7 +185,11 @@ export function OwnerAlertInbox() {
             aria-label="Filter by alert status"
             value={status}
             onChange={(e) =>
-              updateViewParams({ status: e.target.value, page: null })
+              updateViewParams({
+                status: e.target.value,
+                page: null,
+                ...(e.target.value === "recovered" ? { minimumAge: null } : {}),
+              })
             }
           >
             {states.map(([value, label]) => (
@@ -187,6 +197,24 @@ export function OwnerAlertInbox() {
                 {label}
               </option>
             ))}
+          </select>
+        </label>
+        <label>
+          Open for{" "}
+          <select
+            aria-label="Filter by open duration"
+            value={minimumAge}
+            disabled={status === "recovered"}
+            onChange={(e) =>
+              updateViewParams({
+                minimumAge: e.target.value || null,
+                page: null,
+              })
+            }
+          >
+            <option value="">Any duration</option>
+            <option value="1h">At least 1 hour</option>
+            <option value="24h">At least 24 hours</option>
           </select>
         </label>
       </div>

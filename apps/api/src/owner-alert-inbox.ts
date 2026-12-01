@@ -18,6 +18,7 @@ const filters = z.strictObject({
   status: z
     .enum(["all", "active", "unacknowledged", "acknowledged", "recovered"])
     .default("active"),
+  minimumAge: z.enum(["1h", "24h"]).optional(),
   page: z.coerce.number().int().min(0).max(10000).default(0),
 });
 const pageSize = 20;
@@ -54,6 +55,13 @@ export function ownerAlertInbox(
             (s.value->>'count')::int AS count,(s.value->>'open')::boolean AS open
           ${visibleGroup}
             AND r.id::text=ANY($1::text[]) AND ($2::text IS NULL OR r.id::text=$2)
+            AND ($8::int IS NULL OR (
+              (s.value->>'open')::boolean AND
+              CASE WHEN pg_input_is_valid(s.value#>>'{first,finished}','timestamptz')
+                THEN isfinite((s.value#>>'{first,finished}')::timestamptz)
+                 AND (s.value#>>'{first,finished}')::timestamptz<=now()-$8::int*interval '1 hour'
+                ELSE false END
+            ))
         ), visible AS (
           SELECT g.*,CASE WHEN a.key IS NOT NULL THEN jsonb_build_object('at',a.updated_at,'note',a.value->>'note') END AS acknowledgement
           FROM groups g LEFT JOIN scheduler_state a ON a.key=$6||g.id
@@ -96,6 +104,11 @@ export function ownerAlertInbox(
           query.page * pageSize,
           ackPrefix,
           deliveryLimit,
+          query.minimumAge === "1h"
+            ? 1
+            : query.minimumAge === "24h"
+              ? 24
+              : null,
         ],
       ),
     ]);
