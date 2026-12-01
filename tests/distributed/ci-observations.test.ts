@@ -5,7 +5,7 @@ import { junitCases } from "../../apps/api/src/ci-observations.js";
 import { hash } from "../../apps/api/src/crypto.js";
 import { runFailureAnalysis } from "../../apps/api/src/failure-ai.js";
 import { envSchema } from "../../apps/api/src/config.js";
-import type { GitHubSync } from "../../apps/api/src/github.js";
+import { GitHubSync } from "../../apps/api/src/github.js";
 import {
   optionalCheckRunClaim,
   workflowJobCheckRunId,
@@ -206,6 +206,99 @@ it.skipIf(!url)(
           )
         ).status,
       ).toBe(403);
+      const inventory = new GitHubSync(db, {} as GitHubSync["github"]);
+      const job = (id: number, check: number) => ({
+        id,
+        name: "Observation job " + id,
+        html_url:
+          "https://github.com/owner/test-observations/actions/runs/71/job/" +
+          id,
+        check_run_url:
+          "https://api.github.com/repos/owner/test-observations/check-runs/" +
+          check,
+        created_at: new Date().toISOString(),
+        started_at: new Date().toISOString(),
+        completed_at: null,
+        status: "in_progress" as const,
+        conclusion: null,
+        labels: ["self-hosted"],
+      });
+      await inventory.persistJob(13, 71, 1, job(901, 9101));
+      await inventory.persistJob(13, 71, 1, job(902, 9102));
+      await inventory.persistJob(13, 72, 1, job(903, 9103));
+      const scopedLog = {
+        kind: "log",
+        scope: "job",
+        text: "first job message",
+      };
+      const getLogs = (jobId: number, query = "attempt=1") =>
+        client
+          .get("/api/v1/jobs/" + jobId + "/observations?" + query)
+          .set("Cookie", "ci_session=observer-session");
+      await send("71", scopedLog).expect(403);
+      await send("71", scopedLog, { check_run_id: "9103" }).expect(409);
+      await send(
+        "71",
+        { ...scopedLog, job_id: "902" },
+        { check_run_id: "9101" },
+      ).expect(400);
+      await send("71", scopedLog, { check_run_id: "9101" }).expect(204);
+      await send(
+        "71",
+        { ...scopedLog, text: "duplicate" },
+        { check_run_id: "9101" },
+      ).expect(204);
+      await send(
+        "71",
+        { ...scopedLog, text: "second job message" },
+        { check_run_id: 9102 },
+      ).expect(204);
+      await send(
+        "71",
+        {
+          ...scopedLog,
+          text: "Authorization: Bearer scoped-secret",
+          key: "next",
+        },
+        { check_run_id: "9101" },
+      ).expect(204);
+      await client.get("/api/v1/jobs/901/observations?attempt=1").expect(401);
+      const firstJob = await getLogs(901)
+        .expect("Cache-Control", "no-store")
+        .expect(200);
+      expect(firstJob.body.logs).toHaveLength(2);
+      expect(firstJob.body.logs[0].text).toBe("first job message");
+      expect(JSON.stringify(firstJob.body)).not.toContain("scoped-secret");
+      const secondJob = await getLogs(902).expect(200);
+      expect(
+        secondJob.body.logs.map(({ text }: { text: string }) => text),
+      ).toEqual(["second job message"]);
+      expect(
+        (
+          await getLogs(901, "attempt=1&after=" + firstJob.body.cursor).expect(
+            200,
+          )
+        ).body.logs,
+      ).toEqual([]);
+      await getLogs(901, "attempt=2").expect(404);
+      await db.pool.query(
+        'UPDATE repositories SET metadata=\'{"visibility":"public"}\' WHERE id=13',
+      );
+      await getLogs(901).expect(404);
+      await db.pool.query("UPDATE repositories SET metadata='{}' WHERE id=13");
+      const refreshed = job(901, 9101);
+      await inventory.persistJob(13, 71, 2, {
+        ...refreshed,
+        check_run_url: undefined,
+      });
+      expect(
+        (
+          await db.pool.query(
+            "SELECT metadata ? 'check_run_id' AS scoped FROM jobs WHERE id=901",
+          )
+        ).rows[0].scoped,
+      ).toBe(false);
+      await getLogs(901).expect(404);
       expect(
         (
           await send(

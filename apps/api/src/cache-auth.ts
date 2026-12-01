@@ -15,7 +15,7 @@ const claims = z.object({
   iss: z.literal(issuer),
   aud: z.string(),
   run_id: repoId.optional(),
-  check_run_id: optionalCheckRunClaim,
+  check_run_id: optionalCheckRunClaim.optional(),
   run_attempt: z
     .string()
     .regex(/^[1-9]\d{0,3}$/)
