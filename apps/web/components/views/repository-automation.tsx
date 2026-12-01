@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useQuery } from "@tanstack/react-query";
 import { request } from "../../lib/api";
 import { Badge, Failure } from "../ui";
@@ -67,6 +68,9 @@ export function RepositoryOwnerAlerts({ id }: { id: string }) {
     <section className="panel">
       <h3>Owner alerts</h3>
       <p>Failure and recovery alerts are routed to {q.data.team}.</p>
+      <Link href={`/incidents?tab=owner-alerts&repository=${id}`}>
+        Open owner alert inbox
+      </Link>
       {q.data.incidents.length ? (
         <ul className="list">
           {q.data.incidents.map((item) => (

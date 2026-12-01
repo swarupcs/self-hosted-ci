@@ -253,6 +253,60 @@ export async function deliverOwnerAlerts(
 
 export function ownerAlertRoutes(db: DB, env: Environment): express.Router {
   const router = express.Router();
+  router.get("/owner-alerts/inbox", async (req, res) => {
+    const query = z
+      .strictObject({
+        repository: id.optional(),
+        status: z.enum(["all", "active", "recovered"]).default("active"),
+        page: z.coerce.number().int().min(0).max(10000).default(0),
+      })
+      .parse(req.query);
+    const destinations = routes(env);
+    const ids = Object.keys(destinations);
+    const [repositories, result] = await Promise.all([
+      db.pool.query<{ id: string; name: string }>(
+        `SELECT r.id::text,r.name FROM repositories r WHERE r.id::text=ANY($1::text[])
+          AND ${privateAdmission} ORDER BY r.name,r.id`,
+        [ids],
+      ),
+      db.pool.query<{
+        total: number;
+        items: (Incident & {
+          id: string;
+          repositoryId: string;
+          repository: string;
+        })[];
+      }>(
+        `
+        WITH visible AS (
+          SELECT s.key,s.updated_at,r.id::text AS "repositoryId",r.name AS repository,
+            concat_ws(':',r.id::text,s.value#>>'{first,id}',s.value#>>'{first,attempt}') AS id,
+            s.value->'first' AS first,s.value->'last' AS last,
+            (s.value->>'count')::int AS count,(s.value->>'open')::boolean AS open
+          FROM scheduler_state s JOIN repositories r ON r.id::text=s.value#>>'{first,repo}'
+          WHERE s.key LIKE 'ci-owner-alert:group:%' AND ${privateAdmission}
+            AND r.id::text=ANY($1::text[]) AND ($2::text IS NULL OR r.id::text=$2)
+            AND (s.value->>'count')::int>0
+            AND ($3='all' OR ($3='active')=(s.value->>'open')::boolean)
+        )
+        SELECT (SELECT count(*)::int FROM visible) AS total,
+          coalesce((SELECT jsonb_agg(to_jsonb(batch)-'key'-'updated_at' ORDER BY updated_at DESC,key DESC)
+            FROM (SELECT * FROM visible ORDER BY updated_at DESC,key DESC LIMIT 20 OFFSET $4) batch),'[]') AS items`,
+        [ids, query.repository ?? null, query.status, query.page * 20],
+      ),
+    ]);
+    const { total, items } = result.rows[0]!;
+    res.json({
+      total,
+      page: query.page,
+      pageSize: 20,
+      repositories: repositories.rows,
+      items: items.map((item) => ({
+        ...item,
+        team: destinations[item.repositoryId]?.team ?? "",
+      })),
+    });
+  });
   router.get("/repositories/:id/owner-alerts", async (req, res) => {
     const repo = id.parse(req.params.id);
     const route = routes(env)[repo];

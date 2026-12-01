@@ -77,6 +77,7 @@ import {
   timeAgo,
 } from "./ui";
 import { explainWait } from "./job-waiting";
+import { OwnerAlertInbox } from "./views/owner-alert-inbox";
 import { Incidents, IncidentTimeline } from "./views/github-insights";
 import { Overview } from "./views/overview";
 import { AddServer, ServerDetail } from "./views/servers";
@@ -1142,7 +1143,15 @@ function Content({ section, id }: { section: string; id?: string }) {
     case "analytics":
       return <Analytics />;
     case "incidents":
-      return <Incidents />;
+      return (
+        <Tabs
+          label="Incident reports"
+          tabs={[
+            ["Recent job failures", <Incidents />],
+            ["Owner alerts", <OwnerAlertInbox />],
+          ]}
+        />
+      );
     case "security":
       return <Security />;
     case "settings":
