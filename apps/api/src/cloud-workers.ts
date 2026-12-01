@@ -13,9 +13,11 @@ import {
 } from "@self-hosted-ci/shared";
 import type { Environment } from "./config.js";
 import { conflict, HttpError, notFound } from "./errors.js";
-import { audit } from "./queue.js";
+import { audit, enqueue } from "./queue.js";
+import { cipher } from "./crypto.js";
+import { revokeWorkerAccess } from "./worker-access.js";
 import { recentAuth } from "./routes/auth.js";
-import { readSettings } from "./scheduler.js";
+import { readSettings, workerHealth } from "./scheduler.js";
 import {
   loadAutoscaleJobs,
   parseAutoscaling,
@@ -66,12 +68,20 @@ const operation = identity.extend({
     "submitted",
     "booting",
     "ready",
+    "retirement-draining",
     "retiring",
     "retired",
     "cancelled",
   ]),
   instanceId: providerId.optional(),
   issue: z.string().optional(),
+  retirement: z
+    .object({
+      generation: z.number().int().positive(),
+      commandId: z.uuid(),
+      deadline: z.iso.datetime(),
+    })
+    .optional(),
   demand: z
     .object({
       jobId: z.string().regex(/^[1-9][0-9]{0,18}$/),
@@ -201,6 +211,15 @@ async function server(c: PoolClient, id: string) {
   return (
     await c.query(
       `SELECT s.id,s.name,s.priority,s.configuration,s.state,s.mode,s.credential_hash,s.heartbeat_at,
+       s.generation,s.credential_expires_at,s.capabilities,s.agent_state,
+       (SELECT id FROM agent_commands WHERE server_id=s.id AND generation=s.generation
+         AND type IN ('DRAIN','RESUME','PAUSE_SCHEDULING') ORDER BY sequence DESC LIMIT 1) AS scheduling_command,
+       (SELECT max(updated_at) FROM runner_instances WHERE server_id=s.id) AS last_work,
+       EXISTS(SELECT 1 FROM runner_instances WHERE server_id=s.id AND state='destroyed' AND actual_job_id IS NOT NULL) AS served_job,
+       EXISTS(SELECT 1 FROM agent_commands WHERE server_id=s.id AND state IN ('pending','delivered') AND expires_at>now()
+         AND type IN ('PROVISION_RUNNER','PREPARE_UPGRADE','UPDATE_CONFIGURATION')) AS unattended_command,
+       EXISTS(SELECT 1 FROM scheduler_state WHERE key='worker-release-rollout' AND value->>'status' IN ('pending','running','paused')
+         AND value->'workers' ? s.id::text) AS upgrading,
        EXISTS(SELECT 1 FROM job_reservations WHERE server_id=s.id) AS reserved,
        EXISTS(SELECT 1 FROM runner_instances WHERE server_id=s.id AND state NOT IN ('destroyed','failed')) AS runners,
        EXISTS(SELECT 1 FROM server_credentials WHERE server_id=s.id) AS credentials,
@@ -542,6 +561,7 @@ function summary(op: Operation | undefined) {
     hourlyLimit: op.hourlyLimit,
     issue: op.issue,
     triggeredByQueue: !!op.demand,
+    automaticRetirement: !!op.retirement,
   };
 }
 
@@ -637,9 +657,15 @@ export function cloudWorkerRoutes(db: DB, env: Environment): express.Router {
           else if (
             input.action === "retire" &&
             op.instanceId &&
-            ["ready", "booting"].includes(op.state)
+            (["ready", "booting"].includes(op.state) ||
+              (op.state === "retiring" && !!op.retirement))
           )
-            op = { ...op, state: "retiring", issue: undefined };
+            op = {
+              ...op,
+              state: "retiring",
+              retirement: undefined,
+              issue: undefined,
+            };
           else
             throw conflict(
               "The current cloud operation cannot be changed this way",
@@ -702,6 +728,220 @@ async function launchChecks(
     return "The reviewed Linode firewall must be enabled with a default DROP inbound policy";
 }
 
+function reviewedRetirement(
+  env: Environment,
+  op: Operation,
+  id: string,
+  routingLabel: string | undefined,
+  templateHash: string,
+) {
+  const review = cloudDemandConfig(env);
+  return (
+    !!env.CI_LINODE_RETIRE_IDLE_MINUTES &&
+    !!op.instanceId &&
+    !!op.demand &&
+    !!review &&
+    id === review.workerId &&
+    op.demand.reviewHash === hashDemand(review) &&
+    routingLabel === op.demand.routingLabel &&
+    templateHash === op.templateHash &&
+    parseAutoscaling(env.CI_AUTOSCALE)?.apply === true &&
+    !cloudPowerSettings(env)?.instances[id]
+  );
+}
+
+async function freshGitHubInventory(c: PoolClient) {
+  return !!(
+    await c.query(
+      "SELECT 1 FROM github_sync_state WHERE key='health' AND value->>'ok'='true' AND updated_at>=now()-interval '2 minutes'",
+    )
+  ).rowCount;
+}
+
+async function hasWaitingWork(c: PoolClient, routingLabel: string) {
+  return !!(
+    await c.query(
+      `SELECT 1 FROM jobs j JOIN workflow_runs w ON w.id=j.run_id
+     WHERE j.status='queued' AND j.attempt=w.attempt
+     AND j.labels ? 'self-hosted' AND j.labels ? $1 LIMIT 1`,
+      [routingLabel],
+    )
+  ).rowCount;
+}
+
+async function reconcileIdleRetirement(
+  c: PoolClient,
+  env: Environment,
+  configured: NonNullable<ReturnType<typeof setup>>,
+  api: Provider,
+  routingLabel: string | undefined,
+) {
+  // Look up tracked drains even when the policy was disabled, so the local gate can be restored.
+  const reviewedId =
+    env.CI_LINODE_RETIRE_IDLE_MINUTES && routingLabel
+      ? cloudDemandConfig(env)?.workerId
+      : undefined;
+  const row = (
+    await c.query<{ key: string; value: unknown; updated_at: Date }>(
+      `SELECT key,value,updated_at FROM scheduler_state
+     WHERE key LIKE $1 AND (value->>'state'='retirement-draining'
+       OR (key=$2 AND value->>'state'='ready' AND value ? 'demand'))
+     ORDER BY (value->>'state'='retirement-draining') DESC,updated_at LIMIT 1`,
+      [prefix + "%", reviewedId ? prefix + reviewedId : null],
+    )
+  ).rows[0];
+  if (!row) return;
+  const id = row.key.slice(prefix.length);
+  const op = operation.parse(row.value);
+  const settings = readSettings(
+    (
+      await c.query(
+        "SELECT value FROM system_settings WHERE key='scheduler' FOR UPDATE",
+      )
+    ).rows[0]?.value,
+  );
+  const worker = await server(c, id);
+  const now = Date.now();
+  const permitted =
+    reviewedRetirement(env, op, id, routingLabel, configured.hash) &&
+    op.account === configured.plan.account &&
+    !settings.paused &&
+    settings.mode === "automatic";
+  const ownsDrain =
+    !!op.retirement &&
+    worker?.state === "draining" &&
+    worker.generation === op.retirement.generation &&
+    worker.scheduling_command === op.retirement.commandId;
+  const clear =
+    !!worker &&
+    worker.mode === "dedicated" &&
+    worker.served_job &&
+    !!worker.credential_hash &&
+    worker.id !== settings.activeServerId &&
+    worker.id !== settings.failover.fallbackServerId &&
+    !worker.reserved &&
+    !worker.runners &&
+    !worker.switching &&
+    !worker.upgrading &&
+    !worker.unattended_command;
+  const idle =
+    permitted &&
+    clear &&
+    !!routingLabel &&
+    (await freshGitHubInventory(c)) &&
+    !(await hasWaitingWork(c, routingLabel));
+  const healthy =
+    worker &&
+    !workerHealth(worker, env.AGENT_OFFLINE_THRESHOLD_SECONDS).issues.length;
+  const crypt = cipher(env.COMMAND_ENCRYPTION_KEY);
+
+  if (op.state === "ready") {
+    if (
+      !idle ||
+      !healthy ||
+      worker.state !== "standby" ||
+      worker.agent_state?.scheduling !== "enabled" ||
+      worker.agent_state?.reportedRunnerCount !== 0 ||
+      now -
+        Math.max(row.updated_at.getTime(), worker.last_work?.getTime() ?? 0) <
+        env.CI_LINODE_RETIRE_IDLE_MINUTES! * 60_000
+    )
+      return;
+    await c.query("UPDATE servers SET state='draining' WHERE id=$1", [id]);
+    const commandId = await enqueue(c, crypt, id, worker.generation, {
+      type: "DRAIN",
+    });
+    await save(c, id, {
+      ...op,
+      state: "retirement-draining",
+      issue: undefined,
+      retirement: {
+        commandId,
+        generation: worker.generation,
+        deadline: new Date(now + 300_000).toISOString(),
+      },
+    });
+    await audit(c, "scheduler", "cloud.worker.retirement-draining", id);
+    return;
+  }
+  const retirement = op.retirement;
+  const cancel = async (issue: string) => {
+    if (ownsDrain && !worker.switching) {
+      // Expire an undelivered drain and order RESUME after any drain already delivered.
+      await c.query(
+        "UPDATE agent_commands SET state='expired',payload='' WHERE id=$1 AND state IN ('pending','delivered')",
+        [retirement?.commandId],
+      );
+      await c.query("UPDATE servers SET state='standby' WHERE id=$1", [id]);
+      await enqueue(c, crypt, id, worker.generation, { type: "RESUME" });
+    }
+    await save(c, id, { ...op, state: "ready", retirement: undefined, issue });
+    await audit(c, "scheduler", "cloud.worker.retirement-held", id, {
+      reason: issue,
+    });
+  };
+  if (
+    !idle ||
+    !ownsDrain ||
+    !retirement ||
+    now >= Date.parse(retirement.deadline)
+  ) {
+    await cancel(
+      "Automatic retirement was held because the worker, queue or policy changed, or the drain expired",
+    );
+    return;
+  }
+  const command = (
+    await c.query<{ state: string; created_at: Date }>(
+      "SELECT state,created_at FROM agent_commands WHERE id=$1 AND server_id=$2 AND generation=$3",
+      [retirement.commandId, id, retirement.generation],
+    )
+  ).rows[0];
+  if (command?.state === "failed" || command?.state === "expired") {
+    await cancel("The worker did not acknowledge the retirement drain");
+    return;
+  }
+  if (
+    !healthy ||
+    command?.state !== "completed" ||
+    worker.agent_state?.scheduling !== "draining" ||
+    worker.agent_state?.reportedRunnerCount !== 0 ||
+    worker.heartbeat_at < command.created_at
+  )
+    return;
+  const account = providerAccount.safeParse(
+    await data(await api("/account")),
+  ).data;
+  const linode =
+    account?.euuid === op.account &&
+    owned(await data(await api("/linode/instances/" + op.instanceId)), op);
+  if (!linode || linode.status !== "running") {
+    await cancel(
+      "The provider did not confirm a running, controller-owned instance",
+    );
+    return;
+  }
+  if (
+    !(await freshGitHubInventory(c)) ||
+    (await hasWaitingWork(c, routingLabel!))
+  ) {
+    await cancel(
+      "Queue state changed or GitHub inventory expired before retirement was committed",
+    );
+    return;
+  }
+  await c.query(
+    "UPDATE servers SET state='decommissioned',generation=generation+1,credential_hash=NULL,credential_expires_at=NULL,rotation_requested=false WHERE id=$1",
+    [id],
+  );
+  await revokeWorkerAccess(c, id);
+  await save(c, id, { ...op, state: "retiring", issue: undefined });
+  await audit(c, "scheduler", "cloud.worker.retirement-fenced", id, {
+    instanceId: op.instanceId,
+  });
+  return true;
+}
+
 export async function reconcileCloudWorkers(
   db: DB,
   env: Environment,
@@ -713,6 +953,9 @@ export async function reconcileCloudWorkers(
   const api = client(configured.token, transport);
   const create = await transaction(db, async (c) => {
     if (!(await tryLockCloudWorkers(c))) return;
+    // The credential fence must commit before a provider-side shutdown or deletion.
+    if (await reconcileIdleRetirement(c, env, configured, api, routingLabel))
+      return;
     const row = (
       await c.query(
         `SELECT key,value FROM scheduler_state WHERE key LIKE $1 AND value->>'state' IN
@@ -840,6 +1083,27 @@ export async function reconcileCloudWorkers(
         });
       }
     } else if (op.state === "retiring") {
+      if (op.retirement) {
+        const settings = readSettings(
+          (
+            await c.query(
+              "SELECT value FROM system_settings WHERE key='scheduler' FOR UPDATE",
+            )
+          ).rows[0]?.value,
+        );
+        if (
+          !reviewedRetirement(env, op, id, routingLabel, configured.hash) ||
+          settings.paused ||
+          settings.mode !== "automatic" ||
+          !(await freshGitHubInventory(c))
+        ) {
+          await update({
+            issue:
+              "Automatic provider retirement is paused. Restore the reviewed policy or explicitly retire this decommissioned VM.",
+          });
+          return;
+        }
+      }
       if (!(await safeToRetire(c, id))) {
         await update({
           issue:

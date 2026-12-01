@@ -23,6 +23,7 @@ import {
   planSeed,
 } from "../profile-seed.js";
 import { autoscaleWorkerKey } from "../cloud-power.js";
+import { revokeWorkerAccess } from "../worker-access.js";
 import { workerEnrollmentCommand } from "../worker-enrollment.js";
 import {
   resolveCatalogUpgrade,
@@ -682,19 +683,8 @@ export function servers(
             await c.query("DELETE FROM scheduler_state WHERE key=$1", [
               "ci-autoscale-worker:" + id,
             ]);
-          if (["revoked", "decommissioned"].includes(t.to)) {
-            await c.query("DELETE FROM server_credentials WHERE server_id=$1", [
-              id,
-            ]);
-            await c.query(
-              "UPDATE server_enrollment_tokens SET used_at=coalesce(used_at,now()) WHERE server_id=$1",
-              [id],
-            );
-            await c.query(
-              "UPDATE agent_commands SET state='expired',payload='' WHERE server_id=$1 AND state IN ('pending','delivered')",
-              [id],
-            );
-          }
+          if (["revoked", "decommissioned"].includes(t.to))
+            await revokeWorkerAccess(c, id);
           if (t.command)
             await enqueue(c, crypt, id, s.generation, {
               type: t.command,

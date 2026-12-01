@@ -100,8 +100,8 @@ confirm the name. The controller checks decommissioning, credentials,
 switches, runner cleanup, reservations and instance ownership again. It
 requests shutdown and deletes the VM and its disks only after the provider
 reports it offline. Existing Linodes from the power-control configuration
-are outside this lifecycle. Enrollment, direct creation, and retirement require administrator approval. Verify this flow in a disposable provider
-account before enabling it for production use.
+are outside this lifecycle. Enrollment and direct lifecycle actions require administrator approval.
+Verify this flow in a disposable provider account before production use.
 
 ## Provision a Linode from queue demand
 
@@ -145,5 +145,32 @@ cancelled lifecycle record cannot be automatically rearmed. Review a new
 dedicated entry before authorizing another automatic creation.
 
 When the VM is ready, complete the normal one-time bootstrap enrollment
-and check worker readiness. Unattended delivery of enrollment credentials
-and retirement without administrator approval remain open.
+and check worker readiness.
+
+## Retire an idle queue-created Linode automatically
+
+Set `CI_LINODE_RETIRE_IDLE_MINUTES` to an idle period from 30 to 10,080
+minutes to authorize deletion of the reviewed, queue-created VM and its
+disks. Leave it unset to use administrator-approved retirement. This
+policy requires `CI_LINODE_DEMAND` to remain configured for the exact
+worker and template and `CI_AUTOSCALE.apply=true`. Use it with disposable
+workers whose disks hold only replaceable CI data.
+
+The controller starts a drain only after the worker has served at least
+one managed job, stayed idle for the configured period, and reported an
+empty runner inventory. It requires automatic scheduling, fresh GitHub
+inventory, an empty self-hosted queue for this installation, and no active
+or fallback placement, switch, reservations, runners, or outstanding
+provisioning and upgrade work on the worker. The controller then waits
+for acknowledgement of its own drain command and a fresh heartbeat with
+the local scheduling gate drained and no reported runners.
+
+New queue work or a policy change before fencing cancels the automatic
+drain. **Resume scheduling** also releases the application-owned drain.
+Once fencing commits, the server is decommissioned and its credentials
+are revoked. The controller rechecks provider ownership, shuts down the
+VM, and deletes it after the provider reports it offline. If the policy or
+scheduling is paused after fencing, the server stays decommissioned and
+provider retirement waits. An administrator can restore the policy or
+confirm **Retire Linode worker** to complete the operation. A slot remains
+reserved when provider deletion cannot be confirmed.

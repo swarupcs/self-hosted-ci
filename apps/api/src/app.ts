@@ -479,10 +479,12 @@ export function createApp(
     const ack = await transaction(db, async (c) => {
       const previous = (
         await c.query(
-          "SELECT capabilities,heartbeat_at,agent_state FROM servers WHERE id=$1 FOR UPDATE",
-          [s.id],
+          `SELECT capabilities,heartbeat_at,agent_state FROM servers
+           WHERE id=$1 AND generation=$2 AND state NOT IN ('revoked','decommissioned') FOR UPDATE`,
+          [s.id, s.generation],
         )
       ).rows[0];
+      if (!previous) throw new HttpError(401, "Worker authorization changed");
       const now = Date.now();
       const existing = hostResourcesSchema.safeParse(
         previous?.agent_state?.hostResources,
@@ -513,6 +515,7 @@ export function createApp(
           data.workerProfiles
             ? JSON.stringify({
                 ...data.agent,
+                reportedRunnerCount: data.runners.length,
                 hostResources,
                 workerProfiles: data.workerProfiles,
                 runtimeStorage: data.runtimeStorage && {
@@ -887,10 +890,12 @@ export function createApp(
     await transaction(db, async (c) => {
       const s = (
         await c.query(
-          "SELECT credential_hash FROM servers WHERE id=$1 FOR UPDATE",
-          [res.locals.server.id],
+          `SELECT credential_hash FROM servers WHERE id=$1 AND generation=$2
+           AND credential_hash IS NOT NULL AND state NOT IN ('revoked','decommissioned') FOR UPDATE`,
+          [res.locals.server.id, res.locals.server.generation],
         )
       ).rows[0];
+      if (!s) throw new HttpError(401, "Worker authorization changed");
       await c.query(
         "INSERT INTO server_credentials VALUES($1,$2,now()+interval '5 minutes') ON CONFLICT(token_hash) DO NOTHING",
         [s.credential_hash, res.locals.server.id],

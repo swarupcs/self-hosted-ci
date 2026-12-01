@@ -1766,6 +1766,7 @@ function CloudWorker({
     instanceId?: number;
     issue?: string;
     triggeredByQueue?: boolean;
+    automaticRetirement?: boolean;
   };
   const q = useQuery({
     queryKey: ["cloud-worker", server.id],
@@ -1800,6 +1801,7 @@ function CloudWorker({
       <KeyValues
         entries={[
           ["Status", op?.state],
+          ["Retirement", op?.automaticRetirement ? "Automatic" : null],
           [
             "Requested by",
             op
@@ -1845,7 +1847,9 @@ function CloudWorker({
         )}
         {controls.enabled &&
           server.state === "decommissioned" &&
-          (op?.state === "ready" || op?.state === "booting") && (
+          (op?.state === "ready" ||
+            op?.state === "booting" ||
+            (op?.state === "retiring" && op.automaticRetirement)) && (
             <Confirm
               danger
               label="Retire Linode worker"

@@ -281,6 +281,7 @@ it.skipIf(!url)(
       expect(writes).toHaveLength(4);
 
       const automatic = randomUUID();
+      const reviewedProfile = randomUUID();
       const image = "ghcr.io/example/node@sha256:" + "b".repeat(64);
       await db.pool.query(
         `INSERT INTO servers(id,name,mode,configuration)
@@ -298,7 +299,7 @@ it.skipIf(!url)(
       await db.pool.query(
         `INSERT INTO runner_profiles(id,name,architecture,image,cpu,memory_mb,disk_gb,timeout_minutes,approved)
          VALUES($1,'node','amd64',$2,1,2048,4,15,true)`,
-        [randomUUID(), image],
+        [reviewedProfile, image],
       );
       await db.pool.query(
         `INSERT INTO repositories(id,name,eligible,metadata,policy)
@@ -402,6 +403,142 @@ it.skipIf(!url)(
         triggeredByQueue: true,
       });
       expect(writes).toHaveLength(5);
+
+      const expireIdle = () =>
+        db.pool.query(
+          "UPDATE scheduler_state SET updated_at=now()-interval '35 minutes' WHERE key=$1",
+          ["ci-managed-worker:" + automatic],
+        );
+      const autoSettings = {
+        ...scaled(true),
+        CI_LINODE_RETIRE_IDLE_MINUTES: 30,
+      };
+      const retireIdle = () =>
+        reconcileCloudWorkers(db, autoSettings, transport, "personal-ci");
+      await retireIdle();
+      await retireIdle();
+      expect((await operation()).body.operation.state).toBe("ready");
+      const token = "automatic-worker-test-token-".repeat(2);
+      await db.pool.query(
+        "INSERT INTO server_enrollment_tokens(token_hash,server_id,expires_at) VALUES($1,$2,now()+interval '1 hour')",
+        [hash(token), automatic],
+      );
+      const enrolled = await runner
+        .post("/api/v1/agent/enroll")
+        .send({ token })
+        .expect(200);
+      const credential = "Bearer " + enrolled.body.credential;
+      const runnerName = "personal-ci-4102-node-amd64-000000000000";
+      const heartbeat = (
+        scheduling: string,
+        commandId?: string,
+        reportRunner = false,
+      ) =>
+        runner
+          .post("/api/v1/agent/heartbeat")
+          .set("Authorization", credential)
+          .send({
+            version: 1,
+            agent: { scheduling },
+            capabilities: {
+              architecture: "amd64",
+              cpu: 2,
+              memoryMb: 8192,
+              availableMemoryMb: 7500,
+              diskGb: 60,
+              cpuPercent: 2,
+              memoryPercent: 5,
+              pressure: false,
+              linux: true,
+              cgroupV2: true,
+              verified: true,
+              images: [{ image, verified: true }],
+            },
+            runners: reportRunner ? [{ name: runnerName, running: true }] : [],
+            events: commandId
+              ? [{ id: randomUUID(), commandId, type: "command.completed" }]
+              : [],
+          });
+      await db.pool.query("UPDATE jobs SET status='completed' WHERE id=4102");
+      await expireIdle();
+      await heartbeat("enabled").expect(200);
+      await retireIdle();
+      expect((await operation()).body.operation.state).toBe("ready");
+      await db.pool.query(
+        `INSERT INTO runner_instances(name,server_id,repo_id,job_id,actual_job_id,profile_id,state,cpu,memory_mb,disk_gb,updated_at)
+         VALUES($1,$2,4100,4102,4102,$3,'destroyed',1,2048,4,now()-interval '35 minutes')`,
+        [runnerName, automatic, reviewedProfile],
+      );
+      const newDrain = async () => {
+        await retireIdle();
+        expect((await operation()).body.operation).toMatchObject({
+          state: "retirement-draining",
+          automaticRetirement: true,
+        });
+        const response = await runner
+          .get("/api/v1/agent/commands")
+          .set("Authorization", credential)
+          .expect(200);
+        const drain = response.body.find(
+          (item: { payload: { type: string } }) =>
+            item.payload.type === "DRAIN",
+        );
+        expect(drain?.id).toBeTruthy();
+        return drain.id as string;
+      };
+      await retireIdle();
+      expect((await operation()).body.operation.state).toBe("ready");
+      await db.pool.query(
+        `INSERT INTO github_sync_state(key,value) VALUES('health','{"ok":true}')`,
+      );
+      const firstDrain = await newDrain();
+      await heartbeat("draining", firstDrain, true).expect(200);
+      await retireIdle();
+      expect((await operation()).body.operation.state).toBe(
+        "retirement-draining",
+      );
+      await db.pool.query("UPDATE jobs SET status='queued' WHERE id=4102");
+      await retireIdle();
+      expect((await operation()).body.operation.state).toBe("ready");
+      const resuming = await runner
+        .get("/api/v1/agent/commands")
+        .set("Authorization", credential)
+        .expect(200);
+      expect(resuming.body).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ payload: { type: "RESUME" } }),
+        ]),
+      );
+      await heartbeat("enabled").expect(200);
+      await db.pool.query("UPDATE jobs SET status='completed' WHERE id=4102");
+      await expireIdle();
+      const drain = await newDrain();
+      await heartbeat("draining", drain).expect(200);
+      const beforeRetirement = writes.length;
+      await retireIdle();
+      expect(writes).toHaveLength(beforeRetirement);
+      expect((await operation()).body.operation.state).toBe("retiring");
+      const row = (
+        await db.pool.query(
+          "SELECT state,generation,credential_hash FROM servers WHERE id=$1",
+          [automatic],
+        )
+      ).rows[0];
+      expect(row).toEqual({
+        state: "decommissioned",
+        generation: 2,
+        credential_hash: null,
+      });
+      await heartbeat("draining").expect(401);
+      await setPause(true);
+      await retireIdle();
+      expect(writes).toHaveLength(beforeRetirement);
+      await setPause(false);
+      await retireIdle();
+      expect(writes.at(-1)).toBe("POST /linode/instances/123/shutdown");
+      await retireIdle();
+      expect(writes.at(-1)).toBe("DELETE /linode/instances/123");
+      expect((await operation()).body.operation.state).toBe("retired");
     } finally {
       await db.pool.end();
       await base.pool.query(`DROP SCHEMA IF EXISTS ${namespace} CASCADE`);
