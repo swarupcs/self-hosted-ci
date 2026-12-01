@@ -1,5 +1,8 @@
 import { expect, it } from "vitest";
-import { matchesRunnerGroup } from "../../apps/api/src/github-runner-group.js";
+import {
+  matchesRunnerGroup,
+  verifyRunnerGroup,
+} from "../../apps/api/src/github-runner-group.js";
 
 const expected = {
   organization: "example",
@@ -40,4 +43,175 @@ it("requires a dedicated GitHub group restricted to one exact workflow commit", 
       matchesRunnerGroup(expected, { ...group, ...mismatch }),
     ).toBeUndefined();
   }
+});
+
+const groupPath = "/orgs/example/actions/runner-groups/1002";
+const membersPath = groupPath + "/repositories?per_page=2";
+const repositoryPath = "/repos/example/project";
+const branchPath = repositoryPath + "/branches/main";
+const treesPath = repositoryPath + "/git/trees/";
+const githubTree = "b".repeat(40);
+const workflowsTree = "c".repeat(40);
+const contentsPath = treesPath + workflowsTree;
+const repository = {
+  id: 1001,
+  name: "project",
+  owner: { login: "example", type: "Organization" },
+  private: false,
+  visibility: "public",
+  fork: false,
+  archived: false,
+  disabled: false,
+  default_branch: "main",
+};
+const members = { total_count: 1, repositories: [repository] };
+const branch = {
+  name: "main",
+  protected: true,
+  commit: { sha: expected.commit },
+};
+
+function github(
+  change?: (path: string, response: unknown, count: number) => unknown,
+) {
+  const reads = new Map<string, number>();
+  const responses = new Map<string, unknown>([
+    [groupPath, group],
+    [membersPath, members],
+    [repositoryPath, repository],
+    [branchPath, branch],
+    [
+      treesPath + expected.commit,
+      {
+        truncated: false,
+        tree: [
+          { path: ".github", sha: githubTree, type: "tree", mode: "040000" },
+        ],
+      },
+    ],
+    [
+      treesPath + githubTree,
+      {
+        truncated: false,
+        tree: [
+          {
+            path: "workflows",
+            sha: workflowsTree,
+            type: "tree",
+            mode: "040000",
+          },
+        ],
+      },
+    ],
+    [
+      contentsPath,
+      {
+        truncated: false,
+        tree: [{ path: "ci.yml", size: 100, type: "blob", mode: "100644" }],
+      },
+    ],
+  ]);
+  const token = "fixture-read-token";
+  const transport: typeof fetch = async (input, init) => {
+    const url = new URL(String(input));
+    expect(url.origin).toBe("https://api.github.com");
+    expect(init?.method).toBe("GET");
+    expect(init?.redirect).toBe("error");
+    expect(new Headers(init?.headers).get("Authorization")).toBe(
+      "Bearer " + token,
+    );
+    const path = url.pathname + url.search;
+    const count = (reads.get(path) ?? 0) + 1;
+    reads.set(path, count);
+    expect(responses.has(path)).toBe(true);
+    const response = responses.get(path);
+    const result = change ? change(path, response, count) : response;
+    return result instanceof Response ? result : Response.json(result);
+  };
+  return { verify: () => verifyRunnerGroup(expected, token, transport), reads };
+}
+
+it("verifies exact membership and protected revision, and rechecks mutable settings", async () => {
+  const fixture = github();
+  const report = await fixture.verify();
+  expect(report.status).toBe("verified");
+  expect(report.checks.map(({ check }) => check)).toEqual([
+    "group",
+    "membership",
+    "repository",
+    "revision",
+    "workflow",
+    "group",
+    "membership",
+    "repository",
+    "revision",
+  ]);
+  expect(fixture.reads.get(branchPath)).toBe(2);
+  expect(JSON.stringify(report)).not.toContain("fixture-read-token");
+});
+
+it("fails closed for an incomplete list, wrong identity, bad workflow or policy drift", async () => {
+  for (const [path, value] of [
+    [membersPath, { ...members, total_count: 2 }],
+    [membersPath, { ...members, repositories: [{ ...repository, id: 999 }] }],
+    [
+      repositoryPath,
+      { ...repository, owner: { login: "example", type: "User" } },
+    ],
+    [branchPath, { ...branch, protected: false }],
+    [
+      contentsPath,
+      {
+        truncated: false,
+        tree: [{ path: "ci.yml", type: "blob", mode: "120000", size: 100 }],
+      },
+    ],
+    [
+      contentsPath,
+      {
+        truncated: true,
+        tree: [{ path: "ci.yml", type: "blob", mode: "100644", size: 100 }],
+      },
+    ],
+  ] as const) {
+    const report = await github((target, response) =>
+      target === path ? value : response,
+    ).verify();
+    expect(report.status).toBe("failed");
+  }
+  const drift = await github((path, response, count) =>
+    path === groupPath && count === 2
+      ? { ...group, restricted_to_workflows: false }
+      : response,
+  ).verify();
+  expect(drift.status).toBe("failed");
+  expect(drift.checks.at(-1)).toMatchObject({
+    check: "group",
+    status: "failed",
+  });
+  const branchDrift = await github((path, response, count) =>
+    path === repositoryPath && count === 2
+      ? { ...repository, default_branch: "staging" }
+      : response,
+  ).verify();
+  expect(branchDrift.checks.at(-1)).toMatchObject({
+    check: "revision",
+    status: "failed",
+  });
+});
+
+it("returns a safe unavailable result when access fails", async () => {
+  const report = await github((path, response) =>
+    path === membersPath
+      ? new Response("sensitive response", { status: 403 })
+      : response,
+  ).verify();
+  expect(report.status).toBe("unavailable");
+  expect(report.checks.at(-1)).toMatchObject({
+    check: "membership",
+    status: "unavailable",
+  });
+  expect(JSON.stringify(report)).not.toMatch(
+    /sensitive response|fixture-read-token/,
+  );
 });
