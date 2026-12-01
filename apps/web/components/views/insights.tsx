@@ -1,4 +1,5 @@
 "use client";
+import { CiHealth } from "./ci-health";
 import { queueDuration, queueStages } from "./actions";
 import Link from "next/link";
 import dynamic from "next/dynamic";
@@ -30,6 +31,18 @@ const ranges: [string, number][] = [
   ["Last 30 days", 720],
 ];
 export function Analytics() {
+  return (
+    <Tabs
+      label="Analytics reports"
+      keepMounted
+      tabs={[
+        ["Performance", <AnalyticsPerformance />],
+        ["CI health", <CiHealth />],
+      ]}
+    />
+  );
+}
+function AnalyticsPerformance() {
   const [hours, setHours] = useState(168),
     [custom, setCustom] = useState<{ from: string; to: string } | null>(null);
   const query = custom

@@ -1,3 +1,4 @@
+import { ciHealthRoutes } from "./ci-health.js";
 import { savedRunRoutes } from "./saved-runs.js";
 import { runComparisonRoutes } from "./run-comparison.js";
 import { readinessRoutes } from "./ci-readiness.js";
@@ -1285,6 +1286,7 @@ export function createApp(
   });
   admin.use(actions(db, sync));
   admin.use(insights(db, env));
+  admin.use(ciHealthRoutes(db));
   admin.use(readinessRoutes(db, env, sync));
   admin.use(serviceTargetRoutes(db));
   admin.use(cacheAdministration(db, buildCache, recentAuth(env)));
