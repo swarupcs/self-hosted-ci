@@ -7,6 +7,7 @@ import { migrate } from "../../packages/database/src/migrations.js";
 import type { Server } from "node:http";
 import { database } from "../../packages/database/src/index.js";
 import { createApp } from "../../apps/api/src/app.js";
+import { csrfToken } from "../../apps/api/src/auth.js";
 import { passwordHash, cipher, hash } from "../../apps/api/src/crypto.js";
 import { Scheduler } from "../../apps/api/src/scheduler.js";
 import type { GitHub } from "../../src/github/github.client.js";
@@ -1087,12 +1088,21 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
         },
       ],
     );
+    const token = randomUUID();
+    await db.pool.query(
+      `INSERT INTO sessions(user_id,token_hash,csrf_hash,expires_at)
+       SELECT id,$1,$2,now()+interval '1 hour' FROM users WHERE email='browser@example.com'`,
+      [hash(token), hash(csrfToken(token, "ab".repeat(32)))],
+    );
+    await page.context().addCookies([
+      {
+        name: "ci_session",
+        value: token,
+        httpOnly: true,
+        url: "http://localhost:4015",
+      },
+    ]);
     await page.goto("/incidents?tab=owner-alerts");
-    await page.getByLabel("Email", { exact: true }).fill("browser@example.com");
-    await page
-      .getByLabel("Password", { exact: true })
-      .fill("browser-test-password-only");
-    await page.getByRole("button", { name: "Sign in", exact: true }).click();
     await expect(
       page.getByRole("heading", { name: "Owner alert inbox" }),
     ).toBeVisible();
@@ -1118,6 +1128,7 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
       .getByLabel("Handoff note")
       .fill("Looking into the runtime failure.");
     await editor.getByRole("button", { name: "Acknowledge alert" }).click();
+    await expect(editor).toBeHidden();
     await page
       .getByLabel("Status", { exact: true })
       .selectOption("acknowledged");
