@@ -6,7 +6,7 @@ import {
 
 const usage = `Usage: pnpm verify:runner-group --organization ORG --repository REPO
   --repository-id ID --group-id ID --workflow .github/workflows/WORKFLOW.yml
-  --commit SHA
+  --commit SHA [--run-id ID --attempt N --runner-id ID]
 
 Set CI_RUNNER_GROUP_GITHUB_TOKEN in the protected environment.
 Output is JSON. Exit 0 means verified, 1 means settings did not match, and
@@ -25,6 +25,9 @@ async function main() {
       "group-id": { type: "string" },
       workflow: { type: "string" },
       commit: { type: "string" },
+      "run-id": { type: "string" },
+      attempt: { type: "string" },
+      "runner-id": { type: "string" },
       help: { type: "boolean" },
     },
   });
@@ -39,6 +42,15 @@ async function main() {
     groupId: githubId(values["group-id"]),
     workflow: values.workflow,
     commit: values.commit,
+    assignment: [values["run-id"], values.attempt, values["runner-id"]].some(
+      (v) => v !== undefined,
+    )
+      ? {
+          runId: githubId(values["run-id"]),
+          attempt: githubId(values.attempt),
+          runnerId: githubId(values["runner-id"]),
+        }
+      : undefined,
   });
   const token = process.env.CI_RUNNER_GROUP_GITHUB_TOKEN;
   if (!input.success || !token || !/^[\x21-\x7e]{1,512}$/.test(token)) {

@@ -1,5 +1,14 @@
 import { z } from "zod";
 
+import {
+  assignedPublicSmoke,
+  matchesPublicRun,
+  publicAssignment,
+  publicSmokeBlob,
+  publicStagingGroup,
+  runnerHasDeregistered,
+} from "./github-public-assignment.js";
+
 const id = z.number().int().positive();
 const slug = z
   .string()
@@ -18,6 +27,7 @@ export const expectedRunnerGroup = z.strictObject({
   groupId: id,
   workflow,
   commit,
+  assignment: publicAssignment.optional(),
 });
 export type ExpectedRunnerGroup = z.infer<typeof expectedRunnerGroup>;
 
@@ -91,7 +101,15 @@ export function matchesRunnerGroup(
 
 type Readout = {
   status: "verified" | "failed" | "unavailable";
-  check: "group" | "repository" | "membership" | "revision" | "workflow";
+  check:
+    | "group"
+    | "repository"
+    | "membership"
+    | "revision"
+    | "workflow"
+    | "attempt"
+    | "assignment"
+    | "deregistration";
   reason?: string;
 };
 
@@ -103,6 +121,8 @@ export async function verifyRunnerGroup(
 ) {
   expected = expectedRunnerGroup.parse(expected);
   const readouts: Readout[] = [];
+  const assignment = expected.assignment;
+  let assignedJobId: number | undefined;
   const organization = encodeURIComponent(expected.organization);
   const repo = encodeURIComponent(expected.repository);
   const groupPath = `/orgs/${organization}/actions/runner-groups/${expected.groupId}`;
@@ -155,7 +175,12 @@ export async function verifyRunnerGroup(
   const group = () =>
     check(
       "group",
-      async () => matchesRunnerGroup(expected, await get(groupPath)),
+      async () => {
+        const matched = matchesRunnerGroup(expected, await get(groupPath));
+        return assignment && matched?.name !== publicStagingGroup
+          ? undefined
+          : matched;
+      },
       "Use a dedicated, non-inherited group with selected repositories, public access, and only the exact workflow SHA.",
     );
   const repository = () =>
@@ -202,6 +227,7 @@ export async function verifyRunnerGroup(
     return {
       status,
       ...expected,
+      ...(assignedJobId ? { assignedJobId } : {}),
       checks: readouts,
       checkedAt: new Date().toISOString(),
     };
@@ -229,24 +255,74 @@ export async function verifyRunnerGroup(
       ).data;
       if (!workflows) return;
       const file = await entry(workflows.sha, expected.workflow.split("/")[2]!);
-      return regularFile.safeParse(file).success ? true : undefined;
+      if (!regularFile.safeParse(file).success) return;
+      if (assignment && file?.sha !== (await publicSmokeBlob())) return;
+      return true;
     },
-    "Confirm the workflow is a regular file in the reviewed commit.",
+    assignment
+      ? "Copy the shipped public staging smoke workflow byte-for-byte into the reviewed revision."
+      : "Confirm the workflow is a regular file in the reviewed commit.",
   );
-  if (pinnedFile) {
-    // Re-read mutable policy after checking the immutable workflow revision.
-    if (!(await group()) || !(await members())) return report();
-    const current = await repository();
-    if (!current) return report();
-    if (current.default_branch !== actual.default_branch) {
-      readouts.push({
-        check: "revision",
-        status: "failed",
-        reason: "The default branch changed during verification.",
-      });
-    } else {
-      await revision(current.default_branch);
-    }
+  if (!pinnedFile) return report();
+  const attempt = (
+    request: string,
+    target: NonNullable<ExpectedRunnerGroup["assignment"]>,
+  ) =>
+    check(
+      "attempt",
+      async () =>
+        matchesPublicRun(
+          await get(request),
+          expected,
+          target,
+          actual.default_branch,
+        ) || undefined,
+      "Verify the successful manual run and attempt for the same repository, workflow, protected branch and reviewed commit.",
+    );
+  const runsPath = repoPath + "/actions/runs/";
+  if (assignment) {
+    const attemptPath =
+      runsPath + assignment.runId + "/attempts/" + assignment.attempt;
+    if (!(await attempt(attemptPath, assignment))) return report();
+    assignedJobId = await check(
+      "assignment",
+      async () =>
+        assignedPublicSmoke(
+          await get(attemptPath + "/jobs?per_page=2"),
+          expected,
+          assignment,
+          actual.default_branch,
+        ),
+      "Verify the single smoke job passed on the expected runner and group, including its isolation step.",
+    );
+    if (!assignedJobId) return report();
+    if (
+      !(await check(
+        "deregistration",
+        async () =>
+          (await runnerHasDeregistered(
+            get,
+            organization,
+            assignment.runnerId,
+          )) || undefined,
+        "Check that the disposable runner has deregistered and the organization runner inventory is complete and stable.",
+      ))
+    )
+      return report();
+  }
+
+  // Re-read mutable policy and the latest attempt before issuing the report.
+  if (!(await group()) || !(await members())) return report();
+  const current = await repository();
+  if (!current) return report();
+  if (current.default_branch !== actual.default_branch) {
+    readouts.push({
+      check: "revision",
+      status: "failed",
+      reason: "The default branch changed during verification.",
+    });
+  } else if ((await revision(current.default_branch)) && assignment) {
+    await attempt(runsPath + assignment.runId, assignment);
   }
   return report();
 }

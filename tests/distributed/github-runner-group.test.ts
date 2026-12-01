@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { expect, it } from "vitest";
 import { parse } from "yaml";
@@ -105,13 +106,73 @@ const branch = {
   commit: { sha: expected.commit },
 };
 
+const assigned = { runId: 9001, runnerId: 8001, attempt: 2 };
+const stagingGroup = "ci-public-boundary-staging";
+const runPath = repositoryPath + "/actions/runs/9001";
+const attemptPath = runPath + "/attempts/2";
+const jobsPath = attemptPath + "/jobs?per_page=2";
+const runnersPath = "/orgs/example/actions/runners?per_page=100&page=1";
+const smokeTemplate = readFileSync(
+  new URL(
+    "../../config/self-hosted-ci-public-boundary.example.yml",
+    import.meta.url,
+  ),
+);
+const smokeBlobId = createHash("sha1")
+  .update(
+    Buffer.concat([
+      Buffer.from(`blob ${smokeTemplate.length}\0`),
+      smokeTemplate,
+    ]),
+  )
+  .digest("hex");
+const run = {
+  id: assigned.runId,
+  run_attempt: assigned.attempt,
+  head_sha: expected.commit,
+  head_branch: "main",
+  path: expected.workflow,
+  status: "completed",
+  conclusion: "success",
+  event: "workflow_dispatch",
+  head_repository: repository,
+  repository,
+  pull_requests: [],
+};
+const job = {
+  id: 123,
+  name: "staging",
+  run_id: assigned.runId,
+  run_attempt: assigned.attempt,
+  status: "completed",
+  conclusion: "success",
+  head_sha: expected.commit,
+  head_branch: "main",
+  runner_id: assigned.runnerId,
+  runner_group_id: expected.groupId,
+  runner_group_name: stagingGroup,
+  labels: ["self-hosted", "Linux"],
+  steps: [
+    {
+      name: "Verify disposable runner identity and restrictions",
+      status: "completed",
+      conclusion: "success",
+    },
+  ],
+};
+
 function github(
   change?: (path: string, response: unknown, count: number) => unknown,
+  assignment?: typeof assigned,
 ) {
   const reads = new Map<string, number>();
   const responses = new Map<string, unknown>([
-    [groupPath, group],
+    [groupPath, assignment ? { ...group, name: stagingGroup } : group],
     [membersPath, members],
+    [runPath, run],
+    [attemptPath, run],
+    [jobsPath, { total_count: 1, jobs: [job] }],
+    [runnersPath, { total_count: 0, runners: [] }],
     [repositoryPath, repository],
     [branchPath, branch],
     [
@@ -141,7 +202,15 @@ function github(
       contentsPath,
       {
         truncated: false,
-        tree: [{ path: "ci.yml", size: 100, type: "blob", mode: "100644" }],
+        tree: [
+          {
+            path: "ci.yml",
+            size: 100,
+            type: "blob",
+            mode: "100644",
+            sha: smokeBlobId,
+          },
+        ],
       },
     ],
   ]);
@@ -162,7 +231,11 @@ function github(
     const result = change ? change(path, response, count) : response;
     return result instanceof Response ? result : Response.json(result);
   };
-  return { verify: () => verifyRunnerGroup(expected, token, transport), reads };
+  return {
+    verify: () =>
+      verifyRunnerGroup({ ...expected, assignment }, token, transport),
+    reads,
+  };
 }
 
 it("verifies exact membership and protected revision, and rechecks mutable settings", async () => {
@@ -248,4 +321,19 @@ it("returns a safe unavailable result when access fails", async () => {
   expect(JSON.stringify(report)).not.toMatch(
     /sensitive response|fixture-read-token/,
   );
+});
+
+it("verifies the exact public staging attempt, reviewed smoke, runner assignment and deregistration", async () => {
+  const fixture = github(undefined, assigned);
+  const report = await fixture.verify();
+  expect(report).toMatchObject({
+    status: "verified",
+    assignedJobId: job.id,
+    assignment: assigned,
+  });
+  expect(report.checks.map(({ check }) => check)).toContain("deregistration");
+  expect(report.checks.at(-1)).toMatchObject({
+    check: "attempt",
+    status: "verified",
+  });
 });
