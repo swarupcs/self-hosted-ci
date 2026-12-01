@@ -1,3 +1,4 @@
+import { jobLogPreviewRoutes } from "./job-log-preview.js";
 import { ciHealthRoutes } from "./ci-health.js";
 import { savedRunRoutes } from "./saved-runs.js";
 import { runComparisonRoutes } from "./run-comparison.js";
@@ -1314,6 +1315,7 @@ export function createApp(
   admin.use(serviceTargetRoutes(db));
   admin.use(cacheAdministration(db, buildCache, recentAuth(env)));
   admin.use(failureRoutes(db, sync));
+  admin.use(jobLogPreviewRoutes(db, sync));
   admin.use(observationViews(db));
   admin.use(performanceRoutes(db, sync));
   admin.use(scheduling(db, env));

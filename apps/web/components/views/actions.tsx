@@ -24,6 +24,7 @@ import { CiObservations } from "./ci-observations";
 import { TestShards } from "./test-shards";
 import { RegressionReport, ReleaseVerification } from "./github-insights";
 import { JobIntelligence } from "./failures";
+import { JobLogPreview } from "./job-log-preview";
 import { BuildProvenance } from "./provenance";
 import { RepositoryRouting } from "./repositories";
 
@@ -603,6 +604,13 @@ export function JobDetail({ id }: { id: string }) {
           </ol>
         </section>
       )}
+      {j.status === "completed" && m.execution_visibility !== "public" && (
+        <JobLogPreview
+          key={`${id}:${j.attempt}`}
+          jobId={id}
+          attempt={j.attempt}
+        />
+      )}
       <JobIntelligence id={id} status={j.status} />
       <BuildProvenance id={id} />
       <h3>Status history</h3>
@@ -616,11 +624,6 @@ export function JobDetail({ id }: { id: string }) {
           </li>
         ))}
       </ul>
-      <p className="muted">
-        GitHub does not offer unrestricted live log streaming to this platform.
-        Step status refreshes from synchronization; full logs are available
-        after completion.
-      </p>
     </>
   );
 }

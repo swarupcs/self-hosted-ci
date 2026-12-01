@@ -1,11 +1,10 @@
 import express from "express";
 import { z } from "zod";
 import { transaction, type DB } from "@self-hosted-ci/database";
-import { signedLocation } from "./actions.js";
+import { readGitHubJobLog } from "./github-job-log.js";
 import { conflict, HttpError, notFound } from "./errors.js";
 import {
   classifyFailure,
-  evidenceLimit,
   fingerprint,
   logLines,
   sanitizeLog,
@@ -239,18 +238,6 @@ export async function indexFailures(db: DB, sync?: GitHubSync) {
   }
 }
 
-function githubLogHost(url: URL) {
-  return (
-    url.protocol === "https:" &&
-    !url.username &&
-    !url.password &&
-    !url.port &&
-    (url.hostname.endsWith(".actions.githubusercontent.com") ||
-      url.hostname.endsWith(".blob.core.windows.net") ||
-      url.hostname.endsWith(".githubusercontent.com"))
-  );
-}
-
 export async function githubLog(
   sync: GitHubSync,
   row: Pick<Context, "id" | "repo_name" | "eligible" | "status">,
@@ -259,44 +246,14 @@ export async function githubLog(
     throw new HttpError(403, "Repository is no longer eligible");
   if (row.status !== "completed")
     throw conflict("GitHub job logs are available after completion");
-  const location = await signedLocation(
-    sync,
-    "GET /repos/{owner}/{repo}/actions/jobs/{job_id}/logs",
-    {
-      owner: sync.github.c.github.owner,
-      repo: row.repo_name,
-      job_id: Number(row.id),
-    },
-  );
-  const url = new URL(location);
-  if (!githubLogHost(url))
-    throw new HttpError(502, "GitHub returned an unsupported log location");
-  const response = await fetch(url, {
-    redirect: "error",
-    signal: AbortSignal.timeout(12_000),
+  const result = await readGitHubJobLog(sync, {
+    owner: sync.github.c.github.owner,
+    repo: row.repo_name,
+    job_id: Number(row.id),
   });
-  if (!response.ok || !response.body)
-    throw new HttpError(502, "GitHub job logs are unavailable");
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let size = 0;
-  let raw = "";
-  try {
-    while (size < evidenceLimit) {
-      const chunk = await reader.read();
-      if (chunk.done) break;
-      raw += decoder.decode(chunk.value.subarray(0, evidenceLimit - size), {
-        stream: true,
-      });
-      size += chunk.value.length;
-    }
-    raw += decoder.decode();
-    return size >= evidenceLimit
-      ? raw + "\n[Log scan stopped at 512 KiB]"
-      : raw;
-  } finally {
-    await reader.cancel().catch(() => {});
-  }
+  return result.capped
+    ? result.text + "\n[Log scan stopped at 512 KiB]"
+    : result.text;
 }
 
 function prompt(c: ReturnType<typeof context>, f: any) {

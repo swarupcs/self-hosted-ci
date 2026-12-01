@@ -47,3 +47,19 @@ Run a trusted test that streams output and creates a real JUnit report, then rer
 ## GitHub workflow step progress
 
 The run's Jobs tab displays the current step when GitHub returns an in-progress step. The job page shows each reported step and when it last synchronized using the existing poll and webhook inventory. No repository workflow changes are needed for status. Live stdout remains available through the reviewed observation action, and complete log archives remain available through GitHub after job completion.
+
+## Preview completed private job logs
+
+Open a completed job and choose **Load log preview** to inspect the first
+512 KiB of GitHub job output. Search is case-insensitive and stays in the
+browser. Use the existing download action for the full log.
+
+The preview requires administrator access and a repository-scoped GitHub
+App installation credential with **Actions: read**. The API verifies the
+private repository, run, and exact completed job attempt, then checks local
+access again before returning output. The API masks recognized credential
+patterns and removes terminal controls, oversized lines, and a partial line
+at the preview limit. Preview text is kept in the open job view, and the
+audit entry records the attempt and truncation status. GitHub supplies the
+complete archive after the job ends. The observation action supplies opt-in
+live excerpts for selected commands.

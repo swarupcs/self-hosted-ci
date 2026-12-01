@@ -479,6 +479,12 @@ const routes: [method: string, path: string, auth: Auth, summary: string][] = [
   ],
   [
     "post",
+    "/api/v1/jobs/{id}/log-preview",
+    "session",
+    "Read a bounded sanitized log preview for a completed private job attempt",
+  ],
+  [
+    "post",
     "/api/v1/jobs/{id}/retry-provision",
     "session",
     "Reset provisioning backoff",

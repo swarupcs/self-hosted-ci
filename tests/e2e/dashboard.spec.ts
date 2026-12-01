@@ -758,6 +758,29 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
         }),
       ],
     );
+    await page.route("**/api/v1/jobs/91/log-preview", async (route) => {
+      const headers = {
+        "access-control-allow-origin": "http://localhost:3015",
+        "access-control-allow-credentials": "true",
+        "access-control-allow-headers": "content-type,x-csrf-token",
+        "access-control-allow-methods": "POST,OPTIONS",
+      };
+      if (route.request().method() === "OPTIONS") {
+        await route.fulfill({ status: 204, headers });
+        return;
+      }
+      expect(route.request().postDataJSON()).toEqual({ attempt: 1 });
+      await route.fulfill({
+        headers,
+        json: {
+          attempt: 1,
+          text: Array.from({ length: 130 }, (_, i) =>
+            i === 128 ? "UNIQUE final line" : `Build output ${i + 1}`,
+          ).join("\n"),
+          capped: true,
+        },
+      });
+    });
     await page.goto("/jobs/91");
     await page.getByLabel("Email", { exact: true }).fill("browser@example.com");
     await page
@@ -777,6 +800,21 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
     ).toBeVisible();
     await expect(
       diagnosis.getByRole("link", { name: "Download diagnostic JSON" }),
+    ).toBeVisible();
+    const log = page.getByRole("region", { name: "Job log preview" });
+    await log.getByRole("button", { name: "Load log preview" }).click();
+    await expect(log.getByText("1–120 of 130 lines")).toBeVisible();
+    await log.getByRole("button", { name: "Next log page" }).click();
+    await expect(log.getByText("121–130 of 130 lines")).toBeVisible();
+    await log
+      .getByRole("searchbox", { name: "Search log lines" })
+      .fill("unique");
+    await expect(log.getByText("1–1 of 1 matching lines")).toBeVisible();
+    await expect(log.getByLabel("Sanitized job output")).toHaveText(
+      "129  UNIQUE final line",
+    );
+    await expect(
+      log.getByText("The preview reached its size limit.", { exact: false }),
     ).toBeVisible();
     await page.goto("/failures");
     await expect(
