@@ -7,6 +7,10 @@ import { runFailureAnalysis } from "../../apps/api/src/failure-ai.js";
 import { envSchema } from "../../apps/api/src/config.js";
 import type { GitHubSync } from "../../apps/api/src/github.js";
 import {
+  optionalCheckRunClaim,
+  workflowJobCheckRunId,
+} from "../../apps/api/src/github-check-run.js";
+import {
   failureAutomation,
   permitsAutomation,
 } from "../../apps/api/src/failure-automation.js";
@@ -27,6 +31,19 @@ const policy = {
   events: ["push"],
   runnerRouting: "self-hosted",
 };
+
+it("normalizes signed check run claims and inventory URLs without trusting alternate origins", () => {
+  expect(optionalCheckRunClaim.parse("1999")).toBe("1999");
+  expect(optionalCheckRunClaim.parse(1999)).toBe("1999");
+  expect(optionalCheckRunClaim.parse(2 ** 54)).toBeUndefined();
+  expect(optionalCheckRunClaim.parse(undefined)).toBeUndefined();
+  const url = "https://api.github.com/repos/example/repo/check-runs/1999";
+  expect(workflowJobCheckRunId(url)).toBe("1999");
+  expect(
+    workflowJobCheckRunId(url.replace("github.com", "example.org")),
+  ).toBeUndefined();
+  expect(workflowJobCheckRunId(url + "?redirect=1")).toBeUndefined();
+});
 
 it("parses bounded JUnit without preserving failure text or accepting declarations", () => {
   expect(junitCases(failed)).toMatchObject([

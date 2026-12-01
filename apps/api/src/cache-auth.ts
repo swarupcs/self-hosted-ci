@@ -7,6 +7,7 @@ import {
 } from "node:crypto";
 import { z } from "zod";
 import { HttpError } from "./errors.js";
+import { optionalCheckRunClaim } from "./github-check-run.js";
 
 const issuer = "https://token.actions.githubusercontent.com";
 const repoId = z.string().regex(/^[1-9][0-9]{0,17}$/);
@@ -14,6 +15,7 @@ const claims = z.object({
   iss: z.literal(issuer),
   aud: z.string(),
   run_id: repoId.optional(),
+  check_run_id: optionalCheckRunClaim,
   run_attempt: z
     .string()
     .regex(/^[1-9]\d{0,3}$/)
