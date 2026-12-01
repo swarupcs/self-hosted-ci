@@ -7,6 +7,11 @@ import type { Environment } from "./config.js";
 import type { GitHubSync } from "./github.js";
 import { privateAdmission } from "./repository-policy.js";
 import { inspectRunnerRouting } from "./inventory.js";
+import {
+  inspectWorkflowActions,
+  readActionContent,
+  type ActionUsage,
+} from "./workflow-actions.js";
 import { desiredRouting } from "./runner-routing.js";
 import { conflict, notFound } from "./errors.js";
 
@@ -130,6 +135,7 @@ async function analyze(
       : [];
   });
   const instance = sync.github.c.instance?.name ?? "personal-ci";
+  const actionRefs = new Map<string, ActionUsage[]>();
   const files = await Promise.all(
     candidates.slice(0, 12).map(async (file): Promise<FileResult> => {
       const path = pathPattern.test(file.filename)
@@ -177,11 +183,13 @@ async function analyze(
           workflowId ? Number(workflowId) : undefined,
           repo.metadata,
         );
+        const actionJobs = new Set<string>();
         for (const item of inspection.jobs) {
           const guarded = inspection.guardedJobs.find(
             (job) => job.name === item.name,
           );
           if (item.runner === "github-hosted" && !guarded) continue;
+          actionJobs.add(item.name);
           const add = (message: string) =>
             findings.push({
               job: item.name.slice(0, 120),
@@ -224,6 +232,13 @@ async function analyze(
               "No active or standby worker has verified an image for these labels.",
             );
         }
+        actionRefs.set(
+          path,
+          inspection.actionReferences
+            .filter(({ job }) => actionJobs.has(job))
+            .slice(0, 49)
+            .map((usage) => ({ ...usage, workflow: path })),
+        );
         return {
           path,
           findings: findings.slice(0, 50),
@@ -243,6 +258,39 @@ async function analyze(
       }
     }),
   );
+  const actions = await inspectWorkflowActions(
+    { owner: params.owner, repo: params.repo, ref: head },
+    files.flatMap(({ path }) => actionRefs.get(path) ?? []).slice(0, 49),
+    (path, ref) => {
+      if (Date.now() < (sync.github.blockedUntil ?? 0))
+        throw new Error("GitHub budget unavailable");
+      return readActionContent(() =>
+        api.repos.getContent({
+          owner: params.owner,
+          repo: params.repo,
+          path,
+          ref,
+        }),
+      );
+    },
+  );
+  const dockerMessage = "Docker actions are unsupported";
+  for (const finding of actions.findings) {
+    if (finding.status !== "docker") continue;
+    const file = files.find(({ path }) => path === finding.workflow);
+    const job = finding.job.slice(0, 120);
+    if (
+      !file ||
+      file.findings.some(
+        (existing) =>
+          existing.job === job && existing.message === dockerMessage,
+      )
+    )
+      continue;
+    if (file.findings.length < 50)
+      file.findings.push({ job, message: dockerMessage });
+    else file.unavailable = true;
+  }
   const { data: latest } = await api.pulls.get(params);
   if (
     latest.head.sha !== head ||
@@ -262,6 +310,7 @@ async function analyze(
     incomplete:
       pr.changed_files > changed.data.length ||
       candidates.length > 12 ||
+      !actions.complete ||
       files.some((file) => file.unavailable),
     checkedAt: new Date().toISOString(),
   };

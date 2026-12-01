@@ -14,7 +14,11 @@ import {
 import type { PoolClient } from "pg";
 import type { GitHubSync } from "../github.js";
 import { inspectRunnerRouting, onboardingSnippet } from "../inventory.js";
-import { inspectWorkflowActions } from "../workflow-actions.js";
+import {
+  inspectWorkflowActions,
+  readActionContent,
+  type ActionUsage,
+} from "../workflow-actions.js";
 import { audit } from "../queue.js";
 import { conflict, notFound } from "../errors.js";
 import type { Environment } from "../config.js";
@@ -808,11 +812,7 @@ export function repositories(
     );
     const healthy = candidates.filter(({ id }) => selectable.has(id));
     const reports = [];
-    const actionReferences: {
-      workflow: string;
-      job: string;
-      reference: string;
-    }[] = [];
+    const actionReferences: ActionUsage[] = [];
     const references: (ReturnType<
       typeof inspectRunnerRouting
     >["reusableWorkflows"][number] & { workflowId: number })[] = [];
@@ -959,31 +959,13 @@ export function repositories(
           async (path, ref) => {
             if (Date.now() < (sync.github.blockedUntil ?? 0))
               throw new Error("GitHub budget unavailable");
-            try {
-              const { data } = await sync.github.api.rest.repos.getContent({
+            return readActionContent(() =>
+              sync.github.api.rest.repos.getContent({
                 ...sourceRepository,
                 path,
                 ref,
-              });
-              if (
-                Array.isArray(data) ||
-                !("content" in data) ||
-                data.type !== "file" ||
-                data.encoding !== "base64" ||
-                data.size > 256 * 1024
-              )
-                throw new Error("Action source unavailable");
-              return Buffer.from(data.content, "base64").toString("utf8");
-            } catch (error) {
-              if (
-                error &&
-                typeof error === "object" &&
-                "status" in error &&
-                error.status === 404
-              )
-                return;
-              throw error;
-            }
+              }),
+            );
           },
         )
       : undefined;

@@ -91,17 +91,20 @@ it.skipIf(!url)(
     });
     const create = vi.fn(async () => ({ data: { id: 400 } }));
     const update = vi.fn(async () => ({ data: { id: 400 } }));
-    const getContent = vi.fn(async () => ({
+    const path = ".github/workflows/ci.yml";
+    const action = ".github/actions/build/action.yml";
+    const getContent = vi.fn(async ({ path: file }: { path: string }) => ({
       data: {
         type: "file",
         encoding: "base64",
         size: 160,
         content: Buffer.from(
-          "on: push\njobs:\n  build:\n    runs-on: [self-hosted, linux, personal-ci, missing]\n    steps:\n      - run: echo hello\n",
+          file === action
+            ? "runs: {using: docker, image: Dockerfile}"
+            : "on: push\njobs:\n  build:\n    runs-on: [self-hosted, linux, personal-ci, missing]\n    steps:\n      - uses: ./.github/actions/build\n",
         ).toString("base64"),
       },
     }));
-    const path = ".github/workflows/ci.yml";
     const pr = {
       base: {
         repo: { id: 10, private: true },
@@ -374,6 +377,7 @@ it.skipIf(!url)(
               expect.objectContaining({
                 message: "No approved runner profile matches these labels.",
               }),
+              { job: "build", message: "Docker actions are unsupported" },
             ]),
           },
         ],
@@ -382,6 +386,12 @@ it.skipIf(!url)(
         owner: "example",
         repo: "demo",
         path,
+        ref: src,
+      });
+      expect(getContent).toHaveBeenCalledWith({
+        owner: "example",
+        repo: "demo",
+        path: action,
         ref: src,
       });
       await post("repositories/10/preflight", { pull: 3 }).expect(200);

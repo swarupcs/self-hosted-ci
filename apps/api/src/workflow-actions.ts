@@ -1,14 +1,43 @@
+import { z } from "zod";
 import { inspectActionManifest } from "./action-manifest.js";
 
 type Repository = { owner: string; repo: string; ref: string };
-type Usage = { workflow: string; job: string; reference: string };
-type Finding = Usage & {
+export type ActionUsage = { workflow: string; job: string; reference: string };
+type Finding = ActionUsage & {
   status: "inspected" | "docker" | "manual-review" | "unavailable";
   runtime?: ReturnType<typeof inspectActionManifest>["runtime"];
 };
 
 const sha = /^[a-f0-9]{40}$/i;
 const segment = /^[a-zA-Z0-9_.-]+$/;
+const actionContent = z.object({
+  type: z.literal("file"),
+  size: z
+    .number()
+    .int()
+    .nonnegative()
+    .max(256 * 1024),
+  encoding: z.literal("base64"),
+  content: z.string().max(360 * 1024),
+});
+
+export async function readActionContent(get: () => Promise<{ data: unknown }>) {
+  try {
+    const { data } = await get();
+    return Buffer.from(actionContent.parse(data).content, "base64").toString(
+      "utf8",
+    );
+  } catch (error) {
+    if (
+      error &&
+      typeof error === "object" &&
+      "status" in error &&
+      error.status === 404
+    )
+      return;
+    throw error;
+  }
+}
 function safePath(path: string) {
   return path
     .split("/")
@@ -37,7 +66,7 @@ function target(repository: Repository, reference: string) {
 
 export async function inspectWorkflowActions(
   repository: Repository,
-  usages: Usage[],
+  usages: ActionUsage[],
   read: (path: string, ref: string) => Promise<string | undefined>,
 ) {
   const findings: Finding[] = [];
