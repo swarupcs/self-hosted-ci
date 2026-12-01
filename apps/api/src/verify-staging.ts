@@ -95,7 +95,15 @@ async function main() {
     return 2;
   }
 
-  const runs = input.success ? [input.data] : await readMatrix(matrix!);
+  const runs = input.success
+    ? [input.data]
+    : await readMatrix(matrix!).catch(() => null);
+  if (!runs) {
+    console.error(
+      "Pass a readable JSON matrix with separate AMD64 and ARM64 runs and workers from the same staging repository and commit.",
+    );
+    return 2;
+  }
   const db = database(url, {
     applicationName: "self-hosted-ci-staging-verifier",
     max: 1,

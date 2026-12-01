@@ -52,6 +52,7 @@ type JobRow = {
   conclusion: string | null;
   labels: string[];
   smoke_passed: boolean;
+  isolation_completed: boolean;
   isolation_passed: boolean;
 };
 
@@ -139,6 +140,8 @@ export async function inspectStagingRun(
        coalesce(metadata->'steps' @> jsonb_build_array(jsonb_build_object(
          'name',$5::text,'status','completed','conclusion','success')),false) AS smoke_passed,
        coalesce(metadata->'steps' @> jsonb_build_array(jsonb_build_object(
+         'name',$6::text,'status','completed')),false) AS isolation_completed,
+       coalesce(metadata->'steps' @> jsonb_build_array(jsonb_build_object(
          'name',$6::text,'status','completed','conclusion','success')),false) AS isolation_passed
        FROM jobs WHERE repo_id=$1 AND run_id=$2 AND attempt=$3 AND metadata->>'name'=$4
        ORDER BY id LIMIT 2`,
@@ -175,8 +178,10 @@ export async function inspectStagingRun(
       );
     if (requireIsolation && !job.isolation_passed)
       return report(
-        "pending",
-        "Waiting for GitHub's successful runner isolation step. Use the current staging smoke workflow.",
+        job.isolation_completed ? "failed" : "pending",
+        job.isolation_completed
+          ? "The assigned runner's isolation step completed without success"
+          : "Waiting for GitHub's successful runner isolation step. Use the current staging smoke workflow.",
       );
 
     const { rows: runners } = await client.query<RunnerRow>(

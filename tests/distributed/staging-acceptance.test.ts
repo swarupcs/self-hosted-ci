@@ -389,6 +389,16 @@ it.skipIf(!connection)(
         status: "passed",
         isolationVerified: true,
       });
+      await db.pool.query(
+        "UPDATE jobs SET metadata=jsonb_set(metadata,'{steps,1,conclusion}',to_jsonb($1::text)) WHERE id=1704",
+        ["skipped"],
+      );
+      await expect(
+        inspectStagingRun(db, expected, true),
+      ).resolves.toMatchObject({
+        status: "failed",
+        reason: expect.stringContaining("completed without success"),
+      });
       await db.pool.query("UPDATE workflow_runs SET attempt=2 WHERE id=1702");
       await expect(smoke()).resolves.toMatchObject({
         status: "failed",
