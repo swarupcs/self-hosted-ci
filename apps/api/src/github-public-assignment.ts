@@ -57,6 +57,7 @@ const jobs = z.object({
       head_sha: z.string(),
       head_branch: z.string(),
       runner_id: id,
+      started_at: z.unknown().optional(),
       runner_group_id: id,
       runner_group_name: z.literal(publicStagingGroup),
       labels: z.array(z.string()).max(100),
@@ -127,7 +128,10 @@ export function assignedPublicSmoke(
     steps[0]?.status === "completed" &&
     steps[0].conclusion === "success"
   )
-    return job.id;
+    return {
+      id: job.id,
+      startedAt: z.iso.datetime().safeParse(job.started_at).data,
+    };
 }
 
 const inventory = z.object({

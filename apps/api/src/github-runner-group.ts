@@ -329,7 +329,7 @@ export async function verifyRunnerGroup(
     const attemptPath =
       runsPath + assignment.runId + "/attempts/" + assignment.attempt;
     if (!(await attempt(attemptPath, assignment))) return report();
-    assignedJobId = await check(
+    const smoke = await check(
       "assignment",
       async () =>
         assignedPublicSmoke(
@@ -340,7 +340,8 @@ export async function verifyRunnerGroup(
         ),
       "Verify the single smoke job passed on the expected runner and group, including its isolation step.",
     );
-    if (!assignedJobId) return report();
+    if (!smoke) return report();
+    assignedJobId = smoke.id;
     if (
       !(await check(
         "deregistration",

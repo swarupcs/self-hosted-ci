@@ -11,23 +11,33 @@ const waiting = z.object({
   conclusion: z.null(),
 });
 const run = publicRunIdentity.extend(waiting.shape);
+const cancelled = {
+  status: z.literal("completed"),
+  conclusion: z.literal("cancelled"),
+};
+const cancelledRun = publicRunIdentity.extend(cancelled);
+const unassignedJob = z.object({
+  id,
+  run_id: id,
+  run_attempt: id.optional(),
+  name: z.literal("alternate"),
+  head_sha: z.string(),
+  head_branch: z.string(),
+  runner_id: z.null(),
+  runner_group_id: id.nullable().optional(),
+  runner_name: z.union([z.literal(""), z.null()]).optional(),
+  labels: z.array(z.string()).length(2),
+});
 const jobs = z.object({
   total_count: z.literal(1),
   jobs: z.tuple([
-    z.object({
-      id,
-      run_id: id,
-      run_attempt: id.optional(),
-      name: z.literal("alternate"),
-      head_sha: z.string(),
-      head_branch: z.string(),
-      status: z.literal("queued"),
-      conclusion: z.null(),
-      runner_id: z.null(),
-      runner_group_id: id.nullable().optional(),
-      runner_name: z.union([z.literal(""), z.null()]).optional(),
-      labels: z.array(z.string()).length(2),
-    }),
+    unassignedJob.extend({ status: z.literal("queued"), conclusion: z.null() }),
+  ]),
+});
+const cancelledJobs = z.object({
+  total_count: z.literal(1),
+  jobs: z.tuple([
+    unassignedJob.extend({ ...cancelled, completed_at: z.iso.datetime() }),
   ]),
 });
 const inventory = z.object({
@@ -47,13 +57,56 @@ const labelsMatch = (labels: string[]) => {
   return lower.includes("self-hosted") && lower.includes("linux");
 };
 
-export type AlternateObservation = {
+export type AlternateRun = {
   workflow: string;
   runId: number;
   attempt: number;
+};
+export type AlternateObservation = AlternateRun & {
   runnerId: number;
   seconds: number;
 };
+
+function matchesAlternateJob(
+  job: z.infer<typeof unassignedJob>,
+  expected: { groupId: number; commit: string },
+  alternate: AlternateRun,
+  branch: string,
+) {
+  return (
+    job.run_id === alternate.runId &&
+    (job.run_attempt === undefined || job.run_attempt === alternate.attempt) &&
+    job.head_sha === expected.commit &&
+    job.head_branch === branch &&
+    labelsMatch(job.labels) &&
+    (job.runner_group_id == null || job.runner_group_id === expected.groupId)
+  );
+}
+
+export function cancelledRunMatches(
+  response: unknown,
+  expected: { repositoryId: number; commit: string },
+  alternate: AlternateRun,
+  branch: string,
+) {
+  return matchesPublicRunIdentity(
+    cancelledRun.safeParse(response).data,
+    { ...expected, workflow: alternate.workflow },
+    alternate,
+    branch,
+  );
+}
+
+export function cancelledUnassignedJob(
+  response: unknown,
+  expected: { groupId: number; commit: string },
+  alternate: AlternateRun,
+  branch: string,
+) {
+  const job = cancelledJobs.safeParse(response).data?.jobs[0];
+  if (job && matchesAlternateJob(job, expected, alternate, branch))
+    return { jobId: job.id, cancelledAt: job.completed_at };
+}
 
 export function alternateRunMatches(
   response: unknown,
@@ -103,14 +156,7 @@ export async function observeAlternateAssignment(
       ?.jobs[0];
     if (
       !job ||
-      job.run_id !== alternate.runId ||
-      (job.run_attempt !== undefined &&
-        job.run_attempt !== alternate.attempt) ||
-      job.head_sha !== expected.commit ||
-      job.head_branch !== branch ||
-      !labelsMatch(job.labels) ||
-      (job.runner_group_id != null &&
-        job.runner_group_id !== expected.groupId) ||
+      !matchesAlternateJob(job, expected, alternate, branch) ||
       (jobId !== undefined && jobId !== job.id) ||
       !(await idleRunner())
     )
