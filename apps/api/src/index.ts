@@ -1,4 +1,7 @@
 import { collectOwnerAlerts, deliverOwnerAlerts } from "./owner-alerts.js";
+import { reconcileManagedEnrollment } from "./cloud-enrollment.js";
+import { reconcileCloudWorkers } from "./cloud-workers.js";
+import { reconcileCloudPower } from "./cloud-power.js";
 import { reconcilePreviews } from "./previews.js";
 import { scaleRunnerPool } from "./autoscaling.js";
 import { reconcilePreflights } from "./workflow-preflight.js";
@@ -8,7 +11,10 @@ import { evaluateTargets } from "./service-targets.js";
 import { failureAutomation } from "./failure-automation.js";
 import { configuredBuildCache } from "./build-cache.js";
 import { database } from "@self-hosted-ci/database";
-import { loadConfig } from "@self-hosted-ci/engine/config/config.loader";
+import {
+  ConfigError,
+  loadConfig,
+} from "@self-hosted-ci/engine/config/config.loader";
 import { GitHub } from "@self-hosted-ci/engine/github/github.client";
 import pino from "pino";
 import { envSchema } from "./config.js";
@@ -52,9 +58,23 @@ try {
   process.exit(1);
 }
 notificationTarget();
-const github = process.env.GITHUB_APP_ID
-  ? new GitHub(loadConfig(), undefined, env.GITHUB_RATE_LIMIT_RESERVE)
-  : undefined;
+const github = (() => {
+  if (!process.env.GITHUB_APP_ID) return undefined;
+  try {
+    return new GitHub(loadConfig(), undefined, env.GITHUB_RATE_LIMIT_RESERVE);
+  } catch (error) {
+    log.fatal(
+      {
+        configuration:
+          error instanceof ConfigError
+            ? error.message
+            : "GitHub App configuration could not be initialized",
+      },
+      "GitHub App startup checks failed",
+    );
+    process.exit(1);
+  }
+})();
 const scheduler = github
   ? new Scheduler(db, github, cipher(env.COMMAND_ENCRYPTION_KEY), {
       offlineSeconds: env.AGENT_OFFLINE_THRESHOLD_SECONDS,
@@ -232,12 +252,47 @@ const blockedChecks = coalescedTask(
 const blockedChecksTimer = setInterval(() => blockedChecks.wake(), 60_000);
 const scaling = coalescedTask(
   async () => {
-    if (!stopping && sync && Date.now() >= sync.github.blockedUntil)
+    if (!stopping && sync && Date.now() >= sync.github.blockedUntil) {
       await scaleRunnerPool(db, env, sync.github.c.instance?.name);
+      await reconcileCloudPower(db, env);
+    }
   },
   () => log.warn("Runner autoscaling deferred"),
 );
 const scalingTimer = setInterval(() => scaling.wake(), 60_000);
+const cloudWorkers = coalescedTask(
+  async () => {
+    if (!stopping)
+      await reconcileCloudWorkers(
+        db,
+        env,
+        fetch,
+        sync && Date.now() >= sync.github.blockedUntil
+          ? (sync.github.c.instance?.name ?? "personal-ci")
+          : undefined,
+      );
+  },
+  () => log.warn("Managed Linode worker reconciliation deferred"),
+);
+const cloudWorkersTimer = setInterval(() => cloudWorkers.wake(), 30_000);
+cloudWorkers.wake();
+const enrollmentAbort = new AbortController();
+const cloudEnrollment = coalescedTask(
+  async () => {
+    if (!stopping && sync)
+      await reconcileManagedEnrollment(
+        db,
+        env,
+        fetch,
+        undefined,
+        undefined,
+        enrollmentAbort.signal,
+      );
+  },
+  () => log.warn("Managed Linode enrollment deferred"),
+);
+const cloudEnrollmentTimer = setInterval(() => cloudEnrollment.wake(), 30_000);
+cloudEnrollment.wake();
 const previews = coalescedTask(
   async () => {
     if (!stopping) await reconcilePreviews(db, env, sync);
@@ -281,6 +336,9 @@ async function shutdown() {
   clearInterval(ownerAlertTimer);
   clearInterval(previewTimer);
   clearInterval(scalingTimer);
+  clearInterval(cloudWorkersTimer);
+  clearInterval(cloudEnrollmentTimer);
+  enrollmentAbort.abort();
   clearInterval(cacheTimer);
   clearInterval(failureTimer);
   clearInterval(taskTimer);
@@ -304,6 +362,8 @@ async function shutdown() {
     ownerAlerts.busy ||
     previews.busy ||
     scaling.busy ||
+    cloudWorkers.busy ||
+    cloudEnrollment.busy ||
     automation.busy
   )
     await new Promise((r) => setTimeout(r, 100));

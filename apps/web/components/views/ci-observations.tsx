@@ -16,16 +16,18 @@ type Report = {
     observations: number;
   }[];
 };
-type Page = { logs: Log[]; reports: Report[]; cursor: string };
+type Page = { logs: Log[]; reports?: Report[]; cursor: string };
 
 export function CiObservations({
   id,
   attempt,
   active,
+  scope = "run",
 }: {
   id: string;
   attempt: number;
   active: boolean;
+  scope?: "run" | "job";
 }) {
   const [open, setOpen] = useState(false);
   const [data, setData] = useState<{ logs: Log[]; reports: Report[] }>({
@@ -42,12 +44,12 @@ export function CiObservations({
     const update = async () => {
       try {
         const page = await request<Page>(
-          `runs/${id}/observations?attempt=${attempt}&after=${cursor}`,
+          `${scope === "job" ? "jobs" : "runs"}/${id}/observations?attempt=${attempt}&after=${cursor}`,
         );
         if (stopped) return;
         cursor = page.cursor;
         logs = [...logs, ...page.logs].slice(-160);
-        setData({ logs, reports: page.reports });
+        setData({ logs, reports: page.reports ?? [] });
         setError(false);
         if (page.logs.length === 25 || active)
           delay = setTimeout(
@@ -56,6 +58,9 @@ export function CiObservations({
           );
       } catch {
         if (stopped) return;
+        logs = [];
+        cursor = "0";
+        setData({ logs, reports: [] });
         setError(true);
         if (active) delay = setTimeout(() => void update(), 5000);
       }
@@ -65,10 +70,23 @@ export function CiObservations({
       stopped = true;
       clearTimeout(delay);
     };
-  }, [open, id, attempt, active]);
+  }, [open, id, attempt, active, scope]);
   return (
-    <details onToggle={(e) => setOpen(e.currentTarget.open)}>
-      <summary>Streamed step output and JUnit results</summary>
+    <details
+      onToggle={(e) => {
+        const visible = e.currentTarget.open;
+        setOpen(visible);
+        if (!visible) {
+          setData({ logs: [], reports: [] });
+          setError(false);
+        }
+      }}
+    >
+      <summary>
+        {scope === "job"
+          ? "Streamed job output"
+          : "Streamed step output and JUnit results"}
+      </summary>
       <p className="muted">
         Shows output from workflow steps using the observation action.
       </p>

@@ -45,7 +45,13 @@ bash scripts/setup-users.sh
 bash scripts/setup-runtime.sh
 bash scripts/preflight.sh --reuse-existing-runtime
 stage=$(mktemp -d)
-trap 'rm -rf -- "$stage"' EXIT
+installed_token=''
+cleanup_stage() {
+  if [[ -n "$installed_token" ]]; then rm -f -- "$installed_token"; fi
+  rm -rf -- "$stage"
+}
+trap cleanup_stage EXIT
+trap 'exit 1' HUP INT TERM
 cp -- "$config_file" "$stage/config.yaml"
 export CI_STAGED_CONFIG="$stage/config.yaml" CI_RUNTIME_UID
 CI_RUNTIME_UID=$(id -u ci-runtime)
@@ -94,9 +100,11 @@ if [[ -z "$token_file" ]]; then
 fi
 [[ -f "$token_file" && ! -L "$token_file" ]] || { echo 'Token must be a private regular file' >&2; exit 1; }
 (( (8#$(stat -c '%a' "$token_file") & 077) == 0 )) || { echo 'Token permissions must be 0600 or stricter' >&2; exit 1; }
-install -m 0600 -o ci-manager -g ci-manager "$token_file" /var/lib/self-hosted-ci-agent/enrollment-token
-runuser -u ci-manager -- node /opt/self-hosted-ci/apps/agent/dist/index.js enroll --api-url "$api_url" --token-file /var/lib/self-hosted-ci-agent/enrollment-token --identity /var/lib/self-hosted-ci-agent/identity.json
-rm -f /var/lib/self-hosted-ci-agent/enrollment-token
+installed_token=/var/lib/self-hosted-ci-agent/enrollment-token
+install -m 0600 -o ci-manager -g ci-manager "$token_file" "$installed_token"
+runuser -u ci-manager -- node /opt/self-hosted-ci/apps/agent/dist/index.js enroll --api-url "$api_url" --token-file "$installed_token" --identity /var/lib/self-hosted-ci-agent/identity.json
+rm -f -- "$installed_token"
+installed_token=''
 install -m 0644 systemd/self-hosted-ci-agent.service systemd/self-hosted-ci-runtime.service systemd/self-hosted-ci-network*.service systemd/self-hosted-ci-network*.timer /etc/systemd/system/
 systemctl disable self-hosted-ci.service 2>/dev/null || true
 systemctl daemon-reload

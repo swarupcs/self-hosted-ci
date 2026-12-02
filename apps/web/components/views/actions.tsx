@@ -24,6 +24,7 @@ import { CiObservations } from "./ci-observations";
 import { TestShards } from "./test-shards";
 import { RegressionReport, ReleaseVerification } from "./github-insights";
 import { JobIntelligence } from "./failures";
+import { JobLogPreview } from "./job-log-preview";
 import { BuildProvenance } from "./provenance";
 import { RepositoryRouting } from "./repositories";
 
@@ -320,6 +321,9 @@ export function RunDetail({ id }: { id: string }) {
                   <li key={j.id}>
                     <Link href={`/jobs/${j.id}`}>{j.name ?? j.id}</Link>{" "}
                     <Badge value={j.conclusion ?? j.status} />{" "}
+                    {j.active_step && (
+                      <span className="muted">Running {j.active_step} </span>
+                    )}
                     {j.server_name && (
                       <span className="muted">on {j.server_name}</span>
                     )}{" "}
@@ -577,6 +581,45 @@ export function JobDetail({ id }: { id: string }) {
           </details>
         </section>
       )}
+      {Array.isArray(m.steps) && m.steps.length > 0 && (
+        <section className="panel" aria-label="Workflow step progress">
+          <h3>Workflow step progress</h3>
+          <p className="muted">
+            Last synchronized {timeAgo(j.updated_at)}. GitHub provides the
+            complete log after the job finishes.
+          </p>
+          <ol className="list">
+            {m.steps.map(
+              (step: {
+                number: number;
+                name: string;
+                status: string;
+                conclusion?: string;
+              }) => (
+                <li key={step.number}>
+                  {step.name} <Badge value={step.conclusion ?? step.status} />
+                </li>
+              ),
+            )}
+          </ol>
+        </section>
+      )}
+      {m.execution_visibility === "private" && m.check_run_id && (
+        <CiObservations
+          key={`observations:${id}:${j.attempt}`}
+          id={id}
+          attempt={j.attempt}
+          active={j.status === "in_progress"}
+          scope="job"
+        />
+      )}
+      {j.status === "completed" && m.execution_visibility !== "public" && (
+        <JobLogPreview
+          key={`${id}:${j.attempt}`}
+          jobId={id}
+          attempt={j.attempt}
+        />
+      )}
       <JobIntelligence id={id} status={j.status} />
       <BuildProvenance id={id} />
       <h3>Status history</h3>
@@ -590,11 +633,6 @@ export function JobDetail({ id }: { id: string }) {
           </li>
         ))}
       </ul>
-      <p className="muted">
-        GitHub does not offer unrestricted live log streaming to this platform.
-        Step status refreshes from synchronization; full logs are available
-        after completion.
-      </p>
     </>
   );
 }

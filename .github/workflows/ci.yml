@@ -9,8 +9,10 @@ permissions:
 jobs:
   test:
     strategy:
+      fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm, windows-latest]
+        # The bundled node-gyp needs Visual Studio 2022 when SQLite has no prebuilt binary.
+        os: [ubuntu-24.04, ubuntu-24.04-arm, windows-2022, macos-15]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -19,7 +21,16 @@ jobs:
         with:
           node-version: "24"
           cache: pnpm
-      - run: pnpm install --frozen-lockfile
+      - if: runner.os == 'macOS'
+        name: Set up Bash for shell fixtures
+        run: |
+          brew install bash
+          echo "$(brew --prefix bash)/bin" >> "$GITHUB_PATH"
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+        env:
+          # Keep Windows type resolution on real package filenames, outside the content-addressed store.
+          npm_config_package_import_method: ${{ runner.os == 'Windows' && 'copy' || 'auto' }}
       - run: pnpm typecheck
       - run: pnpm lint
       - run: pnpm format:check

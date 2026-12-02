@@ -77,6 +77,7 @@ import {
   timeAgo,
 } from "./ui";
 import { explainWait } from "./job-waiting";
+import { OwnerAlertInbox } from "./views/owner-alert-inbox";
 import { Incidents, IncidentTimeline } from "./views/github-insights";
 import { Overview } from "./views/overview";
 import { AddServer, ServerDetail } from "./views/servers";
@@ -242,6 +243,23 @@ function Login({ onLogin }: { onLogin: () => void }) {
     queryFn: () => request("auth/providers"),
     retry: false,
   });
+  const [passkeyBusy, setPasskeyBusy] = useState(false);
+  const passkeyLogin = async () => {
+    setPasskeyBusy(true);
+    setError(null);
+    try {
+      const { startAuthentication } = await import("@simplewebauthn/browser");
+      const optionsJSON = await request("auth/passkey/options", "POST", {});
+      const assertion = await startAuthentication({ optionsJSON });
+      const result = await request("auth/passkey/verify", "POST", assertion);
+      setCsrf(result.csrf);
+      onLogin();
+    } catch (error) {
+      setError((error as Error).message);
+    } finally {
+      setPasskeyBusy(false);
+    }
+  };
   const [error, setError] = useState<string | null>(null);
   // Set when the password was accepted and an authenticator code is still needed.
   const [challenge, setChallenge] = useState<string | null>(null),
@@ -373,6 +391,14 @@ function Login({ onLogin }: { onLogin: () => void }) {
                 Sign in
               </button>
             </form>
+            {providers.data?.passkey && (
+              <button
+                disabled={passkeyBusy}
+                onClick={() => void passkeyLogin()}
+              >
+                Sign in with a passkey
+              </button>
+            )}
             {providers.data?.github && (
               <a className="button" href={api + "/api/v1/auth/github/start"}>
                 Sign in with GitHub
@@ -392,9 +418,11 @@ function Login({ onLogin }: { onLogin: () => void }) {
 function Reauthenticate({
   method,
   twoStep,
+  passkey,
 }: {
   method: string;
   twoStep: boolean;
+  passkey: boolean;
 }) {
   const [open, setOpen] = useState(false),
     [password, setPassword] = useState(""),
@@ -420,6 +448,27 @@ function Reauthenticate({
     resolver.current = null;
     setOpen(false);
   };
+  const confirmWithPasskey = async () => {
+    setBusy(true);
+    try {
+      const { startAuthentication } = await import("@simplewebauthn/browser");
+      const optionsJSON = await request(
+        "auth/passkey/reauthenticate/options",
+        "POST",
+        {},
+      );
+      await request(
+        "auth/passkey/reauthenticate",
+        "POST",
+        await startAuthentication({ optionsJSON }),
+      );
+      finish(true);
+    } catch (error) {
+      toast.error((error as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
   return (
     <Dialog.Root open={open} onOpenChange={(v) => !v && finish(false)}>
       <Dialog.Portal>
@@ -427,8 +476,17 @@ function Reauthenticate({
         <Dialog.Content className="dialog" onInteractOutside={keepOpen}>
           <Dialog.Title>Confirm your identity</Dialog.Title>
           <Dialog.Description>
-            This operation is sensitive. Confirm your password to continue.
+            Confirm your identity to continue with this operation.
           </Dialog.Description>
+          {passkey && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void confirmWithPasskey()}
+            >
+              Confirm with passkey
+            </button>
+          )}
           {method === "github" ? (
             <p>
               You signed in with GitHub.{" "}
@@ -1142,7 +1200,15 @@ function Content({ section, id }: { section: string; id?: string }) {
     case "analytics":
       return <Analytics />;
     case "incidents":
-      return <Incidents />;
+      return (
+        <Tabs
+          label="Incident reports"
+          tabs={[
+            ["Recent job failures", <Incidents />],
+            ["Owner alerts", <OwnerAlertInbox />],
+          ]}
+        />
+      );
     case "security":
       return <Security />;
     case "settings":
@@ -1578,7 +1644,11 @@ function Shell({ section, id }: { section: string; id?: string }) {
           )}
         </main>
       </div>
-      <Reauthenticate method={session.method} twoStep={!!session.twoStep} />
+      <Reauthenticate
+        method={session.method}
+        twoStep={!!session.twoStep}
+        passkey={!!session.passkey}
+      />
     </div>
   );
 }

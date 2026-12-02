@@ -6,17 +6,43 @@ The incident journal first recorded a fingerprint invalidation and later repeate
 
 ## Recovery and security
 
-At boot, the network unit runs the full verifier. The broker can start its restricted Unix socket even if verification fails. Systemd probes that socket before considering the transport up. Runner operations still require a fresh attestation and a rootless Docker daemon with systemd cgroup v2. The agent keeps reporting health during a broker outage and reconciles local runner state before reporting readiness again.
+At boot, the network unit runs the full verifier. The probe and the broker
+use the same Docker confinement flags. The probe uses small test budgets
+and requires a native non-root image with no declared volumes. It checks
+cgroup CPU, memory, swap and process limits, zero Linux capability sets,
+seccomp filtering, no-new-privileges, mount behavior, and absence of host
+sockets and credentials before writing the verification record.
+
+The broker can start its restricted Unix socket even if verification fails.
+Systemd probes that socket before considering the transport up. Runner
+operations still require a fresh attestation and a rootless Docker daemon
+with systemd cgroup v2. The agent keeps reporting health during a broker
+outage and reconciles local runner state before reporting readiness again.
 
 The 30-second timer compares canonical fingerprints for the CI firewall, addresses, routes, and DNS. It normalizes nftables handles and counter values, JSON key ordering, and route cache fields. Firewall expression order, interfaces, host addresses, and IPv4 and IPv6 routes remain covered. A changed input, failed read, or missing or invalid attestation triggers recovery while the runtime service is active. The worker does not start a broker or agent that an administrator stopped.
 
 The checker, setup, and full verifier share an exclusive root-owned file lock. Broker create and start hold its shared side across proof checks and Docker calls. An invalidation removes the proof before recording diagnostics. While recovering, a CI-only nftables table blocks outbound traffic for the dedicated rootless runtime UID so managed runners can be stopped safely. The worker selects containers by its configured instance, CI profile label, and runner name, using only its rootless socket. Interrupted CI runs may need rerunning after cleanup. Rootful Docker, other users' traffic, Dokploy services, and existing production containers are outside the guard and stop operations.
 
-Recovery reapplies only the CI policy when needed, checks that it matches the current host configuration, and runs the existing resource, DNS, registry and isolation probes. The full verifier writes a boot- and socket-bound attestation atomically after success. The periodic check updates only its check timestamp after a match. New runner admission requires a check less than 120 seconds old. Failure leaves admission blocked. If the egress guard or containment fails, the journal and Health tab identify that failure and the worker stays unavailable. As with the previous timer, changes outside the platform are detected on a polling interval.
+Recovery reapplies only the CI policy when needed, checks that it matches the current host configuration, and runs the resource, DNS, registry and isolation probes. The network probe opens a local TCP connection inside the container as a positive control. It checks that the fixed gateway, metadata and private-address targets reject or time out on TCP connection attempts. The host loopback listener must respond both before and after the in-container checks. A reachable target or an inconclusive probe leaves runner admission blocked. Use the network unit journal to distinguish those outcomes. Add host-side evidence for any routed production ranges outside the fixed probes.
+
+The full verifier writes a version 3 attestation atomically after success.
+It records the boot ID, Docker socket path, and the socket's device, inode,
+and change time. If the socket disappears or is replaced at the same path,
+the broker blocks new runner operations and the periodic checker triggers
+fresh verification. A socket change during the probe also prevents the
+verifier from writing a record. The periodic check updates only its check
+timestamp after a match. New runner admission requires a check less than 120
+seconds old. The journal and Health tab show recovery failures.
 
 There are up to five attempts per incident with retry delays of 30, 60, 120 and 240 seconds. Once exhausted, the runtime remains unavailable for work until an administrator reviews the issue and requests a retry. Recovery keeps global pause, repository settings, worker lifecycle and fencing intact. The control plane rechecks worker health for both reservation and delivery. The broker independently checks admission even when the last heartbeat is stale in transit. Automated recovery writes no control-plane rows directly and consumes no hosted runner minutes.
 
 ## Operations and rollout
+
+Upgrade through the normal drained worker upgrade or signed rollout path.
+The restarted network service runs the full TCP probe and writes a fresh
+version 3 record. Records from an earlier format require re-verification.
+A rollback restarts the restored release's network service to generate
+the format that release expects.
 
 1. Deploy the API in Dokploy and confirm `/health/ready`. There is no database migration for recovery. New agents negotiate the optional status field through heartbeat acknowledgement. Old agents continue sending the existing heartbeat.
 2. For a fresh VPS, use [worker enrollment](agent-installation.md). For an enrolled worker, use the verified source checkout and the command below. Drain CI first and verify the worker shows zero actual runner containers and reservations.

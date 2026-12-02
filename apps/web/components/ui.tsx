@@ -393,6 +393,8 @@ export function Editor({
   fieldLabels,
   numberFields,
   optionalGroups,
+  optionalFields,
+  jsonFileFields,
   controlId,
   reviewChanges = false,
 }: {
@@ -408,6 +410,8 @@ export function Editor({
   fieldLabels?: Record<string, string>;
   numberFields?: string[];
   optionalGroups?: string[];
+  optionalFields?: string[];
+  jsonFileFields?: Record<string, "single" | "multiple">;
   controlId?: string;
   reviewChanges?: boolean;
 }) {
@@ -524,6 +528,8 @@ export function Editor({
                 labels={fieldLabels}
                 numberFields={numberFields}
                 optionalGroups={optionalGroups}
+                optionalFields={optionalFields}
+                jsonFileFields={jsonFileFields}
               />
             )}
             {error && (

@@ -964,22 +964,79 @@ describe.skipIf(!url)(
       let flag: string | undefined;
       let denied = false;
       let shared = false;
+      let workflowMode = "standard";
+      let actionRuntime = "docker";
+      let moveBranch = false;
+      let branchReads = 0;
+      const pinned = "a".repeat(40);
+      const contentRefs: string[] = [];
       const writes: string[] = [];
       const routingGitHub = {
         c: github.c,
         api: {
           rest: {
             repos: {
-              getContent: async ({ path }: { path: string }) => ({
+              getBranch: async () => ({
                 data: {
-                  encoding: "base64",
-                  content: Buffer.from(
-                    path === workflow.path
-                      ? guardedWorkflow("PROJECT_CI")
-                      : "on: push\nenv: { FLAG: '${{ vars.PROJECT_CI }}' }\njobs: {}",
-                  ).toString("base64"),
+                  name: "main",
+                  commit: {
+                    sha:
+                      moveBranch && branchReads++ > 0 ? "b".repeat(40) : pinned,
+                  },
                 },
               }),
+              getContent: async ({
+                path,
+                ref,
+              }: {
+                path: string;
+                ref: string;
+              }) => {
+                contentRefs.push(ref);
+                let content: string;
+                switch (path) {
+                  case workflow.path:
+                    content = guardedWorkflow("PROJECT_CI");
+                    if (workflowMode === "local")
+                      content +=
+                        "    steps: [{uses: ./.github/actions/outer}]\n";
+                    if (workflowMode === "service")
+                      content += "    services: {db: {image: 'postgres:18'}}\n";
+                    if (workflowMode === "hosted-docker")
+                      content = content.replace(
+                        "runs-on: ubuntu-latest",
+                        "runs-on: ubuntu-latest\n    steps: [{uses: 'docker://alpine:3'}]",
+                      );
+                    break;
+                  case ".github/actions/outer/action.yml":
+                    content =
+                      "runs: {using: composite, steps: [{uses: ./.github/actions/inner}, {uses: actions/checkout@v4}]}";
+                    break;
+                  case ".github/actions/inner/action.yml":
+                    if (actionRuntime === "missing")
+                      throw Object.assign(new Error("missing"), {
+                        status: 404,
+                      });
+                    content =
+                      actionRuntime === "docker"
+                        ? "runs: {using: docker, image: Dockerfile}"
+                        : "runs: {using: node24, main: index.js}";
+                    break;
+                  case ".github/actions/inner/action.yaml":
+                    throw Object.assign(new Error("missing"), { status: 404 });
+                  default:
+                    content =
+                      "on: push\nenv: { FLAG: '${{ vars.PROJECT_CI }}' }\njobs: {}";
+                }
+                return {
+                  data: {
+                    type: "file",
+                    size: Buffer.byteLength(content),
+                    encoding: "base64",
+                    content: Buffer.from(content).toString("base64"),
+                  },
+                };
+              },
             },
           },
           request: async (route: string, parameters: { value?: string }) => {
@@ -1036,8 +1093,48 @@ describe.skipIf(!url)(
       expect((await reconcile()).workflows[0]?.status).toBe("review-required");
       expect(writes).toEqual([]);
       shared = false;
+      workflowMode = "local";
+      expect((await reconcile()).workflows[0]).toMatchObject({
+        status: "review-required",
+        synchronization: expect.stringContaining("Docker action"),
+      });
+      actionRuntime = "missing";
+      expect((await reconcile()).workflows[0]).toMatchObject({
+        status: "review-required",
+        synchronization: expect.stringContaining(
+          "could not be fully inspected",
+        ),
+      });
+      workflowMode = "service";
+      expect((await reconcile()).workflows[0]).toMatchObject({
+        status: "review-required",
+        synchronization: expect.stringContaining(
+          "Service containers are unsupported",
+        ),
+      });
+      workflowMode = "local";
+      actionRuntime = "node";
+      moveBranch = true;
+      expect((await reconcile()).workflows[0]).toMatchObject({
+        status: "review-required",
+        synchronization: expect.stringContaining(
+          "branch changed during inspection",
+        ),
+      });
+      expect(writes).toEqual([]);
+      moveBranch = false;
       expect((await reconcile()).workflows[0]?.actual).toBe("self-hosted");
+      expect(new Set(contentRefs)).toEqual(new Set([pinned]));
+      workflowMode = "hosted-docker";
       await reconcile();
+      expect(writes).toEqual(["POST"]);
+      workflowMode = "local";
+      actionRuntime = "docker";
+      expect((await reconcile()).workflows[0]).toMatchObject({
+        actual: "self-hosted",
+        status: "review-required",
+        synchronization: expect.stringContaining("Docker action"),
+      });
       expect(writes).toEqual(["POST"]);
       expect(
         (

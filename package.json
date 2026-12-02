@@ -34,6 +34,12 @@
     "setup-admin": "pnpm --filter @self-hosted-ci/api setup-admin",
     "reset-admin-password": "pnpm --filter @self-hosted-ci/api reset-admin-password",
     "reset-admin-two-step": "pnpm --filter @self-hosted-ci/api reset-admin-two-step",
+    "verify:staging": "node apps/api/dist/verify-staging.js",
+    "verify:staging-cloud": "node apps/api/dist/verify-staging-cloud.js",
+    "verify:staging-enrollment": "node apps/api/dist/verify-staging-enrollment.js",
+    "verify:staging-network": "node apps/api/dist/verify-staging-network.js",
+    "verify:staging-rollout": "node apps/api/dist/verify-staging-rollout.js",
+    "verify:runner-group": "node apps/api/dist/verify-runner-group.js",
     "seed:profiles": "pnpm --filter @self-hosted-ci/api seed:profiles",
     "db:migrate": "pnpm --filter @self-hosted-ci/database migrate",
     "db:migrate:local": "pnpm --filter @self-hosted-ci/database migrate:local",
@@ -43,7 +49,7 @@
     "db:check": "pnpm --filter @self-hosted-ci/database check",
     "db:drift": "pnpm --filter @self-hosted-ci/database drift",
     "db:studio": "pnpm --filter @self-hosted-ci/database studio",
-    "test:postgres": "vitest run tests/distributed/postgres.test.ts tests/distributed/schema.test.ts tests/distributed/database.test.ts tests/distributed/profile-seed.test.ts tests/distributed/two-step.test.ts tests/distributed/auto-migrate.test.ts tests/distributed/build-cache.test.ts tests/distributed/ci-observations.test.ts tests/distributed/ci-planning.test.ts tests/distributed/github-ci-insights.test.ts tests/distributed/ci-automation.test.ts tests/distributed/ci-investigation.test.ts",
+    "test:postgres": "vitest run tests/distributed/postgres.test.ts tests/distributed/job-log-preview.test.ts tests/distributed/staging-acceptance.test.ts tests/distributed/cloud-workers.test.ts tests/distributed/schema.test.ts tests/distributed/database.test.ts tests/distributed/profile-seed.test.ts tests/distributed/two-step.test.ts tests/distributed/auto-migrate.test.ts tests/distributed/build-cache.test.ts tests/distributed/ci-observations.test.ts tests/distributed/ci-planning.test.ts tests/distributed/github-ci-insights.test.ts tests/distributed/ci-automation.test.ts tests/distributed/ci-investigation.test.ts tests/distributed/ci-health.test.ts tests/distributed/owner-alert-inbox.test.ts tests/distributed/passkeys.test.ts tests/distributed/worker-enrollment.test.ts",
     "test:e2e": "pnpm --filter @self-hosted-ci/web exec playwright test --config ../../playwright.config.ts"
   },
   "dependencies": {

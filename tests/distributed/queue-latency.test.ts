@@ -95,6 +95,8 @@ it.skipIf(!url)(
         run_attempt: 1,
         status: "queued",
         head_branch: "main",
+        head_sha: "a".repeat(40),
+        path: ".github/workflows/ci.yml",
         head_repository: { id: 10 },
         event: "push",
         created_at: startedAt.toISOString(),
@@ -124,12 +126,51 @@ it.skipIf(!url)(
         };
       });
       const remove = vi.fn(async () => {});
+      const composite = "b".repeat(40);
+      const action = "c".repeat(40);
+      const workflow = `jobs:
+  check:
+    steps:
+      - run: pnpm check
+  container-build:
+    steps:
+      - uses: owner/app/composite@${composite}
+`;
+      const files = new Map([
+        [run.path, workflow],
+        [
+          "composite/action.yml",
+          `runs:
+  using: composite
+  steps:
+    - uses: owner/app/docker@${action}
+`,
+        ],
+        ["docker/action.yml", "runs: {using: docker, image: Dockerfile}"],
+      ]);
+      const getContent = vi.fn(async ({ path }: { path: string }) => {
+        const source = files.get(path);
+        if (source === undefined) throw { status: 404 };
+        return {
+          data: {
+            type: "file",
+            encoding: "base64",
+            size: Buffer.byteLength(source),
+            content: Buffer.from(source).toString("base64"),
+          },
+        };
+      });
+      const repositoryAuthorization = vi.fn(async () => ({
+        headers: { authorization: "stub-workflow-token" },
+        request: {},
+      }));
       const github = {
         c: {
           github: { owner: "owner", installation_id: 14 },
           instance: { name: "personal-ci" },
         },
-        api: { request: requestGitHub },
+        api: { request: requestGitHub, rest: { repos: { getContent } } },
+        repositoryAuthorization,
         blockedUntil: 0,
         jit,
         remove,
@@ -221,6 +262,17 @@ it.skipIf(!url)(
       const name = command.payload.name;
       expect(jit).toHaveBeenCalledTimes(1);
       expect(requestGitHub).toHaveBeenCalledTimes(2);
+      expect(repositoryAuthorization).toHaveBeenCalledWith(10, {
+        contents: "read",
+      });
+      expect(getContent).toHaveBeenCalledWith(
+        expect.objectContaining({
+          owner: "owner",
+          repo: "app",
+          ref: run.head_sha,
+          path: run.path,
+        }),
+      );
 
       const ts = Date.now();
       expect(
@@ -269,7 +321,7 @@ it.skipIf(!url)(
           (await db.pool.query("SELECT * FROM job_reservations")).rowCount,
         ).toBe(0),
       );
-      expect(remove).toHaveBeenCalledWith("app", 13);
+      expect(remove).toHaveBeenCalledWith("app", 13, 10);
       const timing = await jobTiming(db, "12");
       expect(timing).toMatchObject({
         stage: "completed",
@@ -287,6 +339,54 @@ it.skipIf(!url)(
       );
       await sync.persistJob(10, 11, 1, { ...job, status: "queued" } as never);
       expect((await jobTiming(db, "12"))?.stage).toBe("completed");
+
+      job.id = 14;
+      job.name = "container-build";
+      job.status = "queued";
+      job.runner_id = 0;
+      job.started_at = job.completed_at = null;
+      expect((await deliver("queued")).status).toBe(202);
+      await vi.waitFor(async () =>
+        expect(
+          (
+            await db.pool.query(
+              "SELECT reason,unschedulable FROM job_scheduling_decisions WHERE job_id=$1",
+              [job.id],
+            )
+          ).rows[0],
+        ).toEqual({
+          reason: expect.stringContaining("Docker action"),
+          unschedulable: true,
+        }),
+      );
+      expect(jit).toHaveBeenCalledTimes(1);
+      expect(getContent.mock.calls.map(([call]) => call)).toEqual(
+        [
+          [run.path, run.head_sha],
+          ["composite/action.yml", composite],
+          ["docker/action.yml", action],
+        ].map(([path, ref]) =>
+          expect.objectContaining({
+            path,
+            ref,
+            repo: "app",
+            owner: "owner",
+            headers: { authorization: "stub-workflow-token" },
+          }),
+        ),
+      );
+      expect(
+        (
+          await db.pool.query(
+            "SELECT 1 FROM job_reservations WHERE job_id=$1",
+            [job.id],
+          )
+        ).rowCount,
+      ).toBe(0);
+      await sync.persistJob(10, 11, 1, {
+        ...job,
+        status: "completed",
+      } as never);
       expect(errors).toEqual([]);
 
       // With the listener disconnected, the same durable hint is recovered by
@@ -295,6 +395,7 @@ it.skipIf(!url)(
       await vi.waitFor(() => expect(signals.connected).toBe(false));
       await vi.waitFor(() => expect(scheduleTask!.busy).toBe(false));
       job.id = 15;
+      job.name = "check";
       job.status = "queued";
       job.runner_id = 0;
       job.started_at = job.completed_at = null;

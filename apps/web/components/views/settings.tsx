@@ -13,6 +13,7 @@ import {
   timeAgo,
 } from "../ui";
 import { RepositoryPolicySettings } from "./repository-policy";
+import { Passkeys } from "./passkeys";
 import { TwoStep } from "./two-step";
 
 export function Settings() {
@@ -50,6 +51,7 @@ export function Settings() {
           "Account & sessions",
           <>
             <TwoStep />
+            <Passkeys />
             <article className="panel">
               <h2>Sessions</h2>
               <ul className="list">

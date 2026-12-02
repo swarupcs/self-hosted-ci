@@ -1,3 +1,5 @@
+import { jobLogPreviewRoutes } from "./job-log-preview.js";
+import { ciHealthRoutes } from "./ci-health.js";
 import { savedRunRoutes } from "./saved-runs.js";
 import { runComparisonRoutes } from "./run-comparison.js";
 import { readinessRoutes } from "./ci-readiness.js";
@@ -7,6 +9,7 @@ import { autoscaleRoutes } from "./autoscaling.js";
 import { shardRoutes } from "./test-shards.js";
 import { releaseVerificationRoutes } from "./release-verification.js";
 import { incidentRoutes } from "./incidents.js";
+import { recordNetworkRecoveryEvidence } from "./network-recovery-evidence.js";
 import { regressionRoutes } from "./regressions.js";
 import {
   preflightRoutes,
@@ -61,6 +64,7 @@ import { inspectWorkflowFile } from "./inventory.js";
 import { HttpError, conflict } from "./errors.js";
 import { publicAuth, sessionRoutes, recentAuth } from "./routes/auth.js";
 import { servers } from "./routes/servers.js";
+import { cloudWorkerKey, cloudWorkerRoutes } from "./cloud-workers.js";
 import { scheduling } from "./routes/scheduling.js";
 import { workerInsights } from "./worker-insights.js";
 import { planningRoutes } from "./planning.js";
@@ -80,6 +84,7 @@ import {
   approveWorkerRollout,
   requestWorkerRollback,
   setWorkerRollout,
+  workerReleaseCatalog,
   workerRolloutStatus,
 } from "./worker-rollout.js";
 import { openapi } from "./openapi.js";
@@ -394,39 +399,55 @@ export function createApp(
         .parse(req.body),
       credential = token();
     const server = await transaction(db, async (c, tx) => {
+      const tokenHash = hash(body.token);
+      // Issuing, redeeming and retiring tokens all lock the worker first.
+      const {
+        rows: [pending],
+      } = await c.query<{ id: string; generation: number }>(
+        `SELECT s.id,s.generation FROM servers s
+         JOIN server_enrollment_tokens t ON t.server_id=s.id
+         WHERE t.token_hash=$1 AND t.used_at IS NULL AND t.expires_at>clock_timestamp()
+         AND s.credential_hash IS NULL AND s.state NOT IN ('revoked','decommissioned')
+         FOR UPDATE OF s`,
+        [tokenHash],
+      );
+      if (!pending) return null;
+
       const tokens = schema.serverEnrollmentTokens;
-      // Single use: redeeming marks the token used in the same atomic statement.
-      const [e] = await tx
+      const [redeemed] = await tx
         .update(tokens)
         .set({ usedAt: sql`now()` })
         .where(
           and(
-            eq(tokens.tokenHash, hash(body.token)),
+            eq(tokens.tokenHash, tokenHash),
+            eq(tokens.serverId, pending.id),
             isNull(tokens.usedAt),
-            gt(tokens.expiresAt, sql`now()`),
+            gt(tokens.expiresAt, sql`clock_timestamp()`),
+            sql`NOT EXISTS (
+              SELECT 1 FROM scheduler_state WHERE key=${cloudWorkerKey} || ${tokens.serverId}::text
+              AND value->>'state' IN ('requested','submitted','booting')
+            )`,
           ),
         )
         .returning({ serverId: tokens.serverId });
-      if (!e) return null;
-      const [s] = await tx
+      if (!redeemed) return null;
+
+      await tx
         .update(schema.servers)
         .set({
           credentialHash: hash(credential),
           credentialExpiresAt: sql`now() + interval '90 days'`,
           state: "standby",
         })
-        .where(
-          and(
-            eq(schema.servers.id, e.serverId),
-            notInArray(schema.servers.state, ["revoked", "decommissioned"]),
-          ),
-        )
-        .returning({
-          id: schema.servers.id,
-          generation: schema.servers.generation,
-        });
-      if (s) await audit(c, "agent", "agent.enrolled", e.serverId);
-      return s ?? null;
+        .where(eq(schema.servers.id, pending.id));
+      await tx
+        .update(tokens)
+        .set({ usedAt: sql`now()` })
+        .where(and(eq(tokens.serverId, pending.id), isNull(tokens.usedAt)));
+      await audit(c, "agent", "agent.enrolled", pending.id, {
+        generation: pending.generation,
+      });
+      return pending;
     });
     if (!server) {
       await transaction(db, (c) =>
@@ -468,10 +489,12 @@ export function createApp(
     const ack = await transaction(db, async (c) => {
       const previous = (
         await c.query(
-          "SELECT capabilities,heartbeat_at,agent_state FROM servers WHERE id=$1 FOR UPDATE",
-          [s.id],
+          `SELECT capabilities,heartbeat_at,agent_state FROM servers
+           WHERE id=$1 AND generation=$2 AND state NOT IN ('revoked','decommissioned') FOR UPDATE`,
+          [s.id, s.generation],
         )
       ).rows[0];
+      if (!previous) throw new HttpError(401, "Worker authorization changed");
       const now = Date.now();
       const existing = hostResourcesSchema.safeParse(
         previous?.agent_state?.hostResources,
@@ -496,10 +519,15 @@ export function createApp(
         [
           s.id,
           JSON.stringify(data.capabilities),
-          data.agent || hostResources || data.runtimeStorage
+          data.agent ||
+          hostResources ||
+          data.runtimeStorage ||
+          data.workerProfiles
             ? JSON.stringify({
                 ...data.agent,
+                reportedRunnerCount: data.runners.length,
                 hostResources,
+                workerProfiles: data.workerProfiles,
                 runtimeStorage: data.runtimeStorage && {
                   ...data.runtimeStorage,
                   observedAt: now,
@@ -513,6 +541,14 @@ export function createApp(
         for (const event of transition.events)
           await audit(c, `worker:${s.id}`, event, s.id);
       }
+      await recordNetworkRecoveryEvidence(
+        c,
+        s.id,
+        s.generation,
+        previous.capabilities,
+        data.capabilities,
+        now,
+      );
       // Telemetry is sampled once per minute per server to bound PostgreSQL growth.
       await c.query(
         "INSERT INTO server_metrics(server_id,data) SELECT $1,$2 WHERE NOT EXISTS(SELECT 1 FROM server_metrics WHERE server_id=$1 AND created_at>now()-interval '55 seconds')",
@@ -669,6 +705,7 @@ export function createApp(
       runnerIOResourceSupport: true,
       hostResourceIntervalSeconds: env.AGENT_HOST_RESOURCE_INTERVAL_SECONDS,
       runtimeStorageSupported: true,
+      workerProfilesSupported: true,
       workerUpgradeSupported: true,
       workerRollbackSupported: true,
       commandWaitSeconds:
@@ -871,10 +908,12 @@ export function createApp(
     await transaction(db, async (c) => {
       const s = (
         await c.query(
-          "SELECT credential_hash FROM servers WHERE id=$1 FOR UPDATE",
-          [res.locals.server.id],
+          `SELECT credential_hash FROM servers WHERE id=$1 AND generation=$2
+           AND credential_hash IS NOT NULL AND state NOT IN ('revoked','decommissioned') FOR UPDATE`,
+          [res.locals.server.id, res.locals.server.generation],
         )
       ).rows[0];
+      if (!s) throw new HttpError(401, "Worker authorization changed");
       await c.query(
         "INSERT INTO server_credentials VALUES($1,$2,now()+interval '5 minutes') ON CONFLICT(token_hash) DO NOTHING",
         [s.credential_hash, res.locals.server.id],
@@ -924,6 +963,9 @@ export function createApp(
     next();
   });
   admin.use(sessionRoutes(db, env, cookie));
+  admin.get("/worker-rollout/releases", async (_req, res) =>
+    res.json({ items: await workerReleaseCatalog(db) }),
+  );
   admin.get("/worker-rollout", async (_req, res) =>
     res.json(await workerRolloutStatus(db)),
   );
@@ -1285,10 +1327,12 @@ export function createApp(
   });
   admin.use(actions(db, sync));
   admin.use(insights(db, env));
+  admin.use(ciHealthRoutes(db));
   admin.use(readinessRoutes(db, env, sync));
   admin.use(serviceTargetRoutes(db));
   admin.use(cacheAdministration(db, buildCache, recentAuth(env)));
   admin.use(failureRoutes(db, sync));
+  admin.use(jobLogPreviewRoutes(db, sync));
   admin.use(observationViews(db));
   admin.use(performanceRoutes(db, sync));
   admin.use(scheduling(db, env));
@@ -1311,6 +1355,7 @@ export function createApp(
   admin.use(driftReview(db, env, sync));
   admin.use(operatorAdministration(db, env));
   admin.use(servers(db, env, crypt, scheduler));
+  admin.use(cloudWorkerRoutes(db, env));
   admin.use(repositoryPolicyRoutes(db, env, sync));
   admin.use(repositories(db, env, sync));
   admin.use(operations(db, crypt));

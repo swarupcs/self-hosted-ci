@@ -5,6 +5,7 @@ import {
   saveRoutingReport,
 } from "./runner-routing.js";
 import { sanitizeLog } from "./failure-evidence.js";
+import { workflowJobCheckRunId } from "./github-check-run.js";
 import { jobStage } from "./github-hints.js";
 import { audit } from "./queue.js";
 import {
@@ -71,6 +72,7 @@ type WorkflowRun = Pick<
 > & {
   id: number | bigint;
   workflow_id: number | bigint;
+  path?: string;
   head_repository?: { id: number | bigint } | null;
 };
 type GithubJob = Awaited<
@@ -90,6 +92,7 @@ type WorkflowJob = Pick<
   | "steps"
 > & {
   id: number | bigint;
+  check_run_url?: string;
   runner_id?: number | bigint | null;
   runner_group_name?: string | null;
 };
@@ -120,6 +123,7 @@ export class GitHubSync {
         created_at: run.created_at,
         updated_at: run.updated_at,
         head_sha: run.head_sha,
+        path: run.path,
       },
     };
     await this.db.orm
@@ -151,6 +155,7 @@ export class GitHubSync {
     const metadata = {
       name: sanitizeLog(job.name).slice(0, 255),
       html_url: job.html_url,
+      check_run_id: workflowJobCheckRunId(job.check_run_url),
       execution_visibility: visibility,
       github_hosted:
         job.runner_group_name === "GitHub Actions" &&
@@ -193,7 +198,8 @@ export class GitHubSync {
           target: table.id,
           set: {
             ...values,
-            metadata: sql`${table.metadata} || jsonb_strip_nulls(${JSON.stringify(metadata)}::jsonb)
+            metadata: sql`(CASE WHEN ${table.attempt}=${values.attempt} THEN ${table.metadata}
+              ELSE ${table.metadata}-'check_run_id' END) || jsonb_strip_nulls(${JSON.stringify(metadata)}::jsonb)
               || CASE WHEN ${table.attempt}=${values.attempt} AND ${table.metadata} ? 'execution_visibility'
                  THEN jsonb_build_object('execution_visibility',${table.metadata}->'execution_visibility') ELSE '{}'::jsonb END`,
             updatedAt: sql`now()`,

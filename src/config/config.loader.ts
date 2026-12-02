@@ -1,6 +1,6 @@
 import { lstatSync, readFileSync, statSync } from "node:fs";
 import { z } from "zod";
-import { parse } from "yaml";
+import { parseDocument } from "yaml";
 import { configSchema } from "./config.schema.js";
 export function loadConfig(
   path = process.env.CONFIG_PATH ?? "/etc/self-hosted-ci/config.yaml",
@@ -21,10 +21,18 @@ export function loadConfig(
           "Installed YAML must be a root-owned file without group or other write access",
         );
     }
-    data = parse(readFileSync(path, "utf8"));
+    const document = parseDocument(readFileSync(path, "utf8"));
+    const issue = document.errors[0];
+    if (issue) {
+      const line = issue.linePos?.[0]?.line;
+      throw new ConfigError(
+        `Invalid YAML at ${JSON.stringify(path)}${line ? ` (line ${line})` : ""}`,
+      );
+    }
+    data = document.toJS();
   } catch (error) {
     if (error instanceof ConfigError) throw error;
-    throw new ConfigError("Cannot read or parse YAML configuration");
+    throw fileError("Worker configuration", path, error);
   }
 
   const raw = z
@@ -38,7 +46,9 @@ export function loadConfig(
     })
     .safeParse(data);
   if (!raw.success)
-    throw new ConfigError("Invalid YAML configuration structure");
+    throw new ConfigError(
+      `Invalid YAML configuration structure at ${JSON.stringify(path)}`,
+    );
   const github = raw.data.github;
   const owner = process.env.GITHUB_OWNER;
   const installation = process.env.GITHUB_INSTALLATION_ID;
@@ -75,9 +85,30 @@ export function positiveId(value: string | undefined, field: string) {
   return id;
 }
 
+function fileError(setting: string, path: string, error: unknown) {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  const reason =
+    code === "ENOENT"
+      ? "file is missing"
+      : code === "EACCES" || code === "EPERM"
+        ? "permission denied"
+        : "file could not be read";
+  return new ConfigError(`${setting} at ${JSON.stringify(path)}: ${reason}`);
+}
+
 export function privateKey(path: string) {
-  const st = statSync(path);
-  if (process.platform === "linux" && (st.mode & 0o077) !== 0)
-    throw new Error("Private key must have mode 0600 or 0400");
-  return readFileSync(path, "utf8");
+  try {
+    const st = statSync(path);
+    if (
+      !st.isFile() ||
+      (process.platform === "linux" && (st.mode & 0o077) !== 0)
+    )
+      throw new ConfigError(
+        `GITHUB_PRIVATE_KEY_PATH at ${JSON.stringify(path)} must be a regular file with mode 0600 or stricter`,
+      );
+    return readFileSync(path, "utf8");
+  } catch (error) {
+    if (error instanceof ConfigError) throw error;
+    throw fileError("GITHUB_PRIVATE_KEY_PATH", path, error);
+  }
 }

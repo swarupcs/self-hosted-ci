@@ -162,8 +162,10 @@ workloads remain outside the upgrade service's scope.
 
 ## Maintenance windows, concurrency, and operator rollback
 
-When approving a release in Scheduling, enter a concurrency limit from 1 to
-10 and, optionally, a daily maintenance window in UTC. Use `HH:mm` for both
+When approving a release in Scheduling, select one or two signed
+`*.manifest.json` files and enter the worker IDs in rollout order. Enter a
+concurrency limit from 1 to 10 and, optionally, a daily maintenance window in UTC.
+Use `HH:mm` for both
 ends. For example, `23:00` to `01:00` spans midnight. Blank times allow starts
 at any hour, and concurrency defaults to one. The first worker is always a
 canary. Once it reports a healthy committed installation, the controller can
@@ -175,8 +177,8 @@ For automated publishing, set the optional GitHub variable
 `WORKER_RELEASE_ROLLOUT_POLICY`. An example value is
 `{"concurrency":2,"window":{"start":"23:00","end":"01:00"}}`.
 
-Select **Roll back worker** in Scheduling and supply the worker ID and the
-signed manifest for an older compatible release whose archive is still
+Select **Roll back worker** in Scheduling and choose the worker and an older
+compatible release whose archive is still
 available. This requires recent administrator authentication. The worker
 must be on a committed release and eligible for scheduling so that the
 controller can drain it. The installer validates the signed archive and
@@ -185,3 +187,18 @@ denied. The higher sequence remains recorded as the minimum for subsequent
 ordinary upgrades. Deploy the updated agent and installer to a worker before
 using this rollback control on it. An older rollback target may require a
 normal upgrade before the control can be used on that worker again.
+
+The dashboard rollback form lists manifests retained from signed rollout approvals made after this update. The API verifies the selected manifest again and checks architecture, sequence and revocation. Previously issued signed manifests can still be submitted through the existing API for older releases missing from the picker.
+
+## Stage a catalog release on one worker
+
+Pause or drain the worker and wait for its local scheduling status and runner
+cleanup to be confirmed. Open **Servers → worker → Configuration → Upgrade
+agent** and choose a previously approved release for that architecture with a
+sequence newer than the installed release. Confirm your identity when prompted.
+The API verifies the retained signature against its current public key and
+blocks revoked releases, workers participating in a rollout, and duplicate live
+upgrade commands. The worker independently verifies the signature, artifact
+checksum, platform compatibility, and authorization. Resume the worker after
+installation is confirmed. **Stage manifest file** accepts a reviewed signed
+manifest for an older publication outside the catalog.

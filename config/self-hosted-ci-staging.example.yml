@@ -1,0 +1,122 @@
+name: Self-hosted CI staging smoke
+on:
+  workflow_dispatch:
+    inputs:
+      architecture:
+        description: Native worker architecture
+        type: choice
+        required: true
+        options:
+          - amd64
+          - arm64
+      hold_seconds:
+        description: Keep the source smoke running for a switch exercise
+        type: choice
+        default: "0"
+        options: ["0", "60", "120"]
+permissions:
+  contents: read
+jobs:
+  amd64:
+    name: Managed worker smoke (amd64)
+    if: >-
+      inputs.architecture == 'amd64' &&
+      github.event.repository.private &&
+      github.ref_protected &&
+      github.ref_name == github.event.repository.default_branch &&
+      vars.SELF_HOSTED_CI_STAGING_REPOSITORY_ID == format('{0}', github.repository_id)
+    runs-on: [self-hosted, linux, personal-ci, node, x64]
+    timeout-minutes: 5
+    steps: &smoke
+      - name: Verify managed runner
+        shell: bash
+        env:
+          SMOKE_ARCH: ${{ inputs.architecture }}
+        run: |
+          set -euo pipefail
+          test "$(uname -s)" = Linux
+          test "$(id -u)" != 0
+          case "$SMOKE_ARCH" in
+            amd64) test "$(uname -m)" = x86_64 ;;
+            arm64) test "$(uname -m)" = aarch64 ;;
+            *) exit 1 ;;
+          esac
+          test "$(node -p 'process.versions.node.split(".")[0]')" = 24
+          probe=$(mktemp "${GITHUB_WORKSPACE:?}/.ci-acceptance.XXXXXXXX")
+          trap 'rm -f -- "$probe"' EXIT
+          printf '%s\n' "$GITHUB_RUN_ID:$GITHUB_RUN_ATTEMPT" > "$probe"
+          test "$(cat -- "$probe")" = "$GITHUB_RUN_ID:$GITHUB_RUN_ATTEMPT"
+          printf 'Verified a non-root Linux Node 24 worker on %s.\n' "$SMOKE_ARCH" >> "$GITHUB_STEP_SUMMARY"
+      - name: Verify runner isolation
+        shell: bash
+        run: |
+          set -euo pipefail
+          node <<'JS'
+          const { lstatSync, readFileSync } = require("node:fs");
+          const check = (ok, message) => {
+            if (!ok) throw new Error(message);
+          };
+          const read = (path) => readFileSync(path, "utf8").trim();
+          const status = read("/proc/self/status");
+          for (const cap of ["CapPrm", "CapEff", "CapBnd"]) {
+            check(new RegExp("^" + cap + ":\\s+0+$", "m").test(status), cap + " must be zero");
+          }
+          check(/^NoNewPrivs:\s+1$/m.test(status), "NoNewPrivs is disabled");
+          check(/^Seccomp:\s+2$/m.test(status), "Seccomp filtering is inactive");
+          const mounts = read("/proc/mounts").split("\n").map((line) => line.split(" "));
+          function mounted(path, filesystem, flags) {
+            const entry = mounts.find((row) => row[1] === path);
+            return entry && (!filesystem || entry[2] === filesystem) &&
+              flags.every((flag) => entry[3]?.split(",").includes(flag));
+          }
+          check(mounted("/", null, ["ro"]), "Root filesystem is writable");
+          check(mounted("/runner", "tmpfs", ["rw", "nosuid", "nodev"]), "Runner workspace mount is unconfined");
+          check(mounted("/tmp", "tmpfs", ["rw", "nosuid", "nodev", "noexec"]), "Temporary mount is unconfined");
+          const positive = (value) => /^[1-9][0-9]*$/.test(value);
+          const cgroup = (name) => read("/sys/fs/cgroup/" + name);
+          const memory = cgroup("memory.max");
+          const expectedMemory = Number(process.env.CI_RUNNER_MEMORY_MB) * 1024 * 1024;
+          check(positive(memory) && Number(memory) === expectedMemory, "Runner memory limit differs from its profile");
+          const [quota, period] = cgroup("cpu.max").split(/\s+/);
+          check(positive(quota) && positive(period) &&
+            Math.abs(Number(quota) / Number(period) - Number(process.env.CI_RUNNER_CPU_LIMIT)) < 0.0001,
+            "Runner CPU limit differs from its profile");
+          check(positive(cgroup("pids.max")), "Runner process count is unbounded");
+          for (const path of [
+            "/var/run/docker.sock",
+            "/run/docker.sock",
+            "/run/self-hosted-ci-runtime/broker.sock",
+            "/var/lib/self-hosted-ci-agent/identity.json",
+            "/etc/self-hosted-ci/github-app.pem",
+          ]) {
+            try {
+              lstatSync(path);
+              throw new Error("Unexpected host entry visible in the runner: " + path);
+            } catch (error) {
+              if (error.code !== "ENOENT") throw error;
+            }
+          }
+          JS
+          printf '%s\n' 'Verified runner mount, capability, seccomp, cgroup and host-entry restrictions.' >> "$GITHUB_STEP_SUMMARY"
+      - name: Hold source smoke for switch
+        if: inputs.hold_seconds != '0'
+        shell: bash
+        env:
+          HOLD_SECONDS: ${{ inputs.hold_seconds }}
+        run: |
+          set -euo pipefail
+          case "$HOLD_SECONDS" in
+            60|120) sleep "$HOLD_SECONDS" ;;
+            *) exit 1 ;;
+          esac
+  arm64:
+    name: Managed worker smoke (arm64)
+    if: >-
+      inputs.architecture == 'arm64' &&
+      github.event.repository.private &&
+      github.ref_protected &&
+      github.ref_name == github.event.repository.default_branch &&
+      vars.SELF_HOSTED_CI_STAGING_REPOSITORY_ID == format('{0}', github.repository_id)
+    runs-on: [self-hosted, linux, personal-ci, node, arm64]
+    timeout-minutes: 5
+    steps: *smoke

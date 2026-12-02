@@ -13,6 +13,7 @@ import type { Store } from "../database/client.js";
 
 export class GitHub {
   api: Octokit;
+  private readonly appAuthentication: boolean;
   blockedUntil = 0;
   lastSuccess = 0;
   constructor(
@@ -20,10 +21,28 @@ export class GitHub {
     api?: Octokit,
     rateLimitReserve = 100,
   ) {
+    this.appAuthentication = api === undefined;
     this.api =
       api ??
       new Octokit({
-        authStrategy: createAppAuth,
+        authStrategy: (options: Parameters<typeof createAppAuth>[0]) => {
+          const authenticate = createAppAuth(options);
+          const appHook = authenticate.hook;
+          authenticate.hook = (request, route, parameters) => {
+            const endpoint =
+              typeof route === "string"
+                ? request.endpoint.merge(route, parameters)
+                : request.endpoint.merge(route);
+            if (
+              endpoint.url &&
+              endpoint.request?.scopedRepositoryAuthorization &&
+              endpoint.headers.authorization
+            )
+              return request({ ...endpoint, url: endpoint.url });
+            return appHook(request, route, parameters);
+          };
+          return authenticate;
+        },
         auth: {
           appId: positiveId(process.env.GITHUB_APP_ID, "GITHUB_APP_ID"),
           installationId: c.github.installation_id,
@@ -227,6 +246,42 @@ export class GitHub {
       })();
     }
   }
+  /** Keep fleet discovery on the installation client and bind runner writes to one repository. */
+  async repositoryAuthorization(
+    repositoryId: number,
+    permissions: {
+      administration?: "read" | "write";
+      actions?: "read" | "write";
+      contents?: "read" | "write";
+    },
+  ) {
+    if (!Number.isSafeInteger(repositoryId) || repositoryId <= 0)
+      throw new Error(
+        "GitHub authorization requires an immutable repository ID",
+      );
+    if (!this.appAuthentication) return undefined;
+    if (Date.now() < this.blockedUntil)
+      throw new Error("GitHub API budget temporarily exhausted");
+    try {
+      const auth = (await this.api.auth({
+        type: "installation",
+        repositoryIds: [repositoryId],
+        permissions,
+      })) as { token?: string };
+      if (!auth.token) throw new Error("Installation token unavailable");
+      return {
+        headers: { authorization: `token ${auth.token}` },
+        request: { scopedRepositoryAuthorization: true },
+      };
+    } catch (error) {
+      const status = (error as { status?: number }).status;
+      if (status === 429 || status === 403 || status === 401)
+        this.blockedUntil = Math.max(this.blockedUntil, Date.now() + 60_000);
+      throw Object.assign(new Error("GitHub repository authorization failed"), {
+        status,
+      });
+    }
+  }
   async jit(
     repo: string,
     name: string,
@@ -234,9 +289,13 @@ export class GitHub {
     repositoryId: number,
   ) {
     const { owner } = this.c.github;
+    const authorization = await this.repositoryAuthorization(repositoryId, {
+      administration: "write",
+    });
     const { data } = await this.api.request("GET /repos/{owner}/{repo}", {
       owner,
       repo,
+      ...authorization,
     });
     // Repository-level JIT configuration can take any compatible job. Never register
     // one against a public repository, a reused name, or an unverified GitHub scope.
@@ -265,22 +324,36 @@ export class GitHub {
           runner_group_id: 1,
           labels,
           work_folder: "_work",
+          ...authorization,
         },
       )
     ).data;
   }
-  async runners(repo: string) {
+  async runners(repo: string, repositoryId?: number) {
+    const authorization =
+      repositoryId === undefined
+        ? undefined
+        : await this.repositoryAuthorization(repositoryId, {
+            administration: "read",
+          });
     return this.api.paginate("GET /repos/{owner}/{repo}/actions/runners", {
       owner: this.c.github.owner,
       repo,
       per_page: 100,
+      ...authorization,
     });
   }
-  async remove(repo: string, id: number) {
+  async remove(repo: string, id: number, repositoryId?: number) {
+    const authorization =
+      repositoryId === undefined
+        ? undefined
+        : await this.repositoryAuthorization(repositoryId, {
+            administration: "write",
+          });
     try {
       await this.api.request(
         "DELETE /repos/{owner}/{repo}/actions/runners/{runner_id}",
-        { owner: this.c.github.owner, repo, runner_id: id },
+        { owner: this.c.github.owner, repo, runner_id: id, ...authorization },
       );
     } catch (e) {
       if ((e as any).status !== 404) throw e;

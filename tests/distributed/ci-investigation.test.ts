@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { database, migrate } from "../../packages/database/src/index.js";
 import { createApp } from "../../apps/api/src/app.js";
 import { envSchema } from "../../apps/api/src/config.js";
@@ -22,8 +22,55 @@ it.skipIf(!url)(
       COMMAND_ENCRYPTION_KEY: "ab".repeat(32),
       WEB_ORIGINS: origin,
     });
+    const commit = "a".repeat(40);
+    const workflow = ".github/workflows/ci.yml";
+    const files: Record<string, string> = {
+      [workflow]: `on: push
+jobs:
+  nested:
+    runs-on: [self-hosted, linux, personal-ci, node]
+    steps:
+      - uses: ./actions/composite
+  plain:
+    runs-on: [self-hosted, linux, personal-ci, node]
+    steps:
+      - run: pnpm test`,
+      "actions/composite/action.yml":
+        "runs: {using: composite, steps: [{uses: ./actions/docker}]}",
+      "actions/docker/action.yml": "runs: {using: docker, image: Dockerfile}",
+    };
+    const refs: string[] = [];
     const sync = {
-      github: { c: { instance: { name: "personal-ci" } } },
+      github: {
+        c: { instance: { name: "personal-ci" }, github: { owner: "example" } },
+        api: {
+          rest: {
+            repos: {
+              getBranch: async () => ({ data: { commit: { sha: commit } } }),
+              getContent: async ({
+                path,
+                ref,
+              }: {
+                path: string;
+                ref: string;
+              }) => {
+                if (path === "") return { data: [] };
+                refs.push(ref);
+                const file = files[path]!;
+                return {
+                  data: {
+                    sha: "b".repeat(40),
+                    type: "file",
+                    size: Buffer.byteLength(file),
+                    encoding: "base64",
+                    content: Buffer.from(file).toString("base64"),
+                  },
+                };
+              },
+            },
+          },
+        },
+      },
     } as unknown as GitHubSync;
     try {
       await root.pool.query(`CREATE SCHEMA ${space}`);
@@ -277,6 +324,90 @@ it.skipIf(!url)(
       await get("incidents/35/report.md").expect(404);
       await get("runs/20/comparison/options").expect(404);
       await write("delete", "saved-runs/20").expect(204);
+      await db.pool.query(
+        "INSERT INTO repositories(id,name,eligible,metadata,policy) VALUES(13,'actions-fixture',true,$1,$2)",
+        [
+          { private: true, visibility: "private", default_branch: "main" },
+          policy,
+        ],
+      );
+      await db.pool.query(
+        "INSERT INTO workflows(id,repo_id,name,path,state) VALUES(701,13,'CI',$1,'active')",
+        [workflow],
+      );
+      const external = "fixture-public/action@" + "c".repeat(40);
+      files[workflow] += "\n      - uses: " + external;
+      const onboarding = await get("repositories/13/onboarding").expect(200);
+      expect(refs).toEqual([commit, commit, commit]);
+      expect(onboarding.body.actionReport).toMatchObject({
+        commit,
+        complete: false,
+        canInspectPublicActions: true,
+        publicInspectionRequested: false,
+        findings: expect.arrayContaining([
+          expect.objectContaining({
+            job: "nested",
+            status: "docker",
+            workflow,
+          }),
+        ]),
+      });
+      expect(onboarding.body.workflows[0].jobs).toMatchObject([
+        {
+          name: "nested",
+          supportedRoute: false,
+          reasons: ["Docker actions are unsupported"],
+        },
+        { name: "plain", supportedRoute: true },
+      ]);
+      const publicFetch = vi.fn(async (url: string, init: RequestInit) => {
+        expect(url).toBe(
+          "https://api.github.com/repos/fixture-public/action/contents/action.yml?ref=" +
+            "c".repeat(40),
+        );
+        expect(init.credentials).toBe("omit");
+        expect(new Headers(init.headers).has("Authorization")).toBe(false);
+        const manifest = "runs: {using: docker, image: Dockerfile}";
+        return Response.json({
+          type: "file",
+          encoding: "base64",
+          size: Buffer.byteLength(manifest),
+          content: Buffer.from(manifest).toString("base64"),
+        });
+      });
+      vi.stubGlobal("fetch", publicFetch);
+      try {
+        await app
+          .get("/api/v1/repositories/13/onboarding?publicActions=1")
+          .expect(401);
+        expect(publicFetch).not.toHaveBeenCalled();
+        const expanded = await get(
+          "repositories/13/onboarding?publicActions=1",
+        ).expect(200);
+        expect(publicFetch).toHaveBeenCalledTimes(1);
+        expect(expanded.headers["cache-control"]).toBe("private, no-store");
+        expect(expanded.body.actionReport).toMatchObject({
+          complete: true,
+          publicInspectionRequested: true,
+          findings: expect.arrayContaining([
+            {
+              workflow,
+              job: "plain",
+              reference: external,
+              scope: "public",
+              runtime: "docker",
+              status: "docker",
+            },
+          ]),
+        });
+        expect(expanded.body.workflows[0].jobs[1]).toMatchObject({
+          name: "plain",
+          supportedRoute: false,
+          reasons: ["Docker actions are unsupported"],
+        });
+      } finally {
+        vi.unstubAllGlobals();
+      }
     } finally {
       await db.pool.end();
       await root.pool.query(`DROP SCHEMA IF EXISTS ${space} CASCADE`);

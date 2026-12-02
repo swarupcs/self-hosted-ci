@@ -10,10 +10,11 @@ import {
 import { pendingSwitchStates } from "@self-hosted-ci/shared";
 import { audit, enqueue } from "./queue.js";
 import type { cipher } from "./crypto.js";
-import { conflict } from "./errors.js";
+import { conflict, HttpError } from "./errors.js";
 import { readSettings, workerHealth } from "./scheduler.js";
 
 const rolloutKey = "worker-release-rollout";
+const catalogPrefix = "worker-release-catalog:";
 const approval = z.strictObject({
   manifests: z
     .array(releaseEnvelope)
@@ -80,6 +81,75 @@ export async function workerRolloutStatus(db: DB) {
   ).rows[0];
   return row ? rolloutSchema.parse(row.value) : null;
 }
+export async function workerReleaseCatalog(
+  db: DB,
+  architecture?: string,
+  afterSequence = 0,
+) {
+  const rows = (
+    await db.pool.query(
+      `SELECT value FROM scheduler_state s WHERE key LIKE $1
+      AND ($2::text IS NULL OR value->'document'->>'architecture'=$2)
+      AND (value->'document'->>'sequence')::bigint > $3
+      AND NOT EXISTS (
+      SELECT 1 FROM scheduler_state revoked
+      WHERE revoked.key='worker-release-revoked:' || (s.value->'document'->>'id'))
+      ORDER BY (value->'document'->>'sequence')::bigint DESC, key LIMIT 100`,
+      [catalogPrefix + "%", architecture ?? null, afterSequence],
+    )
+  ).rows;
+  return rows.flatMap(({ value }) => {
+    const parsed = releaseEnvelope.safeParse(value);
+    if (!parsed.success) return [];
+    const { id, version, architecture, sequence, build } = parsed.data.document;
+    return [{ id, version, architecture, sequence, commit: build?.commit }];
+  });
+}
+
+export async function resolveCatalogUpgrade(
+  c: PoolClient,
+  keyFile: string | undefined,
+  workerId: string,
+  releaseId: string,
+) {
+  if (!keyFile)
+    throw new HttpError(
+      503,
+      "Configure the worker release public key before staging a catalog release",
+    );
+  const rollout = await load(c);
+  if (
+    rollout?.current?.id === workerId ||
+    rollout?.parallel.some((worker) => worker.id === workerId) ||
+    (rollout?.status === "running" &&
+      rollout.workers.includes(workerId) &&
+      !rollout.finished.includes(workerId))
+  )
+    throw conflict("This worker is part of an in-progress rollout");
+  const { rows } = await c.query(
+    `SELECT value FROM scheduler_state WHERE key=$1 AND NOT EXISTS (
+       SELECT 1 FROM scheduler_state WHERE key=$2)`,
+    [catalogPrefix + releaseId, "worker-release-revoked:" + releaseId],
+  );
+  if (!rows.length)
+    throw conflict("Selected release is unavailable or revoked");
+  const publicKey = await readFile(keyFile, "utf8");
+  try {
+    const release = verifyReleaseSignature(rows[0].value, publicKey);
+    if (
+      release.document.id === releaseId &&
+      release.document.build?.architecture === release.document.architecture &&
+      release.document.artifactBytes
+    )
+      return release;
+  } catch {
+    // A previously approved release can become untrusted after key rotation.
+  }
+  throw conflict(
+    "Selected release could not be verified with the current release key",
+  );
+}
+
 export async function approveWorkerRollout(
   db: DB,
   keyFile: string,
@@ -124,6 +194,24 @@ export async function approveWorkerRollout(
       parallel: [],
       failedParallel: [],
     };
+    for (const manifest of requested.manifests) {
+      const key = catalogPrefix + manifest.document.id;
+      const existing = (
+        await c.query("SELECT value FROM scheduler_state WHERE key=$1", [key])
+      ).rows[0];
+      if (
+        existing &&
+        JSON.stringify(releaseEnvelope.parse(existing.value)) !==
+          JSON.stringify(manifest)
+      )
+        throw conflict(
+          "Release ID already belongs to a different signed manifest",
+        );
+      await c.query(
+        "INSERT INTO scheduler_state(key,value) VALUES($1,$2) ON CONFLICT DO NOTHING",
+        [key, manifest],
+      );
+    }
     await save(c, rollout);
     await audit(c, actor, "worker.release.approved", first.id, {
       commit: first.build?.commit,
@@ -214,14 +302,21 @@ export async function requestWorkerRollback(
   const input = z
     .strictObject({
       worker: z.uuid(),
-      manifest: releaseEnvelope,
+      manifest: releaseEnvelope.optional(),
+      releaseId: z.uuid().optional(),
       window: workerRolloutPolicy.shape.window,
     })
+    .refine((value) => !!value.manifest !== !!value.releaseId)
     .parse(body);
-  const release = verifyReleaseSignature(
-    input.manifest,
-    await readFile(keyFile, "utf8"),
-  );
+  const raw =
+    input.manifest ??
+    (
+      await db.pool.query("SELECT value FROM scheduler_state WHERE key=$1", [
+        catalogPrefix + input.releaseId,
+      ])
+    ).rows[0]?.value;
+  if (!raw) throw conflict("Selected release is unavailable");
+  const release = verifyReleaseSignature(raw, await readFile(keyFile, "utf8"));
   if (
     !release.document.build ||
     !release.document.artifactBytes ||
@@ -376,7 +471,9 @@ export async function advanceWorkerRollout(
             id,
             current.original,
           ]);
-          await enqueue(c, crypt, id, worker.generation, { type: "RESUME" });
+          const resumeCommand = await enqueue(c, crypt, id, worker.generation, {
+            type: "RESUME",
+          });
           await c.query(
             `INSERT INTO scheduler_state(key,value) VALUES($1,$2)
              ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=now()`,
@@ -392,6 +489,16 @@ export async function advanceWorkerRollout(
           removeAttempt();
           await audit(c, "scheduler", "worker.rollout.completed_worker", id, {
             release: release.document.id,
+            commit: installed.commit,
+            version: installed.version,
+            artifactSha256: release.document.sha256,
+            sequence: release.document.sequence,
+            installedSequence: installed.sequence,
+            generation: current.generation,
+            command: current.command,
+            resumeCommand,
+            restoredState: current.original,
+            ...(rollout.rollbackFrom && { rollbackFrom: rollout.rollbackFrom }),
           });
           return;
         }

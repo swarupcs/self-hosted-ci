@@ -82,20 +82,29 @@ it.skipIf(!url)(
       BLOCKED_CHECKS_REPOS: "10",
       WORKFLOW_PREFLIGHT_REPOS: "10",
       RELEASE_ATTESTATION_PUBLIC_KEY_FILE: keyFile,
+      RELEASE_PUBLISH_REPOS: "10",
+      RELEASE_FINALIZE_REPOS: "10",
+      RELEASE_REGISTRY_REPOS: "10",
+      RELEASE_REGISTRY_ORIGIN: "https://registry.example.test",
+      RELEASE_REGISTRY_NAMESPACE: "ci",
+      RELEASE_REGISTRY_AUTHORIZATION: "Basic fixture",
     });
     const create = vi.fn(async () => ({ data: { id: 400 } }));
     const update = vi.fn(async () => ({ data: { id: 400 } }));
-    const getContent = vi.fn(async () => ({
+    const path = ".github/workflows/ci.yml";
+    const action = ".github/actions/build/action.yml";
+    const getContent = vi.fn(async ({ path: file }: { path: string }) => ({
       data: {
         type: "file",
         encoding: "base64",
         size: 160,
         content: Buffer.from(
-          "on: push\njobs:\n  build:\n    runs-on: [self-hosted, linux, personal-ci, missing]\n    steps:\n      - run: echo hello\n",
+          file === action
+            ? "runs: {using: docker, image: Dockerfile}"
+            : "on: push\njobs:\n  build:\n    runs-on: [self-hosted, linux, personal-ci, missing]\n    steps:\n      - uses: ./.github/actions/build\n",
         ).toString("base64"),
       },
     }));
-    const path = ".github/workflows/ci.yml";
     const pr = {
       base: {
         repo: { id: 10, private: true },
@@ -105,6 +114,27 @@ it.skipIf(!url)(
       head: { sha: src },
       changed_files: 1,
     };
+    let draft = false,
+      tagTarget = src,
+      notes = "Reviewed notes";
+    const assets: {
+      id: number;
+      name: string;
+      digest: string;
+      state: string;
+    }[] = [];
+    const finalize = vi.fn(async () => {
+      draft = false;
+      throw Object.assign(new Error("lost response"), { status: 502 });
+    });
+    const upload = vi.fn(
+      async ({ name, data }: { name: string; data: Buffer }) => {
+        expect(data.toString()).toBe(archive);
+        const asset = { id: 5, name, digest, state: "uploaded" };
+        assets.push(asset);
+        return { data: asset };
+      },
+    );
     const github = {
       blockedUntil: 0,
       c: {
@@ -112,6 +142,7 @@ it.skipIf(!url)(
         instance: { name: "personal-ci" },
       },
       api: {
+        paginate: async () => assets,
         request: async (route: string, params: { job_id?: number }) => ({
           headers: {
             location:
@@ -134,6 +165,23 @@ it.skipIf(!url)(
           repos: {
             get: async () => ({ data: { id: 10, private: true } }),
             getContent,
+            getRelease: async () => ({
+              data: {
+                id: 4,
+                draft,
+                tag_name: "v1.0.0",
+                target_commitish: src,
+                body: notes,
+              },
+            }),
+            listReleaseAssets: async () => ({ data: assets }),
+            uploadReleaseAsset: upload,
+            updateRelease: finalize,
+          },
+          git: {
+            getRef: async () => ({
+              data: { object: { type: "commit", sha: tagTarget } },
+            }),
           },
           actions: {
             getArtifact: async () => ({
@@ -153,18 +201,44 @@ it.skipIf(!url)(
     let remoteArchive = "mismatched bytes";
     vi.stubEnv("GITHUB_APP_ID", "33");
     vi.stubEnv("GITHUB_WEBHOOK_SECRET", "synthetic-preflight-secret");
+    const registryObjects = new Set<string>();
+    const registryWrites = vi.fn();
     vi.stubGlobal(
       "fetch",
-      vi.fn(
-        async (url: URL) =>
-          new Response(
-            url.pathname.startsWith("/logs/")
-              ? url.pathname.endsWith("/30")
-                ? "Cache not found for input keys: synthetic"
-                : "Cache restored from key: synthetic"
-              : remoteArchive,
-          ),
-      ),
+      vi.fn(async (input: URL | string, init?: RequestInit) => {
+        const url = new URL(input);
+        if (url.hostname === "registry.example.test") {
+          if (init?.method === "HEAD") {
+            const digest = url.pathname.split("/").at(-1)!;
+            return new Response(null, {
+              status: registryObjects.has(digest) ? 200 : 404,
+              headers: registryObjects.has(digest)
+                ? { "Docker-Content-Digest": digest }
+                : {},
+            });
+          }
+          if (init?.method === "POST")
+            return new Response(null, {
+              status: 202,
+              headers: { Location: "/v2/ci/repo-10/blobs/uploads/fixture" },
+            });
+          const digest =
+            url.searchParams.get("digest") ?? url.pathname.split("/").at(-1)!;
+          registryWrites(digest);
+          registryObjects.add(digest);
+          return new Response(null, {
+            status: 201,
+            headers: { "Docker-Content-Digest": digest },
+          });
+        }
+        return new Response(
+          url.pathname.startsWith("/logs/")
+            ? url.pathname.endsWith("/30")
+              ? "Cache not found for input keys: synthetic"
+              : "Cache restored from key: synthetic"
+            : remoteArchive,
+        );
+      }),
     );
     try {
       await writeFile(
@@ -303,6 +377,7 @@ it.skipIf(!url)(
               expect.objectContaining({
                 message: "No approved runner profile matches these labels.",
               }),
+              { job: "build", message: "Docker actions are unsupported" },
             ]),
           },
         ],
@@ -311,6 +386,12 @@ it.skipIf(!url)(
         owner: "example",
         repo: "demo",
         path,
+        ref: src,
+      });
+      expect(getContent).toHaveBeenCalledWith({
+        owner: "example",
+        repo: "demo",
+        path: action,
         ref: src,
       });
       await post("repositories/10/preflight", { pull: 3 }).expect(200);
@@ -402,6 +483,10 @@ it.skipIf(!url)(
         Buffer.from(releaseData.body.artifacts[0].statement),
         privateKey,
       ).toString("base64url");
+      const publishRegistry = () =>
+        post(release + "/102/publish-registry", { attempt: 1 });
+      await publishRegistry().expect(409);
+      expect(registryWrites).not.toHaveBeenCalled();
       await post(release + "/102/promote", { attempt: 1 }).expect(409);
       await post(release, { artifact: "102", attempt: 1, signature }).expect(
         409,
@@ -422,6 +507,74 @@ it.skipIf(!url)(
       );
       await post(release + "/102/promote", { attempt: 1 }).expect(204);
       await post(release + "/102/promote", { attempt: 1 }).expect(204);
+      const publish = () =>
+        post(release + "/102/publish", { attempt: 1, releaseId: 4 });
+      await publish().expect(409);
+      draft = true;
+      tagTarget = "b".repeat(40);
+      await publish().expect(409);
+      tagTarget = src;
+      remoteArchive = "wrong bytes";
+      await publish().expect(409);
+      remoteArchive = archive;
+      await publish().expect(200);
+      await publish().expect(200);
+      expect(upload).toHaveBeenCalledTimes(1);
+      expect(
+        (
+          await db.pool.query(
+            "SELECT 1 FROM audit_logs WHERE action='release.artifact.published'",
+          )
+        ).rowCount,
+      ).toBe(1);
+      const oci = (await publishRegistry().expect(200)).body;
+      expect(oci.reference).toMatch(
+        /^registry\.example\.test\/ci\/repo-10@sha256:[a-f0-9]{64}$/,
+      );
+      expect((await publishRegistry().expect(200)).body).toEqual(oci);
+      expect(registryWrites).toHaveBeenCalledTimes(3);
+      expect(
+        (await get(release).expect(200)).body.artifacts[0].registryReference,
+      ).toBe(oci.reference);
+      expect(
+        (
+          await db.pool.query(
+            "SELECT 1 FROM audit_logs WHERE action='release.registry.published'",
+          )
+        ).rowCount,
+      ).toBe(1);
+      const releaseBody = { attempt: 1, releaseId: 4 };
+      const previewRelease = () =>
+        post(release + "/finalize/preview", releaseBody);
+      const publishRelease = (fingerprint: string, confirmation = "v1.0.0") =>
+        post(release + "/finalize", {
+          ...releaseBody,
+          fingerprint,
+          confirmation,
+        });
+      assets.push({ id: 9, name: "unverified.zip", digest, state: "uploaded" });
+      await previewRelease().expect(409);
+      assets.pop();
+      const original = (await previewRelease().expect(200)).body;
+      expect(original.assets).toHaveLength(1);
+      await publishRelease(original.fingerprint, "v2.0.0").expect(409);
+      notes = "Changed after review";
+      await publishRelease(original.fingerprint).expect(409);
+      expect(finalize).not.toHaveBeenCalled();
+      const ready = (await previewRelease().expect(200)).body;
+      expect(
+        (await publishRelease(ready.fingerprint)).status,
+      ).toBeGreaterThanOrEqual(500);
+      await publishRelease(ready.fingerprint).expect(200);
+      await publishRelease(ready.fingerprint).expect(200);
+      expect(finalize).toHaveBeenCalledTimes(1);
+      expect(
+        (
+          await db.pool.query(
+            "SELECT 1 FROM audit_logs WHERE action='release.published'",
+          )
+        ).rowCount,
+      ).toBe(1);
       const proof = (await get(release).expect(200)).body.artifacts[0].proof;
       expect(proof).toMatchObject({
         verifiedAt: expect.any(String),

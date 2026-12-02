@@ -424,34 +424,41 @@ function ServerActions({ server }: { server: any }) {
     </>
   );
 }
+type WorkerEnrollment = { enrollmentToken: string; command?: string };
+
 function RenewEnrollment({ server }: { server: any }) {
-  const [token, setToken] = useState<string | null>(null);
+  const [enrollment, setEnrollment] = useState<WorkerEnrollment | null>(null);
   return (
     <>
       <Confirm
         label="New enrollment token"
         detail="Invalidate any previous token and create a new 15-minute single-use token."
         run={async () =>
-          setToken(
-            (await request(`servers/${server.id}/enrollment`, "POST", {}))
-              .enrollmentToken,
+          setEnrollment(
+            await request(`servers/${server.id}/enrollment`, "POST", {}),
           )
         }
       />
-      {token && (
-        <EnrollmentNotice token={token} onDismiss={() => setToken(null)} />
+      {enrollment && (
+        <EnrollmentNotice
+          enrollment={enrollment}
+          onDismiss={() => setEnrollment(null)}
+        />
       )}
     </>
   );
 }
 export function EnrollmentNotice({
-  token,
+  enrollment,
   onDismiss,
 }: {
-  token: string;
+  enrollment: WorkerEnrollment;
   onDismiss: () => void;
 }) {
-  const command = `sudo install -m 600 /dev/stdin /root/enrollment-token   # paste the token, then Ctrl-D\nsudo bash scripts/install-agent.sh --api-url ${api} --enrollment-token-file /root/enrollment-token --config /root/worker.yaml --reuse-existing-runtime`;
+  const token = enrollment.enrollmentToken;
+  const command =
+    enrollment.command ??
+    `sudo bash scripts/install-agent.sh --api-url ${api} --config /root/worker.yaml --reuse-existing-runtime`;
   return (
     <div className="notice">
       <h3>Enrollment token — shown once</h3>
@@ -480,8 +487,9 @@ export function EnrollmentNotice({
         Copy installation command
       </button>
       <p className="muted">
-        Use a reviewed, checksum-verified release. Use --fresh-install on a
-        dedicated new VPS. See docs/agent-installation.md.
+        {enrollment.command
+          ? "The command verifies the pinned source archive and asks for the token in a hidden prompt."
+          : "Run from a reviewed, checksum-verified release after preparing the worker configuration."}
       </p>
       <button onClick={onDismiss}>Dismiss token</button>
     </div>
@@ -505,7 +513,7 @@ export function AddServer() {
       />
       {result && (
         <EnrollmentNotice
-          token={result.enrollmentToken}
+          enrollment={result}
           onDismiss={() => setResult(null)}
         />
       )}
@@ -778,12 +786,52 @@ function ForceSwitch({ op }: { op: any }) {
     </Confirm>
   );
 }
+async function readSignedManifests(files: File[], maximum: 1 | 2) {
+  if (
+    !files.length ||
+    files.length > maximum ||
+    files.some((file) => file.size > 16_384)
+  )
+    throw new Error(
+      maximum === 1
+        ? "Select a signed manifest file up to 16 KB."
+        : "Select one or two signed manifest files up to 16 KB each.",
+    );
+  return Promise.all(
+    files.map(async (file) => {
+      try {
+        return JSON.parse(await file.text()) as unknown;
+      } catch {
+        throw new Error(
+          "Each selected file must contain a signed JSON manifest.",
+        );
+      }
+    }),
+  );
+}
+
 export function WorkerRollout() {
   useSettingTarget("worker-rollout");
   const { data } = useQuery({
     queryKey: ["worker-rollout"],
     queryFn: () => request("worker-rollout"),
     refetchInterval: 5000,
+  });
+  const catalog = useQuery({
+    queryKey: ["worker-release-catalog"],
+    queryFn: () =>
+      request<{
+        items: {
+          id: string;
+          version: string;
+          architecture: string;
+          sequence: number;
+        }[];
+      }>("worker-rollout/releases"),
+  });
+  const workers = useQuery({
+    queryKey: ["servers", "rollback"],
+    queryFn: () => request("servers?size=200"),
   });
   const canApprove = !data?.current && data?.status !== "running";
   const promoteApproval =
@@ -794,33 +842,37 @@ export function WorkerRollout() {
       title="Approve signed worker release"
       label="Approve release"
       primary={promoteApproval}
-      description="Paste a JSON array of signed envelopes and enter worker IDs in rollout order. The first worker is the canary."
+      description="Select one or two signed manifest files and enter worker IDs in rollout order. The first worker is the canary."
       initial={{
-        signedManifests: "",
+        signedManifests: [],
         workers: [],
         drainMinutes: 30,
         concurrency: 1,
         windowStartUtc: "",
         windowEndUtc: "",
       }}
-      submit={({
+      jsonFileFields={{ signedManifests: "multiple" }}
+      fieldLabels={{ signedManifests: "Signed manifest files" }}
+      optionalFields={["windowStartUtc", "windowEndUtc"]}
+      submit={async ({
         signedManifests,
         workers,
         drainMinutes,
         concurrency,
         windowStartUtc,
         windowEndUtc,
-      }) =>
-        request("worker-rollout/approve", "POST", {
-          manifests: JSON.parse(signedManifests),
+      }) => {
+        const manifests = await readSignedManifests(signedManifests, 2);
+        return request("worker-rollout/approve", "POST", {
+          manifests,
           workers,
           drainMinutes,
           concurrency,
           ...(windowStartUtc || windowEndUtc
             ? { window: { start: windowStartUtc, end: windowEndUtc } }
             : {}),
-        })
-      }
+        });
+      }}
     />
   );
   return (
@@ -901,27 +953,48 @@ export function WorkerRollout() {
               <Editor
                 title="Roll back a worker"
                 label="Roll back worker"
-                description="Enter the worker ID and the signed manifest for an older compatible release. The worker drains before installation."
+                description="Choose an enrolled worker and a previously approved older release for its architecture. The worker drains before installation."
                 initial={{
                   worker: "",
-                  signedManifest: "",
+                  releaseId: "",
                   windowStartUtc: "",
                   windowEndUtc: "",
                 }}
+                optionalFields={["windowStartUtc", "windowEndUtc"]}
+                options={{
+                  worker: [
+                    { value: "", label: "Choose a worker" },
+                    ...(workers.data?.items ?? []).map(
+                      (worker: { id: string; name: string }) => ({
+                        value: worker.id,
+                        label: worker.name,
+                      }),
+                    ),
+                  ],
+                  releaseId: [
+                    { value: "", label: "Choose a release" },
+                    ...(catalog.data?.items ?? []).map((release) => ({
+                      value: release.id,
+                      label: `${release.version} · ${release.architecture} · #${release.sequence}`,
+                    })),
+                  ],
+                }}
                 submit={({
                   worker,
-                  signedManifest,
+                  releaseId,
                   windowStartUtc,
                   windowEndUtc,
-                }) =>
-                  request("worker-rollout/rollback", "POST", {
+                }) => {
+                  if (!worker || !releaseId)
+                    throw new Error("Choose a worker and release.");
+                  return request("worker-rollout/rollback", "POST", {
                     worker,
-                    manifest: JSON.parse(signedManifest),
+                    releaseId,
                     ...(windowStartUtc || windowEndUtc
                       ? { window: { start: windowStartUtc, end: windowEndUtc } }
                       : {}),
-                  })
-                }
+                  });
+                }}
               />
             )}
             {data && data.status !== "revoked" && (
@@ -993,6 +1066,92 @@ type Readiness = {
   }[];
   seedCandidates: string[];
 };
+
+type WorkerProfile = {
+  name: string;
+  image: string;
+  cpu: number;
+  memoryMb: number;
+  diskGb: number;
+  timeoutMinutes: number;
+  architecture: string;
+};
+type ProfileImport = {
+  fingerprint?: string;
+  outcomes: {
+    kind: "insert" | "match" | "skip" | "conflict";
+    profile: WorkerProfile;
+    reasons?: string[];
+    differences?: string[];
+  }[];
+};
+
+function WorkerProfileImport({ id }: { id: string }) {
+  const endpoint = `servers/${id}/profile-import`;
+  const q = useQuery({
+    queryKey: ["worker-profile-import", id],
+    queryFn: () => request<ProfileImport>(endpoint),
+  });
+  if (q.error) return <Failure error={q.error} retry={() => q.refetch()} />;
+  const snapshot = q.data;
+  if (!snapshot?.fingerprint) return null;
+  return (
+    <section aria-label="Profiles reported by this worker">
+      <h4>Profiles reported by this worker</h4>
+      <ul className="list">
+        {snapshot.outcomes.map(({ kind, profile, differences, reasons }) => (
+          <li key={profile.name}>
+            <strong>{profile.name}</strong>{" "}
+            <Badge
+              value={
+                kind === "insert"
+                  ? "ready for review"
+                  : kind === "match"
+                    ? "approved"
+                    : kind
+              }
+            />
+            <p>
+              {profile.architecture} · {profile.cpu} CPU · {profile.memoryMb} MB
+              · {profile.diskGb} GB · {profile.timeoutMinutes} min
+            </p>
+            <code>{profile.image}</code>
+            {(differences ?? reasons)?.map((reason) => (
+              <p key={reason}>{reason}</p>
+            ))}
+            {kind === "insert" && (
+              <Confirm
+                label={`Approve ${profile.name}`}
+                detail="Review the image and worker limits before adding this profile to central scheduling."
+                run={async () => {
+                  const result = await request<ProfileImport>(
+                    endpoint,
+                    "POST",
+                    {
+                      fingerprint: snapshot.fingerprint,
+                      names: [profile.name],
+                    },
+                  );
+                  const outcome = result.outcomes[0];
+                  if (
+                    !outcome ||
+                    outcome.kind === "conflict" ||
+                    outcome.kind === "skip"
+                  )
+                    throw new Error(
+                      outcome?.differences?.join(", ") ??
+                        outcome?.reasons?.join(", ") ??
+                        "The profile changed. Refresh the report.",
+                    );
+                }}
+              />
+            )}
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
 
 function WorkerReadiness({
   id,
@@ -1084,6 +1243,7 @@ function WorkerReadiness({
           <Link href="/profiles">Review runner profiles</Link>
         </p>
       )}
+      <WorkerProfileImport id={id} />
       {seedCandidates.length > 0 && (
         <p className="muted">
           The worker verified images for{" "}
@@ -1515,7 +1675,20 @@ export function ServerDetail({ id }: { id: string }) {
           [
             "Configuration",
             <section key="c">
-              <pre>{JSON.stringify(s.configuration, null, 2)}</pre>
+              <KeyValues
+                entries={[
+                  ["Maximum runners", s.configuration?.maximum],
+                  ["Reserved CPU", s.configuration?.reserveCpu],
+                  ["Reserved memory (MB)", s.configuration?.reserveMemoryMb],
+                  [
+                    "Minimum free disk (GB)",
+                    s.configuration?.minimumFreeDiskGb,
+                  ],
+                  ["Maximum CPU use (%)", s.configuration?.maxCpuPercent],
+                  ["Maximum memory use (%)", s.configuration?.maxMemoryPercent],
+                ]}
+              />
+              <CloudWorker server={s} />
               <div className="actions">
                 <Confirm
                   label="Deploy signed policy"
@@ -1574,27 +1747,205 @@ export function ServerDetail({ id }: { id: string }) {
     </>
   );
 }
-function UpgradeAgent({ server }: { server: any }) {
-  const [raw, setRaw] = useState("");
+function CloudWorker({
+  server,
+}: {
+  server: { id: string; name: string; state: string };
+}) {
+  const path = `servers/${server.id}/cloud-worker`;
+  type Plan = {
+    region: string;
+    type: string;
+    image: string;
+    firewall: number;
+    hourlyLimit: number;
+  };
+  type Operation = Plan & {
+    state: string;
+    label: string;
+    instanceId?: number;
+    issue?: string;
+    triggeredByQueue?: boolean;
+    automaticRetirement?: boolean;
+  };
+  const q = useQuery({
+    queryKey: ["cloud-worker", server.id],
+    queryFn: () =>
+      request<{
+        enabled: boolean;
+        eligible: boolean;
+        planHash?: string;
+        plan: Plan | null;
+        operation: Operation | null;
+        enrollment: string | null;
+      }>(path),
+    refetchInterval: (query) => (query.state.data?.enabled ? 5000 : false),
+  });
+  if (q.isError) return <Failure error={q.error} retry={() => q.refetch()} />;
+  const controls = q.data;
+  if (!controls?.enabled && !controls?.operation) return null;
+  const op = controls.operation;
+  const plan = op ?? controls.plan;
+  if (!plan) return null;
+  const action = (name: string) =>
+    request(path, "POST", {
+      action: name,
+      confirmation: server.name,
+      ...(name === "create" && { planHash: controls.planHash }),
+    });
+  const canCreate =
+    controls.enabled && controls.eligible && (!op || op.state === "cancelled");
+  if (!canCreate && !op) return null;
   return (
-    <Confirm
+    <section>
+      <h3>Managed Linode worker</h3>
+      <KeyValues
+        entries={[
+          ["Status", op?.state],
+          ["Managed enrollment", controls.enrollment],
+          ["Retirement", op?.automaticRetirement ? "Automatic" : null],
+          [
+            "Requested by",
+            op
+              ? op.triggeredByQueue
+                ? "Queue demand"
+                : "Administrator"
+              : null,
+          ],
+          ["Provider label", op?.label],
+          ["Instance ID", op?.instanceId],
+          ["Region and plan", `${plan.region} · ${plan.type}`],
+          ["Image", plan.image],
+          ["Firewall ID", plan.firewall],
+          [
+            "Hourly compute limit (USD)",
+            (plan.hourlyLimit / 1_000_000).toFixed(6),
+          ],
+        ]}
+      />
+      {op?.issue && <p role="status">{op.issue}</p>}
+      {op?.state === "ready" &&
+        controls.eligible &&
+        !["submitted", "awaiting-heartbeat"].includes(
+          controls.enrollment ?? "",
+        ) && (
+          <p>
+            Use the reviewed enrollment command and a fresh one-time token to
+            enroll this VM.
+          </p>
+        )}
+      <div className="actions">
+        {canCreate && (
+          <Confirm
+            label="Create Linode worker"
+            confirmText={server.name}
+            detail="Create a billable VM from the reviewed template shown here. After it boots, use the secure enrollment command."
+            run={() => action("create")}
+          />
+        )}
+        {controls.enabled && op?.state === "requested" && (
+          <Confirm
+            label="Cancel cloud request"
+            confirmText={server.name}
+            detail="Cancel before the creation request is sent. A submitted request stays tracked for reconciliation."
+            run={() => action("cancel")}
+          />
+        )}
+        {controls.enabled &&
+          server.state === "decommissioned" &&
+          (op?.state === "ready" ||
+            op?.state === "booting" ||
+            (op?.state === "retiring" && op.automaticRetirement)) && (
+            <Confirm
+              danger
+              label="Retire Linode worker"
+              confirmText={server.name}
+              detail="Shut down and permanently delete the recorded VM and its disks after runner and reservation cleanup is confirmed."
+              run={() => action("retire")}
+            />
+          )}
+      </div>
+    </section>
+  );
+}
+
+function UpgradeAgent({ server }: { server: { id: string } }) {
+  return (
+    <>
+      <CatalogUpgrade workerId={server.id} />
+      <Editor
+        title="Stage a signed manifest file"
+        label="Stage manifest file"
+        description="Use a reviewed signed manifest for a release outside the catalog. The worker must be paused or drained and verifies the manifest with its own trust key."
+        initial={{ signedManifests: [] }}
+        fieldLabels={{ signedManifests: "Signed manifest file" }}
+        jsonFileFields={{ signedManifests: "single" }}
+        submitLabel="Stage upgrade"
+        submit={async ({ signedManifests }) => {
+          const [release] = await readSignedManifests(signedManifests, 1);
+          return request(`servers/${server.id}/upgrade`, "POST", { release });
+        }}
+      />
+    </>
+  );
+}
+
+function CatalogUpgrade({ workerId }: { workerId: string }) {
+  const releases = useQuery({
+    queryKey: ["server-upgrade-releases", workerId],
+    queryFn: () =>
+      request<{
+        enabled: boolean;
+        items: {
+          id: string;
+          version: string;
+          sequence: number;
+          commit?: string;
+        }[];
+      }>(`servers/${workerId}/upgrade-releases`),
+  });
+  if (releases.isPending)
+    return <p className="muted">Checking approved releases…</p>;
+  if (releases.isError)
+    return <Failure error={releases.error} retry={() => releases.refetch()} />;
+  if (!releases.data.enabled)
+    return (
+      <p className="muted">
+        Configure the worker release public key to stage approved releases.
+      </p>
+    );
+  if (!releases.data.items.length)
+    return (
+      <p className="muted">
+        No newer approved release for this worker. Manage approvals in{" "}
+        <Link href="/scheduling?tab=worker-upgrades&setting=worker-rollout">
+          Scheduling
+        </Link>
+        .
+      </p>
+    );
+  return (
+    <Editor
+      title="Stage worker upgrade"
       label="Upgrade agent"
-      detail="Paste a signed release envelope produced by scripts/sign-agent-release.mjs. The worker verifies the signature with its root-owned trust key and the checksum before staging. Requires a drained, paused server and recent authentication."
-      run={async () =>
-        request(`servers/${server.id}/upgrade`, "POST", {
-          release: JSON.parse(raw),
-        })
-      }
-    >
-      <label>
-        Signed release envelope (JSON)
-        <textarea
-          value={raw}
-          onChange={(e) => setRaw(e.target.value)}
-          rows={6}
-        />
-      </label>
-    </Confirm>
+      description="Choose an approved release for this worker. Pause or drain the worker and wait for runner cleanup before staging. The worker verifies the release again."
+      initial={{ releaseId: "" }}
+      fieldLabels={{ releaseId: "Approved release" }}
+      options={{
+        releaseId: [
+          { value: "", label: "Choose a release" },
+          ...releases.data.items.map(({ id, version, sequence, commit }) => ({
+            value: id,
+            label: `${version} · #${sequence}${commit ? " · " + commit.slice(0, 12) : ""}`,
+          })),
+        ],
+      }}
+      submitLabel="Stage upgrade"
+      submit={({ releaseId }) => {
+        if (!releaseId) throw new Error("Choose an approved release.");
+        return request(`servers/${workerId}/upgrade`, "POST", { releaseId });
+      }}
+    />
   );
 }
 export function AuditFor({ target }: { target: string }) {

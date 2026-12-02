@@ -2,6 +2,66 @@ type Auth =
   "public" | "session" | "session+recent" | "agent" | "signature" | "operator";
 const routes: [method: string, path: string, auth: Auth, summary: string][] = [
   ["get", "/health/live", "public", "Liveness probe"],
+  [
+    "get",
+    "/api/v1/owner-alerts/inbox",
+    "session",
+    "List owner alerts by repository and status",
+  ],
+  [
+    "get",
+    "/api/v1/owner-alerts/inbox/{incident}/activity",
+    "session",
+    "Read owner alert activity for a current occurrence",
+  ],
+  [
+    "get",
+    "/api/v1/owner-alerts/inbox/{incident}/handoff.md",
+    "session",
+    "Download an owner alert handoff as Markdown",
+  ],
+  [
+    "put",
+    "/api/v1/owner-alerts/inbox/{incident}/acknowledgement",
+    "session",
+    "Acknowledge an active owner alert",
+  ],
+  [
+    "delete",
+    "/api/v1/owner-alerts/inbox/{incident}/acknowledgement",
+    "session",
+    "Remove an active owner alert acknowledgement",
+  ],
+  [
+    "get",
+    "/api/v1/analytics/ci-health/repositories",
+    "session",
+    "List eligible private repositories for CI reports",
+  ],
+  [
+    "get",
+    "/api/v1/analytics/ci-health/workflows.csv",
+    "session",
+    "Download the filtered workflow trends as CSV",
+  ],
+  [
+    "get",
+    "/api/v1/analytics/ci-health",
+    "session",
+    "Workflow trends and retry-confirmed JUnit failures",
+  ],
+  [
+    "get",
+    "/api/v1/analytics/ci-cost",
+    "session",
+    "Measured managed-runner time by architecture",
+  ],
+  [
+    "get",
+    "/api/v1/analytics/ci-health/weekly.md",
+    "session",
+    "Download the weekly CI health summary",
+  ],
   ["get", "/api/v1/setup/readiness", "session", "CI setup checklist"],
   [
     "get",
@@ -127,6 +187,48 @@ const routes: [method: string, path: string, auth: Auth, summary: string][] = [
     "/api/v1/workflow-drift/{id}/{workflowId}/fix",
     "session+recent",
     "Open a reviewed draft restore",
+  ],
+  [
+    "post",
+    "/api/v1/auth/passkey/reauthenticate/options",
+    "session",
+    "Create a session-bound passkey confirmation challenge",
+  ],
+  [
+    "post",
+    "/api/v1/auth/passkey/reauthenticate",
+    "session",
+    "Confirm recent authentication with a passkey",
+  ],
+  [
+    "get",
+    "/api/v1/worker-rollout/releases",
+    "session",
+    "List previously approved worker release manifests",
+  ],
+  [
+    "post",
+    "/api/v1/runs/{id}/release-verification/{artifact}/publish",
+    "session+recent",
+    "Upload a verified archive to a pinned GitHub draft release",
+  ],
+  [
+    "post",
+    "/api/v1/runs/{id}/release-verification/{artifact}/publish-registry",
+    "session+recent",
+    "Publish a promoted archive to the configured OCI registry by digest",
+  ],
+  [
+    "post",
+    "/api/v1/runs/{id}/release-verification/finalize/preview",
+    "session+recent",
+    "Review every asset and the pinned GitHub release metadata",
+  ],
+  [
+    "post",
+    "/api/v1/runs/{id}/release-verification/finalize",
+    "session+recent",
+    "Publish a GitHub draft release after reviewing its exact contents",
   ],
   [
     "post",
@@ -368,12 +470,30 @@ const routes: [method: string, path: string, auth: Auth, summary: string][] = [
     "Read cursor-based step output and JUnit history for a run attempt",
   ],
   ["get", "/api/v1/jobs", "session", "Paginated jobs with waiting reasons"],
+  [
+    "get",
+    "/api/v1/jobs/{id}/observations",
+    "session",
+    "Read cursor-based private step output for the exact GitHub job attempt",
+  ],
   ["post", "/api/v1/jobs/{id}/rerun", "session", "Rerun one job"],
   [
     "post",
     "/api/v1/jobs/{id}/logs",
     "session",
     "Short-lived job log download URL",
+  ],
+  [
+    "post",
+    "/api/v1/jobs/{id}/log-preview",
+    "session",
+    "Read a bounded sanitized log preview for a completed private job attempt",
+  ],
+  [
+    "post",
+    "/api/v1/jobs/{id}/log-search",
+    "session",
+    "Search sanitized archived output from an exact completed private job attempt",
   ],
   [
     "post",
@@ -401,6 +521,18 @@ const routes: [method: string, path: string, auth: Auth, summary: string][] = [
   ],
   ["patch", "/api/v1/servers/{id}", "session", "Update server configuration"],
   [
+    "get",
+    "/api/v1/servers/{id}/cloud-worker",
+    "session",
+    "View the reviewed Linode template and worker lifecycle",
+  ],
+  [
+    "post",
+    "/api/v1/servers/{id}/cloud-worker",
+    "session+recent",
+    "Request Linode creation, cancel an unsubmitted request, or retire a decommissioned worker",
+  ],
+  [
     "post",
     "/api/v1/servers/{id}/action",
     "session",
@@ -420,10 +552,16 @@ const routes: [method: string, path: string, auth: Auth, summary: string][] = [
   ],
   ["post", "/api/v1/servers/{id}/preload", "session", "Preload approved image"],
   [
+    "get",
+    "/api/v1/servers/{id}/upgrade-releases",
+    "session",
+    "List approved releases newer than the worker's installed sequence",
+  ],
+  [
     "post",
     "/api/v1/servers/{id}/upgrade",
     "session+recent",
-    "Stage a signed agent release",
+    "Stage a signed agent release by catalog ID or signed envelope",
   ],
   ["get", "/api/v1/servers/{id}/metrics", "session", "Utilization history"],
   [
@@ -455,6 +593,49 @@ const routes: [method: string, path: string, auth: Auth, summary: string][] = [
     "/api/v1/servers/{id}/switch",
     "session",
     "Request active server switch",
+  ],
+  [
+    "get",
+    "/api/v1/servers/{id}/profile-import",
+    "session",
+    "Preview native worker profile imports",
+  ],
+  [
+    "post",
+    "/api/v1/servers/{id}/profile-import",
+    "session+recent",
+    "Approve selected worker profiles from the reviewed snapshot",
+  ],
+  [
+    "post",
+    "/api/v1/auth/passkey/options",
+    "public",
+    "Create a browser-bound passkey authentication challenge",
+  ],
+  [
+    "post",
+    "/api/v1/auth/passkey/verify",
+    "public",
+    "Verify a passkey and sign in",
+  ],
+  ["get", "/api/v1/auth/passkeys", "session", "List registered passkeys"],
+  [
+    "post",
+    "/api/v1/auth/passkeys/options",
+    "session+recent",
+    "Prepare passkey registration",
+  ],
+  [
+    "post",
+    "/api/v1/auth/passkeys",
+    "session+recent",
+    "Verify and register a passkey",
+  ],
+  [
+    "delete",
+    "/api/v1/auth/passkeys/{id}",
+    "session+recent",
+    "Remove a registered passkey",
   ],
   ["get", "/api/v1/enrollment/tokens", "session", "Enrollment token status"],
   [

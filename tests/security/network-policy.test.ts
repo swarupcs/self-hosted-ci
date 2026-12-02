@@ -208,6 +208,8 @@ describe.skipIf(process.platform !== "linux")(
       ["dns", "runner-dns.txt", "9.9.9.9\n"],
       ["unreadable", "nft.json", null],
       ["legacy", "resolv.conf", "nameserver 9.9.9.9\n"],
+      ["socket-replaced", "socket-identity", "8:42019:1766010000000100000"],
+      ["socket-missing", "socket-identity", null],
       [
         "equivalent",
         "nft.json",
@@ -250,6 +252,7 @@ describe.skipIf(process.platform !== "linux")(
           "ipv6.json": "[]",
           "resolv.conf": "nameserver 127.0.0.53\n",
           "network-dns.json": '{"runnerDns":["1.1.1.1"]}',
+          "socket-identity": "8:42018:1766010000000000000",
         })) {
           writeFileSync(join(dir, name), data + "\n");
         }
@@ -262,6 +265,7 @@ describe.skipIf(process.platform !== "linux")(
               nft() { cat "$FIXTURE/nft.json"; }
               id() { if [[ "$*" == "-u ci-runtime" ]]; then echo 9001; else command id "$@"; fi; }
               stat() { echo 0:644; }
+              node() { cat "$FIXTURE/socket-identity"; }
               ip() {
                 case "$2" in
                   address) cat "$FIXTURE/addresses.json" ;;
@@ -269,7 +273,7 @@ describe.skipIf(process.platform !== "linux")(
                   -6) cat "$FIXTURE/ipv6.json" ;;
                 esac
               }
-              export -f nft ip id stat
+              export -f nft ip id stat node
               bash "$1" "$2"
             `,
               "probe",
@@ -283,12 +287,13 @@ describe.skipIf(process.platform !== "linux")(
         expect(snapshot.status, snapshot.stderr).toBe(0);
         const attestation = {
           ...JSON.parse(snapshot.stdout),
-          version: 2,
+          version: 3,
           bootId: readFileSync(
             "/proc/sys/kernel/random/boot_id",
             "utf8",
           ).trim(),
           dockerHost: "unix:///run/user/9001/docker.sock",
+          socketIdentity: "8:42018:1766010000000000000",
           runnerDns: ["1.1.1.1"],
           enforcement: true,
           network: true,
@@ -309,7 +314,7 @@ describe.skipIf(process.platform !== "linux")(
           return;
         }
         if (input === "legacy") {
-          delete attestation.version;
+          attestation.version = 2;
           writeFileSync(state, JSON.stringify(attestation));
         }
         const readOnly = run("--verify-only");
@@ -319,7 +324,11 @@ describe.skipIf(process.platform !== "linux")(
             ? "VERIFICATION_SCHEMA_UNSUPPORTED"
             : input === "unreadable"
               ? "NETWORK_FINGERPRINT_FAILED"
-              : "NETWORK_FINGERPRINT_CHANGED",
+              : input === "socket-replaced"
+                ? "VERIFICATION_RECORD_INVALID"
+                : input === "socket-missing"
+                  ? "ROOTLESS_DOCKER_UNAVAILABLE"
+                  : "NETWORK_FINGERPRINT_CHANGED",
         );
         expect(readFileSync(state, "utf8")).toBe(JSON.stringify(attestation));
         expect(() => readFileSync(failure, "utf8")).toThrow();
@@ -332,7 +341,11 @@ describe.skipIf(process.platform !== "linux")(
             /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/,
           ),
           changedInputs:
-            input === "unreadable" || input === "legacy" ? [] : [input],
+            input === "unreadable" ||
+            input === "legacy" ||
+            input.startsWith("socket-")
+              ? []
+              : [input],
           unreadableInputs: input === "unreadable" ? ["firewall"] : [],
         });
         expect(run().status).toBe(1);

@@ -778,10 +778,20 @@ function WorkflowMigration({
 }
 
 function Onboarding({ id }: { id: string }) {
+  const [publicReview, setPublicReview] = useState<string>();
+  const inspectPublic = publicReview === id;
   const q = useQuery({
-    queryKey: ["onboarding", id],
-    queryFn: () => request(`repositories/${id}/onboarding`),
+    queryKey: ["onboarding", id, inspectPublic],
+    queryFn: () =>
+      request(
+        `repositories/${id}/onboarding${inspectPublic ? "?publicActions=1" : ""}`,
+      ),
     staleTime: 60000,
+    ...(inspectPublic && {
+      retry: false,
+      refetchOnWindowFocus: false,
+      refetchOnReconnect: false,
+    }),
   });
   if (q.isLoading) return <Loading label="Inspecting workflows" />;
   if (q.error && !q.data)
@@ -830,6 +840,72 @@ function Onboarding({ id }: { id: string }) {
             )}
           </ul>
         </>
+      )}
+      {!!d.actionReport && (
+        <details open={d.actionReport.publicInspectionRequested || undefined}>
+          <summary>Action compatibility</summary>
+          {d.actionReport.commit && (
+            <p className="muted">
+              Reviewed commit{" "}
+              <code title={d.actionReport.commit}>
+                {d.actionReport.commit.slice(0, 12)}
+              </code>
+            </p>
+          )}
+          {!d.actionReport.complete && (
+            <p>Review remaining or inaccessible action references manually.</p>
+          )}
+          {d.actionReport.commit &&
+            d.actionReport.canInspectPublicActions &&
+            !d.actionReport.complete &&
+            (d.actionReport.publicInspectionRequested ? (
+              <button onClick={() => q.refetch()} disabled={q.isFetching}>
+                {q.isFetching
+                  ? "Inspecting actions…"
+                  : "Recheck pinned public actions"}
+              </button>
+            ) : (
+              <button onClick={() => setPublicReview(id)}>
+                Inspect pinned public actions
+              </button>
+            ))}
+          <ul className="list">
+            {d.actionReport.findings.map(
+              (finding: {
+                workflow: string;
+                job: string;
+                reference: string;
+                status:
+                  "docker" | "manual-review" | "unavailable" | "inspected";
+                runtime?: string;
+                scope?: "public";
+              }) => {
+                const label = {
+                  docker: "Docker required",
+                  "manual-review": "Review required",
+                  unavailable: "Manifest unavailable",
+                  inspected: "Manifest inspected",
+                }[finding.status];
+                return (
+                  <li
+                    key={JSON.stringify([
+                      finding.workflow,
+                      finding.job,
+                      finding.reference,
+                    ])}
+                  >
+                    <Badge value={label} /> <code>{finding.reference}</code>
+                    <div className="muted">
+                      {finding.workflow} · {finding.job}
+                      {finding.scope === "public" ? " · public action" : ""}
+                      {finding.runtime ? " · " + finding.runtime : ""}
+                    </div>
+                  </li>
+                );
+              },
+            )}
+          </ul>
+        </details>
       )}
       {!!d.dependencyReport?.dependencies.length && (
         <details>

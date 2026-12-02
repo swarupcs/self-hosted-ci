@@ -1,3 +1,7 @@
+import { generateKeyPairSync } from "node:crypto";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { it, expect, vi } from "vitest";
 import { Octokit } from "octokit";
 import { GitHub } from "../../src/github/github.client.js";
@@ -210,4 +214,60 @@ it("rechecks the immutable GitHub repository identity before sending a JIT reque
   current = { ...current, id: 10 };
   await expect(register()).resolves.toEqual({ runner: { id: 12 } });
   expect(requests.at(-1)).toMatch(/generate-jitconfig$/);
+});
+
+it("sends repository-limited credentials for the JIT identity check and registration", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ci-github-auth-"));
+  const key = join(dir, "app.pem");
+  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  writeFileSync(key, privateKey.export({ format: "pem", type: "pkcs8" }), {
+    mode: 0o600,
+  });
+  const minted: unknown[] = [];
+  const headers: string[] = [];
+  const settings = config();
+  try {
+    vi.stubEnv("GITHUB_APP_ID", "123");
+    vi.stubEnv("GITHUB_PRIVATE_KEY_PATH", key);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (target: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(target);
+        let response: Response;
+        if (url.endsWith("/access_tokens")) {
+          minted.push(JSON.parse(String(init?.body)));
+          response = json({
+            token: "fixture-scoped",
+            expires_at: new Date(Date.now() + 3600000).toISOString(),
+            permissions: { administration: "write" },
+            repository_selection: "selected",
+          });
+        } else {
+          headers.push(new Headers(init?.headers).get("authorization") ?? "");
+          response = url.endsWith("generate-jitconfig")
+            ? json({ runner: { id: 12 } })
+            : json({
+                id: 10,
+                private: true,
+                visibility: "private",
+                owner: { login: settings.github.owner },
+              });
+        }
+        Object.defineProperty(response, "url", { value: url });
+        return response;
+      }),
+    );
+    const github = new GitHub(settings);
+    await expect(
+      github.jit("app", "managed-runner", ["self-hosted"], 10),
+    ).resolves.toEqual({ runner: { id: 12 } });
+    expect(minted).toEqual([
+      { repository_ids: [10], permissions: { administration: "write" } },
+    ]);
+    expect(headers).toEqual(["token fixture-scoped", "token fixture-scoped"]);
+  } finally {
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

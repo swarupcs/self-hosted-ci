@@ -204,6 +204,20 @@ export function inspectWorkflowFile(source: string, instance = "personal-ci") {
         },
       ];
     }),
+    truncatedActionJobs: entries
+      .filter(([, job]) => Array.isArray(job?.steps) && job.steps.length > 250)
+      .map(([name]) => name),
+    actionReferences: entries.flatMap(([job, value]) =>
+      Array.isArray(value?.steps)
+        ? value.steps
+            .slice(0, 250)
+            .flatMap((step) =>
+              typeof step?.uses === "string"
+                ? [{ job, reference: step.uses.slice(0, 256) }]
+                : [],
+            )
+        : [],
+    ),
     workflowPermissions: doc.has("permissions"),
   };
 }
@@ -268,6 +282,7 @@ export function inspectRunnerRouting(source: string, instance: string) {
       labels: string[];
       jobs: string[];
       occurrences: number;
+      issues: string[];
       dispatchSelfHosted: boolean;
     }
   >();
@@ -282,17 +297,25 @@ export function inspectRunnerRouting(source: string, instance: string) {
         if (
           hostedLabel.test(fallback!) &&
           Array.isArray(labels) &&
-          labels.every((label) => typeof label === "string") &&
-          inspectJob(name, { ...job, "runs-on": labels }, instance).status ===
-            "labels-compatible"
-        )
+          labels.every(
+            (label) => typeof label === "string" && !label.includes("${{"),
+          )
+        ) {
+          const inspected = inspectJob(
+            name,
+            { ...job, "runs-on": labels },
+            instance,
+          );
+          if (inspected.runner !== "platform") continue;
           flags.set(variable!, {
             branch: branch!,
             labels,
             jobs: [name],
             occurrences: 1,
+            issues: inspected.reasons,
             dispatchSelfHosted: false,
           });
+        }
       } catch {
         // An unresolved expression is left for manual review.
       }
@@ -313,12 +336,17 @@ export function inspectRunnerRouting(source: string, instance: string) {
           hostedGuard.exec(expression(candidate.if))?.[1] === variable,
       );
       const inspected = inspectJob(name, job, instance);
-      if (hosted.length === 1 && inspected.status === "labels-compatible")
+      if (
+        hosted.length === 1 &&
+        inspected.runner === "platform" &&
+        inspected.labels.every((label) => !label.includes("${{"))
+      )
         flags.set(variable!, {
           branch: branch!,
           labels: inspected.labels,
           jobs: [name, hosted[0]![0]],
           occurrences: 2,
+          issues: inspected.reasons,
           dispatchSelfHosted: expression(job.if).includes(
             "'workflow_dispatch'",
           ),
@@ -361,9 +389,14 @@ export function inspectRunnerRouting(source: string, instance: string) {
     }),
     dynamicReference,
     guardedJobs: switches.flatMap(({ variable, branch, labels }) =>
-      flags
-        .get(variable)!
-        .jobs.map((name) => ({ name, variable, branch, labels })),
+      flags.get(variable)!.jobs.map((name, index) => ({
+        name,
+        variable,
+        branch,
+        labels,
+        selfHosted: index === 0,
+        issues: index === 0 ? flags.get(variable)!.issues : [],
+      })),
     ),
     switches: inspection.triggers.some((t) => unsafeEvents.includes(t))
       ? []

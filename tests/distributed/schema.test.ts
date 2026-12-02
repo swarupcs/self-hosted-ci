@@ -64,7 +64,7 @@ describe.skipIf(!url)("Drizzle schema, migrations and drift detection", () => {
     const catalog = await readCatalog(migrated.db.pool, migrated.name);
     const modelled = tables.map((t) => getTableConfig(t).name).sort();
     expect(modelled).toEqual(catalog.tables);
-    expect(modelled.length).toBe(54);
+    expect(modelled.length).toBe(56);
   });
 
   it("matches the migrated database column, constraint and index for index", async () => {

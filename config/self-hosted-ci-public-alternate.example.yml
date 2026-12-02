@@ -1,0 +1,21 @@
+name: Public runner group alternate workflow
+on:
+  workflow_dispatch:
+permissions: {}
+jobs:
+  alternate:
+    if: >-
+      github.event.repository.visibility == 'public' &&
+      github.ref_protected &&
+      github.ref_name == github.event.repository.default_branch &&
+      vars.CI_PUBLIC_BOUNDARY_STAGING_REPOSITORY_ID == format('{0}', github.repository_id)
+    runs-on:
+      group: ci-public-boundary-staging
+      labels: [self-hosted, linux]
+    timeout-minutes: 1
+    steps:
+      - name: Report unexpected assignment
+        shell: bash
+        run: |
+          printf '%s\n' 'The alternate workflow was unexpectedly assigned.' >&2
+          exit 1

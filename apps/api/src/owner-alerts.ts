@@ -2,6 +2,7 @@ import express from "express";
 import { z } from "zod";
 import { transaction, type DB } from "@self-hosted-ci/database";
 import type { Environment } from "./config.js";
+import { ownerAlertInbox } from "./owner-alert-inbox.js";
 import { notificationTarget, signNotification } from "./maintenance.js";
 import {
   privateAdmission,
@@ -19,6 +20,7 @@ const settings = z.record(
 );
 const routes = (env: Environment) =>
   env.CI_OWNER_ALERTS ? settings.parse(JSON.parse(env.CI_OWNER_ALERTS)) : {};
+const deliveryLimit = 5;
 const prefix = "ci-owner-alert:";
 type Run = {
   repo: string;
@@ -36,7 +38,13 @@ function older(run: Run, previous: Run) {
     (run.id === previous.id && run.attempt < previous.attempt)
   );
 }
-type Incident = { first: Run; last: Run; count: number; open: boolean };
+type Incident = {
+  first: Run;
+  last: Run;
+  count: number;
+  open: boolean;
+  recovery?: { id: string; finished: string };
+};
 type Alert = {
   event: "ci.failure.opened" | "ci.failure.recovered";
   run: Run;
@@ -123,7 +131,19 @@ export async function collectOwnerAlerts(db: DB, env: Environment) {
           previous && (!failed || previous.open) ? previous.first : run;
         const last =
           previous?.open && older(run, previous.last) ? previous.last : run;
-        const incident: Incident = { first, last, count, open: failed };
+        // Keep the original recovery even when later successful runs advance the watermark.
+        const recovery = failed
+          ? undefined
+          : previous?.open
+            ? { id: run.id, finished: run.finished }
+            : previous?.recovery;
+        const incident: Incident = {
+          first,
+          last,
+          count,
+          open: failed,
+          recovery,
+        };
         await c.query(
           `INSERT INTO scheduler_state(key,value) VALUES($1,$2)
           ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=now()`,
@@ -186,13 +206,13 @@ export async function deliverOwnerAlerts(
       SELECT s.key,s.value FROM scheduler_state s JOIN repositories r ON r.id=(s.value->'alert'->'run'->>'repo')::bigint
       WHERE s.key LIKE 'ci-owner-alert:delivery:%' AND ${privateAdmission}
       AND s.value->'alert'->'run'->>'repo'=ANY($1::text[]) AND s.updated_at <= now()
-      AND (s.value->>'attempts')::int<5 AND NOT (s.value ? 'deliveredAt')
+      AND (s.value->>'attempts')::int<${deliveryLimit} AND NOT (s.value ? 'deliveredAt')
       AND NOT EXISTS (
         SELECT 1 FROM scheduler_state earlier WHERE earlier.key LIKE 'ci-owner-alert:delivery:%'
         AND earlier.value->'alert'->>'incident'=s.value->'alert'->>'incident'
         AND earlier.value->'alert'->>'event'='ci.failure.opened'
         AND s.value->'alert'->>'event'='ci.failure.recovered'
-        AND NOT(earlier.value ? 'deliveredAt') AND (earlier.value->>'attempts')::int<5
+        AND NOT(earlier.value ? 'deliveredAt') AND (earlier.value->>'attempts')::int<${deliveryLimit}
       ) ORDER BY s.updated_at,s.key LIMIT 2`,
         [ids],
       )
@@ -235,7 +255,7 @@ export async function deliverOwnerAlerts(
       } catch {
         failed = true;
         await c.query(
-          `UPDATE scheduler_state SET value=value||jsonb_build_object('attempts',$2::int),updated_at=now()+$2::int*interval '2 minutes' WHERE key=$1`,
+          `UPDATE scheduler_state SET value=value||jsonb_build_object('attempts',$2::int,'lastFailedAt',now()),updated_at=now()+$2::int*interval '2 minutes' WHERE key=$1`,
           [key, attempts + 1],
         );
       }
@@ -253,6 +273,7 @@ export async function deliverOwnerAlerts(
 
 export function ownerAlertRoutes(db: DB, env: Environment): express.Router {
   const router = express.Router();
+  router.use(ownerAlertInbox(db, () => routes(env), deliveryLimit));
   router.get("/repositories/:id/owner-alerts", async (req, res) => {
     const repo = id.parse(req.params.id);
     const route = routes(env)[repo];

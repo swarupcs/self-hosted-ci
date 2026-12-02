@@ -1,5 +1,6 @@
 #!/bin/bash
 set -euo pipefail
+export PATH=/opt/self-hosted-ci-tools/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 config=/etc/self-hosted-ci
 state="$config/runtime-verified.json"
 failure="$config/runtime-verification-failure.json"
@@ -85,6 +86,8 @@ if [[ ! -f "$state" ]]; then
   exit 1
 fi
 saved=$(cat -- "$state") || saved=''
+uid=$(id -u ci-runtime 2>/dev/null) || uid=''
+host="unix:///run/user/$uid/docker.sock"
 code=''
 current='{}'
 if [[ -L "$state" || $(stat -c '%u:%a' "$state") != 0:644 ]] || ! jq -e '
@@ -92,16 +95,22 @@ if [[ -L "$state" || $(stat -c '%u:%a' "$state") != 0:644 ]] || ! jq -e '
   (.networkFingerprint | type == "string" and test("^[0-9a-f]{64}$"))
 ' <<<"$saved" >/dev/null 2>&1; then
   code=VERIFICATION_RECORD_INVALID
-elif ! jq -e '.version == 2' <<<"$saved" >/dev/null; then
+elif ! jq -e '.version == 3' <<<"$saved" >/dev/null; then
   code=VERIFICATION_SCHEMA_UNSUPPORTED
 elif ! jq -e --arg boot "$(cat /proc/sys/kernel/random/boot_id)" \
-  --arg host "unix:///run/user/$(id -u ci-runtime)/docker.sock" '
-  keys == ["bootId","checkedAt","dockerHost","enforcement","network","networkFingerprint","networkInputs","runnerDns","verifiedAt","version"] and
+  --arg host "$host" '
+  keys == ["bootId","checkedAt","dockerHost","enforcement","network","networkFingerprint","networkInputs","runnerDns","socketIdentity","verifiedAt","version"] and
   .bootId == $boot and .dockerHost == $host and .enforcement == true and .network == true and
+  (.socketIdentity | type == "string" and test("^[0-9]{1,20}:[0-9]{1,20}:[0-9]{1,21}$")) and
   ([.verifiedAt,.checkedAt] | all(type == "number" and . > 0 and . == floor)) and
   (.networkInputs | keys == ["addresses","dns","firewall","routes"] and all(.[]; type == "string" and test("^[0-9a-f]{64}$"))) and
   (.runnerDns | type == "array" and length >= 1 and length <= 3 and all(.[]; type == "string"))
 ' <<<"$saved" >/dev/null 2>&1; then
+  code=VERIFICATION_RECORD_INVALID
+elif ! socket_identity=$(node "$(dirname "$0")/runtime-socket-identity.mjs" "$host"); then
+  code=ROOTLESS_DOCKER_UNAVAILABLE
+elif ! jq -e --arg identity "$socket_identity" '.socketIdentity == $identity' <<<"$saved" >/dev/null; then
+  echo 'The rootless Docker socket changed since verification.' >&2
   code=VERIFICATION_RECORD_INVALID
 else
   current=$(snapshot) || current='{}'

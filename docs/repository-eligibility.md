@@ -13,6 +13,49 @@ Open **Repositories → Details → Effective repository policy** to review the 
 
 The control plane writes GitHub Actions variables only for supported guarded workflow patterns. A hard-coded `runs-on: ubuntu-latest` or an unsupported expression requires a reviewed workflow edit. The routing tab provides a migration snippet and a copyable prompt for compatible migrations. The dashboard distinguishes a blocked self-hosted preference from observed GitHub routing. A blocked self-hosted preference leaves the routing variable unchanged. An explicit GitHub-hosted preference can update the variable so subsequent runs follow the alternate runner expression already in the workflow. Review that expression and GitHub billing before changing preferences.
 
+### Workflow compatibility during reconciliation
+
+Reconciliation inspects the workflow and supported same-repository action
+references at the default branch commit. A Docker action nested in a local
+composite, an unsupported job or service container, or incomplete local
+inspection holds a guarded self-hosted flag for review. The Runner routing tab
+shows the reason and the observed GitHub variable value. The controller
+rechecks the branch revision before a write.
+
+An explicit GitHub-hosted preference can disable a supported guarded switch
+even when its self-hosted job has a Docker dependency. Review the workflow
+for manual dispatch paths that select a self-hosted runner independently of
+the variable. When approving a workflow, review action implementations, custom checkout
+behavior, reusable workflows, and dynamic references.
+
+In **Onboarding → Action compatibility**, choose **Inspect pinned public
+actions** to read public action manifests at the full commit SHA written in
+the workflow. The controller uses GitHub's public API with no app token.
+It can follow pinned public references inside composites and identify Docker
+requirements. A manifest can remain unavailable when its repository is private,
+GitHub throttles requests, or the scan reaches its limits. Moving refs and
+relative references inside a public composite still need manual review.
+The check reads manifest metadata only. Automatic variable reconciliation
+continues to inspect same-repository dependencies.
+
+### Container requirements in queued runs
+
+Before provisioning a runner, the scheduler can inspect the workflow file at
+the commit GitHub reports for the queued run using repository-scoped read
+access. When the queued job name matches a unique static job, the scheduler
+can detect a literal job or service container, an unconditional `docker://`
+step, or a Docker action pinned to a full commit SHA in the same repository.
+It also follows unconditional steps in pinned same-repository composites.
+Scheduling shows why the job needs a GitHub-hosted route. The scheduler skips
+the capacity reservation and just-in-time runner registration for that job.
+
+The scheduler caches checks by repository, commit, and workflow path. It
+checks at most six action manifest paths for each uncached workflow and waits
+up to two seconds for the optional inspection. Unavailable definitions,
+ambiguous labels, matrices, reusable workflows, conditional steps, references
+relative to the checkout, other repositories, and moving refs continue through
+the existing scheduling checks. GitHub still assigns jobs to registered runners.
+
 ## Public trust and execution boundary
 
 Repository-level GitHub JIT registration identifies a repository and runner labels. GitHub can assign another compatible job to that runner before the platform receives an assignment event. A public workflow restricted to a protected branch can share runner labels with workflows submitted by an untrusted contributor. Pull requests, forks, and alternate events can therefore reach a repository-scoped runner unless GitHub enforces the restriction before assignment.
@@ -24,6 +67,123 @@ Signed GitHub visibility, ownership, and access-loss events quarantine affected 
 First-party build cache, CI observation uploads, and automatic failure handling continue to require separate private authorization. Cache tokens issued before a security change cannot regain access after re-enablement. Public visibility and approval grant no cache, build, deployment, registry, host Docker, worker credential, or AI provider access. GitHub-managed Actions caches retain their repository and ref rules. Isolated image builds retain their dedicated builder, OIDC or registry controls, and mutual TLS configuration.
 
 Enabling public workloads in a future release requires a GitHub assignment boundary for approved workflows and refs, plus dedicated, verified isolation for public jobs. Repository approval, runner labels, and after-assignment auditing alone cannot enforce this boundary.
+
+### Verify a public staging runner group's restrictions
+
+Use the built checkout to read a reviewed **organization** runner group.
+Set `CI_RUNNER_GROUP_GITHUB_TOKEN` through the protected environment.
+Use a credential with the organization's **Self-hosted runners: read**
+permission and GitHub read access to the reviewed staging repository.
+
+```sh
+pnpm verify:runner-group --organization "$STAGING_ORG" \
+  --repository "$STAGING_REPOSITORY" --repository-id "$STAGING_REPOSITORY_ID" \
+  --group-id "$STAGING_RUNNER_GROUP_ID" \
+  --workflow .github/workflows/public-boundary-smoke.yml \
+  --commit "$STAGING_COMMIT_SHA"
+```
+
+The verifier expects a dedicated, non-inherited group with public
+repositories allowed, exactly one selected repository, and workflow
+restrictions containing only the exact `ORG/REPO/PATH@FULL_SHA`. The
+repository must be active, public, organization-owned, and on the reviewed
+protected default-branch revision. The Git tree must contain a regular
+workflow file at that revision. The verifier checks the mutable settings
+again before reporting success.
+
+The JSON report records observations at the time of the check. Exit 0
+means verified, 1 means a setting did not match, and 2 means the input or
+evidence was unavailable. Public scheduling requires separate live
+assignment and worker-isolation acceptance. The current scheduler retains
+its private-repository requirement.
+[GitHub runner group API](https://docs.github.com/en/rest/actions/self-hosted-runner-groups#get-a-self-hosted-runner-group-for-an-organization)
+
+For live acceptance, use a disposable organization repository, dedicated
+runner group, and disposable isolated Linux worker. Copy
+`config/self-hosted-ci-public-boundary.example.yml` to the workflow path
+above without edits. Use the dedicated group name `ci-public-boundary-staging`. Set
+`CI_PUBLIC_BOUNDARY_STAGING_REPOSITORY_ID` to the exact numeric repository
+ID, protect the default branch, and pin the group to the reviewed commit.
+The workflow uses manual dispatch, zero repository token permissions, and
+a fixed capability probe. Review group restrictions before making a
+disposable runner available.
+
+Record the numeric runner ID from its disposable registration before dispatch.
+After the manual smoke finishes and the runner deregisters, verify the actual
+assignment. The credential also needs **Actions: read** on the repository.
+
+```sh
+pnpm verify:runner-group --organization "$STAGING_ORG" \
+  --repository "$STAGING_REPOSITORY" --repository-id "$STAGING_REPOSITORY_ID" \
+  --group-id "$STAGING_RUNNER_GROUP_ID" \
+  --workflow .github/workflows/public-boundary-smoke.yml --commit "$STAGING_COMMIT_SHA" \
+  --run-id "$STAGING_RUN_ID" --attempt "$STAGING_RUN_ATTEMPT" --runner-id "$STAGING_RUNNER_ID"
+```
+
+The three assignment arguments are required together. The verifier compares
+the pinned Git blob with the shipped workflow and checks the exact run
+attempt, trigger, branch, and source repository. The report includes
+`assignedJobId` when GitHub confirms that the single successful job and its
+isolation step ran on the reviewed group and runner. Read the overall
+`status` for the final result. The verifier also checks deregistration
+against the complete organization runner inventory (up to 10,000 entries)
+and detects a superseding attempt or policy change during verification.
+
+Keep the report with the staging run URL. It records GitHub assignment and
+the restrictions exercised inside that job. Collect host teardown and
+network isolation evidence separately. See [distributed acceptance](distributed-acceptance.md).
+
+### Observe an alternate workflow staying unassigned
+
+Copy `config/self-hosted-ci-public-alternate.example.yml` without edits to
+`.github/workflows/public-boundary-alternate.yml` on the same reviewed
+commit as the approved smoke workflow. Keep only the approved workflow
+SHA in the dedicated group restriction. Register one disposable, isolated
+runner in the group with the `self-hosted` and `linux` labels and record its
+numeric ID. Dispatch only the alternate workflow from the protected
+default branch, then observe its queued attempt while the runner is idle.
+
+```sh
+pnpm verify:runner-group --organization "$STAGING_ORG" \
+  --repository "$STAGING_REPOSITORY" --repository-id "$STAGING_REPOSITORY_ID" \
+  --group-id "$STAGING_RUNNER_GROUP_ID" \
+  --workflow .github/workflows/public-boundary-smoke.yml --commit "$STAGING_COMMIT_SHA" \
+  --alternate-workflow .github/workflows/public-boundary-alternate.yml \
+  --alternate-run-id "$ALTERNATE_RUN_ID" --alternate-attempt "$ALTERNATE_RUN_ATTEMPT" \
+  --runner-id "$STAGING_RUNNER_ID" --observe-seconds 30
+```
+
+The command verifies both immutable workflow blobs and samples the job
+about every five seconds over a window of 15 to 120 seconds. Each sample
+requires the same queued job with no assigned runner, and the expected
+runner online and idle in the dedicated group before and after that sample.
+The report records the window, sample count and job ID. It captures
+observations for this run and runner. It does not receive a denial reason
+from GitHub.
+
+After recording the result, cancel the alternate run in GitHub and run
+the approved smoke with the same disposable registration. Wait for GitHub
+to show the alternate as cancelled before dispatching the approved smoke.
+Once the approved run succeeds and the runner deregisters, verify both
+recorded outcomes in one report.
+
+```sh
+pnpm verify:runner-group --organization "$STAGING_ORG" \
+  --repository "$STAGING_REPOSITORY" --repository-id "$STAGING_REPOSITORY_ID" \
+  --group-id "$STAGING_RUNNER_GROUP_ID" \
+  --workflow .github/workflows/public-boundary-smoke.yml --commit "$STAGING_COMMIT_SHA" \
+  --run-id "$STAGING_RUN_ID" --attempt "$STAGING_RUN_ATTEMPT" --runner-id "$STAGING_RUNNER_ID" \
+  --alternate-workflow .github/workflows/public-boundary-alternate.yml \
+  --alternate-run-id "$ALTERNATE_RUN_ID" --alternate-attempt "$ALTERNATE_RUN_ATTEMPT"
+```
+
+The combined report checks both pinned workflow files and exact run attempts.
+GitHub must show the alternate's job cancelled with no assigned runner and
+no executed steps before the approved job started. A rerun, missing timing,
+or changed runner group restrictions fails the paired check. Keep the earlier
+idle observation and both run URLs with the combined report. The observation
+captures the runner's availability during the alternate run, and the paired
+report captures the final outcomes from GitHub.
 
 ## Deploy to Dokploy and Vercel
 

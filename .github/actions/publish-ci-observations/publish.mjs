@@ -3,8 +3,12 @@ import { randomUUID } from "node:crypto";
 import { open, realpath } from "node:fs/promises";
 import { isAbsolute, relative, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
+import { setTimeout } from "node:timers/promises";
+import { outputMasks } from "./masks.mjs";
 
 const env = process.env;
+const { OBSERVATION_MASK_VALUES: configuredMasks, ...childEnv } = env;
+const masker = outputMasks(env.ACTIONS_ID_TOKEN_REQUEST_TOKEN, configuredMasks);
 const api = new URL(env.OBSERVATION_API);
 if (
   api.protocol !== "https:" ||
@@ -19,6 +23,9 @@ const endpoint = api.origin + "/api/v1/ci/observations";
 const source = env.OBSERVATION_SOURCE || env.GITHUB_JOB;
 if (!/^[a-zA-Z0-9_.-]{1,64}$/.test(source ?? ""))
   throw new Error("Invalid observation source name");
+const logScope = env.OBSERVATION_LOG_SCOPE || "run";
+if (logScope !== "job" && logScope !== "run")
+  throw new Error("Use run or job for the observation log scope");
 const prefix = randomUUID();
 let token,
   tokenAt = 0,
@@ -46,25 +53,38 @@ async function identity() {
   token = (await response.json()).value;
   if (typeof token !== "string" || !/^[\w.-]{1,12000}$/.test(token))
     throw new Error("Invalid GitHub workflow identity");
+  masker.register(token);
   console.log("::add-mask::" + token);
   tokenAt = Date.now();
   return token;
 }
 async function publish(data) {
   if (limited && data.kind === "log") return;
+  const jobScoped = data.kind === "log" && logScope === "job";
+  const body = JSON.stringify({
+    ...data,
+    ...(jobScoped ? { scope: "job" } : {}),
+    source,
+    key: `${prefix}-${++seq}`,
+  });
   try {
-    const response = await fetch(endpoint, {
-      method: "POST",
-      redirect: "error",
-      signal: AbortSignal.timeout(8000),
-      headers: {
-        Authorization: "Bearer " + (await identity()),
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ ...data, source, key: `${prefix}-${++seq}` }),
-    });
-    if (response.status === 429 && data.kind === "log") limited = true;
-    if (!response.ok) throw new Error("ineligible or unavailable");
+    for (const delay of jobScoped ? [0, 2000, 4000, 8000] : [0]) {
+      if (delay) await setTimeout(delay);
+      const response = await fetch(endpoint, {
+        method: "POST",
+        redirect: "error",
+        signal: AbortSignal.timeout(8000),
+        headers: {
+          Authorization: "Bearer " + (await identity()),
+          "Content-Type": "application/json",
+        },
+        body,
+      });
+      if (response.ok) return;
+      if (response.status === 429 && data.kind === "log") limited = true;
+      if (!jobScoped || response.status !== 409) break;
+    }
+    throw new Error("ineligible or unavailable");
   } catch {
     if (!reported)
       console.warn(
@@ -76,22 +96,11 @@ async function publish(data) {
 let pending = "",
   sending = null,
   total = 0,
-  capture = true;
-const masks = new Set([env.ACTIONS_ID_TOKEN_REQUEST_TOKEN].filter(Boolean));
+  published = 0,
+  maskWarning = false;
 function addLine(line) {
-  if (line.startsWith("::add-mask::")) {
-    const mask = line
-      .slice("::add-mask::".length)
-      .replaceAll("%0A", "\n")
-      .replaceAll("%0D", "\r")
-      .replaceAll("%25", "%");
-    if (masks.size >= 64) capture = false;
-    if (capture && mask) masks.add(mask);
-    return;
-  }
-  if (!capture) return;
-  for (const mask of masks) line = line.replaceAll(mask, "[redacted]");
-  addOutput(line + "\n");
+  const text = masker.line(line);
+  if (text !== undefined) addOutput(text + "\n");
 }
 function lineReader() {
   let partial = "",
@@ -102,6 +111,9 @@ function lineReader() {
     for (const [index, part] of parts.entries()) {
       if (!overflow) {
         if (partial.length + part.length > 7900) {
+          masker.overflowingLine(
+            partial + part.slice(0, 7900 - partial.length),
+          );
           overflow = true;
           partial = "";
         } else partial += part;
@@ -123,15 +135,26 @@ function lineReader() {
 }
 const limit = 256_000;
 function addOutput(data) {
-  if (total >= limit) return;
-  const cropped = data.slice(0, Math.min(limit - total, 8000 - pending.length));
-  pending += cropped;
-  total += cropped.length;
+  if (data.length > Math.min(limit - total, 8000 - pending.length)) return;
+  pending += data;
+  total += data.length;
 }
 function flush() {
+  if (!masker.enabled) {
+    pending = "";
+    if (!maskWarning) {
+      maskWarning = true;
+      console.warn(
+        "::warning::Streamed output was disabled by an invalid or oversized mask registration.",
+      );
+    }
+    return;
+  }
   if (sending || !pending) return;
-  const text = pending;
+  const text = masker.redact(pending);
   pending = "";
+  if (text.length > Math.min(limit - published, 8000)) return;
+  published += text.length;
   sending = publish({ kind: "log", text }).finally(() => {
     sending = null;
   });
@@ -140,20 +163,21 @@ let status = 0;
 if (env.OBSERVATION_SCRIPT) {
   const child = spawn(
     "bash",
-    ["-eo", "pipefail", "-c", env.OBSERVATION_SCRIPT],
-    { stdio: ["inherit", "pipe", "pipe"] },
+    // A shared pipe preserves mask registration order across stdout and stderr.
+    [
+      "-c",
+      'exec bash -eo pipefail -c "$1" 2>&1',
+      "bash",
+      env.OBSERVATION_SCRIPT,
+    ],
+    { env: childEnv, stdio: ["inherit", "pipe", "inherit"] },
   );
-  for (const [stream, target] of [
-    [child.stdout, process.stdout],
-    [child.stderr, process.stderr],
-  ]) {
-    const reader = lineReader();
-    stream.on("data", (data) => {
-      target.write(data);
-      reader.write(data);
-    });
-    stream.on("end", reader.end);
-  }
+  const reader = lineReader();
+  child.stdout.on("data", (data) => {
+    process.stdout.write(data);
+    reader.write(data);
+  });
+  child.stdout.on("end", reader.end);
   const timer = setInterval(flush, 2000);
   try {
     status = await new Promise((done) => {

@@ -106,10 +106,45 @@ export const envSchema = z.object({
     .regex(/^\d{1,18}(,\d{1,18})*$/)
     .optional(),
   CI_AUTOSCALE: z.string().max(8000).optional(),
+  CI_LINODE_INSTANCES: z.string().max(2000).optional(),
+  CI_LINODE_RETIRE_IDLE_MINUTES: z.coerce
+    .number()
+    .int()
+    .min(30)
+    .max(10080)
+    .optional(),
+  CI_LINODE_ENROLLMENT_SSH: z.string().max(4096).optional(),
+  CI_LINODE_DEMAND: z.string().max(4096).optional(),
+  CI_LINODE_PROVISION: z.string().max(4096).optional(),
+  CI_LINODE_PROVISION_TOKEN: z.string().min(1).max(512).optional(),
+  CI_LINODE_TOKEN: z.string().min(1).max(512).optional(),
   VERCEL_PREVIEW_TOKEN: z.string().min(1).max(1000).optional(),
   CI_PREVIEW: z.string().max(12000).optional(),
   CI_OWNER_ALERTS: z.string().max(16000).optional(),
   BLOCKED_CHECKS_REPOS: z
+    .string()
+    .regex(/^\d{1,18}(,\d{1,18})*$/)
+    .optional(),
+  RELEASE_REGISTRY_REPOS: z
+    .string()
+    .regex(/^\d{1,18}(,\d{1,18})*$/)
+    .optional(),
+  RELEASE_REGISTRY_ORIGIN: optionalUrl,
+  RELEASE_REGISTRY_NAMESPACE: z
+    .string()
+    .max(120)
+    .regex(/^[a-z0-9]+(?:[._-][a-z0-9]+)*(?:\/[a-z0-9]+(?:[._-][a-z0-9]+)*)*$/)
+    .optional(),
+  RELEASE_REGISTRY_AUTHORIZATION: z
+    .string()
+    .max(4096)
+    .regex(/^(?:Basic|Bearer) [A-Za-z0-9._~+/=-]+$/)
+    .optional(),
+  RELEASE_PUBLISH_REPOS: z
+    .string()
+    .regex(/^\d{1,18}(,\d{1,18})*$/)
+    .optional(),
+  RELEASE_FINALIZE_REPOS: z
     .string()
     .regex(/^\d{1,18}(,\d{1,18})*$/)
     .optional(),
@@ -146,7 +181,19 @@ export const envSchema = z.object({
     .max(65_536)
     .default(4096),
   BUILD_CACHE_ARTIFACT_MB: z.coerce.number().int().min(1).max(256).default(64),
+  PASSKEYS_ENABLED: z
+    .union([z.boolean(), z.enum(["true", "false"])])
+    .default(false)
+    .transform((v) => v === true || v === "true"),
   APP_URL: optionalUrl,
+  WORKER_BOOTSTRAP_COMMIT: z
+    .string()
+    .regex(/^[0-9a-f]{40}$/)
+    .optional(),
+  WORKER_BOOTSTRAP_SHA256: z
+    .string()
+    .regex(/^[0-9a-f]{64}$/)
+    .optional(),
   API_URL: optionalUrl,
   WORKER_RELEASE_PUBLIC_KEY_FILE: z.string().startsWith("/").optional(),
   WORKER_RELEASE_APPROVAL_FILE: z.string().startsWith("/").optional(),

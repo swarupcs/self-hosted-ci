@@ -35,6 +35,8 @@ export const runAfterRepositoryReview = `(
   (wr.metadata->>'created_at')::timestamptz > (r.metadata->>'trustInvalidatedAt')::timestamptz
 )`;
 
+export const privateRunAfterReview = `${privateAdmission} AND wr.head_repo_id=r.id AND ${runAfterRepositoryReview}`;
+
 export function observedVisibility({ metadata, eligible }: PolicyRepository) {
   if (metadata.visibility === "internal" || metadata.visibility === "unknown")
     return metadata.visibility;

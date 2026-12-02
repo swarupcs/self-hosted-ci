@@ -94,11 +94,11 @@ export class Manager {
       if (state.after > Date.now()) continue;
       const repo = this.repo(state.repoId);
       try {
-        const remote = await this.github.runners(repo.name);
+        const remote = await this.github.runners(repo.name, repo.id);
         const runner = remote.find(
           (item) => item.name === key.slice("cleanup:".length),
         );
-        if (runner) await this.github.remove(repo.name, runner.id);
+        if (runner) await this.github.remove(repo.name, runner.id, repo.id);
         remove.run(key);
       } catch {
         state.attempt++;
@@ -148,10 +148,12 @@ export class Manager {
           continue;
         }
 
-        const remote = await this.github.runners(repo.name).catch((error) => {
-          if (error.status === 404) return null;
-          throw error;
-        });
+        const remote = await this.github
+          .runners(repo.name, repo.id)
+          .catch((error) => {
+            if (error.status === 404) return null;
+            throw error;
+          });
         if (remote === null) {
           await this.cleanup(r, true);
           continue;
@@ -184,10 +186,12 @@ export class Manager {
     const tracked = new Set(this.store.active().map((runner) => runner.name));
     for (const repo of eligible) {
       const prefix = `personal-ci-${repo.id}-${this.c.instance.name}-`;
-      const remote = await this.github.runners(repo.name).catch((error) => {
-        if (error.status === 404) return [];
-        throw error;
-      });
+      const remote = await this.github
+        .runners(repo.name, repo.id)
+        .catch((error) => {
+          if (error.status === 404) return [];
+          throw error;
+        });
       for (const runner of remote) {
         if (
           runner.name.startsWith(prefix) &&
@@ -196,7 +200,7 @@ export class Manager {
           !runner.busy &&
           !tracked.has(runner.name)
         )
-          await this.github.remove(repo.name, runner.id);
+          await this.github.remove(repo.name, runner.id, repo.id);
       }
     }
     this.orphanScan = Date.now();

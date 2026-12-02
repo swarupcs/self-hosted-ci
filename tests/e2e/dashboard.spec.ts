@@ -2,15 +2,20 @@ import {
   test,
   expect,
 } from "../../apps/web/node_modules/@playwright/test/index.mjs";
-import { randomUUID } from "node:crypto";
+import { generateKeyPairSync, randomUUID, sign } from "node:crypto";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { migrate } from "../../packages/database/src/migrations.js";
 import type { Server } from "node:http";
 import { database } from "../../packages/database/src/index.js";
 import { createApp } from "../../apps/api/src/app.js";
+import { csrfToken } from "../../apps/api/src/auth.js";
 import { passwordHash, cipher, hash } from "../../apps/api/src/crypto.js";
 import { Scheduler } from "../../apps/api/src/scheduler.js";
 import type { GitHub } from "../../src/github/github.client.js";
 import { code, timeStep } from "../../apps/api/src/totp.js";
+import { releaseDocument } from "../../src/security/releases.js";
 test.describe("dashboard with real isolated PostgreSQL API", () => {
   test.skip(
     !process.env.TEST_DATABASE_URL,
@@ -18,6 +23,8 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
   );
   const schema = "ci_e2e_" + randomUUID().replaceAll("-", "");
   let server: Server;
+  let releaseKeyDirectory: string | undefined;
+  const releaseKeys = generateKeyPairSync("ed25519");
   const admin = database(
     process.env.TEST_DATABASE_URL ?? "postgresql://localhost/unused",
   );
@@ -27,6 +34,14 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
   url.searchParams.set("options", `-csearch_path=${schema}`);
   const db = database(url.toString());
   test.beforeAll(async () => {
+    releaseKeyDirectory = await mkdtemp(
+      join(tmpdir(), "dashboard-worker-release-"),
+    );
+    const releaseKeyPath = join(releaseKeyDirectory, "public.pem");
+    await writeFile(
+      releaseKeyPath,
+      releaseKeys.publicKey.export({ type: "spki", format: "pem" }),
+    );
     await admin.pool.query(`CREATE SCHEMA ${schema}`);
     await migrate(db);
     await db.pool.query("INSERT INTO users VALUES($1,$2,$3,now())", [
@@ -49,6 +64,14 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
         COMMAND_ENCRYPTION_KEY: "ab".repeat(32),
         WEB_ORIGINS: "http://localhost:3015",
         COOKIE_SAME_SITE: "lax",
+        WORKER_RELEASE_PUBLIC_KEY_FILE: releaseKeyPath,
+        CI_OWNER_ALERTS: JSON.stringify({
+          "897": {
+            team: "Runtime team",
+            url: "https://receiver.example.test",
+            secret: "synthetic-dashboard-owner-alert-signing-key",
+          },
+        }),
       },
       new Scheduler(db, github, cipher("ab".repeat(32))),
     ).listen(4015);
@@ -59,6 +82,8 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
     await db.pool.end();
     await admin.pool.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
     await admin.pool.end();
+    if (releaseKeyDirectory)
+      await rm(releaseKeyDirectory, { recursive: true, force: true });
   });
   test("signs in, enrolls a pending server, navigates and changes theme", async ({
     page,
@@ -712,21 +737,94 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
     page,
   }) => {
     await db.pool.query(
-      "INSERT INTO repositories(id,name,eligible,policy,metadata) VALUES(9,'diagnosis-app',true,'{}','{}')",
+      "INSERT INTO repositories(id,name,eligible,policy,metadata) VALUES(9,'diagnosis-app',true,$1,'{}')",
+      [{ trusted: true, enabled: true, branches: ["main"], events: ["push"] }],
     );
     await db.pool.query(
       "INSERT INTO workflow_runs(id,repo_id,attempt,status,branch,event,head_repo_id,metadata) VALUES(90,9,1,'completed','main','push',9,'{}')",
     );
     await db.pool.query(
       "INSERT INTO jobs(id,repo_id,run_id,attempt,status,conclusion,labels,metadata) VALUES(91,9,90,1,'completed','failure','[]',$1)",
-      [JSON.stringify({ name: "typecheck" })],
+      [
+        JSON.stringify({
+          name: "typecheck",
+          check_run_id: "910",
+          execution_visibility: "private",
+          steps: [
+            {
+              number: 1,
+              name: "Check TypeScript",
+              status: "completed",
+              conclusion: "failure",
+            },
+          ],
+        }),
+      ],
     );
+    await db.pool.query(
+      "INSERT INTO ci_observations(run_id,attempt,kind,source,key,payload) VALUES(90,1,'log','typecheck','91:output',$1)",
+      [{ job_id: "91", check_run_id: "910", text: "Selected job output" }],
+    );
+    const headers = {
+      "access-control-allow-origin": "http://localhost:3015",
+      "access-control-allow-credentials": "true",
+      "access-control-allow-headers": "content-type,x-csrf-token",
+      "access-control-allow-methods": "POST,OPTIONS",
+    };
+    await page.route("**/api/v1/jobs/91/log-preview", async (route) => {
+      if (route.request().method() === "OPTIONS") {
+        await route.fulfill({ status: 204, headers });
+        return;
+      }
+      expect(route.request().postDataJSON()).toEqual({ attempt: 1 });
+      await route.fulfill({
+        headers,
+        json: {
+          attempt: 1,
+          text: Array.from({ length: 130 }, (_, i) =>
+            i === 128 ? "UNIQUE final line" : `Build output ${i + 1}`,
+          ).join("\n"),
+          capped: true,
+        },
+      });
+    });
+    await page.route("**/api/v1/jobs/91/log-search", async (route) => {
+      if (route.request().method() === "OPTIONS") {
+        await route.fulfill({ status: 204, headers });
+        return;
+      }
+      const { afterLine, ...request } = route.request().postDataJSON();
+      expect(request).toEqual({ attempt: 1, query: "archive marker" });
+      expect(afterLine === 0 || afterLine === 1200).toBe(true);
+      await route.fulfill({
+        headers,
+        json: {
+          attempt: 1,
+          matches: [
+            {
+              line: afterLine ? 1400 : 1200,
+              text: "archive marker " + (afterLine ? "second" : "first"),
+            },
+          ],
+          capped: true,
+          nextAfterLine: afterLine ? null : 1200,
+        },
+      });
+    });
     await page.goto("/jobs/91");
     await page.getByLabel("Email", { exact: true }).fill("browser@example.com");
     await page
       .getByLabel("Password", { exact: true })
       .fill("browser-test-password-only");
     await page.getByRole("button", { name: "Sign in", exact: true }).click();
+    const progress = page.getByRole("region", {
+      name: "Workflow step progress",
+    });
+    await expect(progress.getByText("Check TypeScript")).toBeVisible();
+    await page.getByText("Streamed job output", { exact: true }).click();
+    await expect(
+      page.getByText("[typecheck] Selected job output"),
+    ).toBeVisible();
     const diagnosis = page.getByRole("region", { name: "Job diagnosis" });
     await expect(
       diagnosis.getByRole("heading", { name: "Failure cause unknown" }),
@@ -737,6 +835,41 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
     await expect(
       diagnosis.getByRole("link", { name: "Download diagnostic JSON" }),
     ).toBeVisible();
+    const log = page.getByRole("region", { name: "Job log preview" });
+    await log.getByRole("button", { name: "Load log preview" }).click();
+    await expect(log.getByText("1–120 of 130 lines")).toBeVisible();
+    await log.getByRole("button", { name: "Next log page" }).click();
+    await expect(log.getByText("121–130 of 130 lines")).toBeVisible();
+    await log
+      .getByRole("searchbox", { name: "Search log lines" })
+      .fill("unique");
+    await expect(log.getByText("1–1 of 1 matching lines")).toBeVisible();
+    await expect(log.getByLabel("Sanitized job output")).toHaveText(
+      "129  UNIQUE final line",
+    );
+    await expect(
+      log.getByText("The preview reached its size limit.", { exact: false }),
+    ).toBeVisible();
+    await log.getByText("Search archived log", { exact: true }).click();
+    await log
+      .getByRole("searchbox", { name: "Search text in archive" })
+      .fill("archive marker");
+    await log
+      .getByRole("button", { name: "Search archive", exact: true })
+      .click();
+    await expect(log.getByLabel("Archived log matches")).toHaveText(
+      "1200  archive marker first",
+    );
+    await log.getByRole("button", { name: "Next archive results" }).click();
+    await expect(log.getByLabel("Archived log matches")).toHaveText(
+      "1400  archive marker second",
+    );
+    await log.getByRole("button", { name: "Previous archive results" }).click();
+    await expect(log.getByLabel("Archived log matches")).toHaveText(
+      "1200  archive marker first",
+    );
+    await log.getByRole("button", { name: "Clear archive results" }).click();
+    await expect(log.getByLabel("Archived log matches")).toBeHidden();
     await page.goto("/failures");
     await expect(
       page.getByRole("link", { name: "diagnosis-app · typecheck" }),
@@ -744,6 +877,29 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
     await expect(
       page.getByText("Disabled. Deterministic reports are available."),
     ).toBeVisible();
+
+    await db.pool.query(
+      "UPDATE workflow_runs SET status='in_progress' WHERE id=90",
+    );
+    await db.pool.query(
+      "INSERT INTO ci_observations(run_id,attempt,kind,source,key,payload) VALUES(90,1,'log','typecheck','run-output',$1)",
+      [{ text: "Selected run output" }],
+    );
+    await page.goto("/runs/90");
+    await page
+      .getByText("Streamed step output and JUnit results", { exact: true })
+      .click();
+    const runOutput = page.getByText("[typecheck] Selected run output");
+    await expect(runOutput).toBeVisible();
+    await db.pool.query("UPDATE repositories SET metadata=$1 WHERE id=9", [
+      { visibilityPending: true },
+    ]);
+    await expect(
+      page
+        .getByRole("alert")
+        .filter({ hasText: "Could not read CI observations." }),
+    ).toBeVisible();
+    await expect(runOutput).toHaveCount(0);
   });
 
   test("sets up two-step sign-in and signs in with a recovery code", async ({
@@ -956,6 +1112,302 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
         })
         .first(),
     ).toHaveAttribute("href", "/runs/8701");
+  });
+
+  test("reviews CI health, estimates runner costs and downloads the weekly summary", async ({
+    page,
+  }) => {
+    const repo = 871,
+      worker = randomUUID(),
+      profile = randomUUID();
+    await db.pool.query(
+      "INSERT INTO repositories(id,name,eligible,metadata,policy) VALUES($1,'health-fixture',true,'{}','{}')",
+      [repo],
+    );
+    await db.pool.query(
+      `INSERT INTO workflow_runs(id,repo_id,workflow_id,attempt,status,conclusion,branch,event,head_repo_id,metadata)
+        VALUES(8711,$1,871,1,'completed','failure','main','push',$1,
+        jsonb_build_object('name','Health checks','created_at',now()-interval '2 hours','head_sha',repeat('a',40)))`,
+      [repo],
+    );
+    await db.pool.query(
+      "UPDATE workflow_runs SET attempt=2,conclusion='success' WHERE id=8711",
+    );
+    await db.pool.query(
+      `INSERT INTO jobs(id,repo_id,run_id,attempt,status,conclusion,labels,runner_id,metadata)
+        VALUES(8712,$1,8711,2,'completed','success','[]',871100,
+         jsonb_build_object('name','build','queued_at',now()-interval '2 hours',
+          'started_at',now()-interval '90 minutes','completed_at',now()-interval '1 hour'))`,
+      [repo],
+    );
+    await db.pool.query(
+      "INSERT INTO servers(id,name,mode,state,configuration,capabilities) VALUES($1,'cost-fixture','dedicated','standby','{}','{}')",
+      [worker],
+    );
+    await db.pool.query(
+      "INSERT INTO runner_profiles(id,name,architecture,image,cpu,memory_mb,disk_gb,timeout_minutes,approved) VALUES($1,'health-cost','arm64',$2,1,2048,8,20,true)",
+      [profile, "ghcr.io/example/runner@sha256:" + "a".repeat(64)],
+    );
+    await db.pool.query(
+      `INSERT INTO runner_instances(name,server_id,repo_id,job_id,actual_job_id,profile_id,github_id,state,cpu,memory_mb,disk_gb,started_at,completed_at)
+        VALUES('health-cost',$1,$2,8712,8712,$3,871100,'destroyed',1,2048,8,now()-interval '90 minutes',now()-interval '1 hour')`,
+      [worker, repo, profile],
+    );
+    for (const [attempt, outcome] of [
+      [1, "failed"],
+      [2, "passed"],
+    ] as const) {
+      await db.pool.query(
+        "INSERT INTO ci_observations(run_id,attempt,kind,source,key,payload) VALUES(8711,$1,'junit','tests','report',$2)",
+        [
+          attempt,
+          {
+            cases: [{ id: "b".repeat(64), name: "Health check spec", outcome }],
+          },
+        ],
+      );
+    }
+    await page.goto("/analytics?tab=ci-health");
+    await page.getByLabel("Email", { exact: true }).fill("browser@example.com");
+    await page
+      .getByLabel("Password", { exact: true })
+      .fill("browser-test-password-only");
+    await page.getByRole("button", { name: "Sign in", exact: true }).click();
+    await expect(
+      page.getByRole("table", { name: "Workflow trends" }),
+    ).toContainText("health-fixture · Health checks");
+    await expect(
+      page.getByRole("table", { name: "Flaky-test evidence" }),
+    ).toContainText("Health check spec");
+    await page.getByLabel("CI health repository").selectOption(String(repo));
+    await page.getByLabel("CI health report period").selectOption("30");
+    await expect(page).toHaveURL(/repository=871.*days=30/);
+    await page
+      .context()
+      .grantPermissions(["clipboard-read", "clipboard-write"]);
+    await page.getByRole("button", { name: "Copy report link" }).click();
+    await expect(page.getByText("Report link copied")).toBeVisible();
+    const copied = await page.evaluate(() => navigator.clipboard.readText());
+    expect(copied).toBe(page.url());
+    await page.goto(copied);
+    await expect(page.getByLabel("CI health repository")).toHaveValue("871");
+    await expect(page.getByLabel("CI health report period")).toHaveValue("30");
+    const csv = page.waitForEvent("download");
+    await page.getByRole("button", { name: "Download workflow CSV" }).click();
+    expect((await csv).suggestedFilename()).toBe("ci-workflows-30d.csv");
+    await page.getByLabel("Self-hosted rate per hour").fill("2");
+    await page.getByLabel("GitHub-hosted rate per minute").fill("0.2");
+    await expect(page.getByText("$5.00", { exact: true })).toBeVisible();
+    const download = page.waitForEvent("download");
+    await page.getByRole("button", { name: "Download weekly summary" }).click();
+    expect((await download).suggestedFilename()).toMatch(
+      /^ci-weekly-\d{4}-\d{2}-\d{2}\.md$/,
+    );
+  });
+
+  test("filters, acknowledges and checks delivery for an owner alert", async ({
+    page,
+  }) => {
+    const repo = "897";
+    await db.pool.query(
+      "INSERT INTO repositories(id,name,eligible,metadata,policy) VALUES($1,'alert-fixture',true,'{}','{}')",
+      [repo],
+    );
+    const first = {
+      id: "8970",
+      repo,
+      workflow: "1",
+      name: "Owner build",
+      branch: "main",
+      attempt: 1,
+      finished: new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString(),
+      conclusion: "failure",
+    };
+    const recovered = {
+      ...first,
+      id: "8972",
+      workflow: "2",
+      name: "Recovered tests",
+    };
+    await db.pool.query(
+      `INSERT INTO scheduler_state(key,value) VALUES
+        ('ci-owner-alert:group:897:1:main',$1),('ci-owner-alert:group:897:2:main',$2),
+        ('ci-owner-alert:delivery:897:8970:1:ci.failure.opened',$3)`,
+      [
+        { first, last: first, count: 2, open: true },
+        {
+          first: recovered,
+          last: { ...recovered, id: "8973", conclusion: "success" },
+          count: 1,
+          open: false,
+        },
+        {
+          alert: {
+            event: "ci.failure.opened",
+            run: first,
+            incident: "897:8970:1",
+            failures: 2,
+          },
+          attempts: 1,
+        },
+      ],
+    );
+    const token = randomUUID();
+    await db.pool.query(
+      `INSERT INTO sessions(user_id,token_hash,csrf_hash,expires_at)
+       SELECT id,$1,$2,now()+interval '1 hour' FROM users WHERE email='browser@example.com'`,
+      [hash(token), hash(csrfToken(token, "ab".repeat(32)))],
+    );
+    await page.context().addCookies([
+      {
+        name: "ci_session",
+        value: token,
+        httpOnly: true,
+        url: "http://localhost:4015",
+      },
+    ]);
+    await page.goto("/incidents?tab=owner-alerts");
+    await expect(
+      page.getByRole("heading", { name: "Owner alert inbox" }),
+    ).toBeVisible();
+    await page
+      .getByLabel("Filter by repository", { exact: true })
+      .selectOption(repo);
+    const age = page.getByLabel("Filter by open duration");
+    await age.selectOption("24h");
+    await expect(
+      page.getByText("No alerts match these filters."),
+    ).toBeVisible();
+    await age.selectOption("1h");
+    await expect(page.getByText("alert-fixture · Owner build")).toBeVisible();
+    await page.getByText("Webhook delivery", { exact: true }).click();
+    await expect(page.getByText("retrying", { exact: true })).toBeVisible();
+    await page
+      .getByRole("button", { name: "Acknowledge", exact: true })
+      .click();
+    const editor = page.getByRole("dialog", {
+      name: "Acknowledge owner alert",
+    });
+    await editor.getByRole("button", { name: "Acknowledge alert" }).click();
+    await expect(
+      page.getByRole("button", { name: "Remove acknowledgement" }),
+    ).toBeVisible();
+    await page.getByRole("button", { name: "Remove acknowledgement" }).click();
+    await page
+      .getByRole("button", { name: "Acknowledge", exact: true })
+      .click();
+    await editor
+      .getByLabel("Handoff note")
+      .fill("Looking into the runtime failure.");
+    await editor.getByRole("button", { name: "Acknowledge alert" }).click();
+    await expect(editor).toBeHidden();
+    await page.getByText("Incident activity", { exact: true }).click();
+    await expect(
+      page.getByText("First failure recorded", { exact: false }),
+    ).toBeVisible();
+    await expect(
+      page.getByText("Acknowledgement removed", { exact: false }),
+    ).toBeVisible();
+    const handoff = page.waitForEvent("download");
+    await page.getByRole("button", { name: "Download handoff" }).click();
+    expect((await handoff).suggestedFilename()).toBe(
+      "ci-owner-alert-897-8970-1.md",
+    );
+
+    await page
+      .getByLabel("Filter by alert status", { exact: true })
+      .selectOption("acknowledged");
+    await expect(
+      page.getByText("Looking into the runtime failure.", { exact: false }),
+    ).toBeVisible();
+    await page
+      .getByLabel("Filter by alert status", { exact: true })
+      .selectOption("recovered");
+    await expect(
+      page.getByText("alert-fixture · Recovered tests"),
+    ).toBeVisible();
+  });
+
+  test("approves a signed manifest file and stages it from the worker catalog", async ({
+    page,
+  }) => {
+    const worker = randomUUID();
+    const token = randomUUID();
+    const document = releaseDocument.parse({
+      id: randomUUID(),
+      architecture: "amd64",
+      version: "0.2.0",
+      sequence: 7,
+      sha256: "a".repeat(64),
+      artifactUrl:
+        "https://github.com/example/ci/releases/download/v2/worker.tar.gz",
+      artifactBytes: 100,
+      build: {
+        architecture: "amd64",
+        commit: "b".repeat(40),
+        nodeMajor: 24,
+        nodeAbi: 137,
+        glibc: "2.39",
+      },
+    });
+    const signature = sign(
+      null,
+      Buffer.from(JSON.stringify(document)),
+      releaseKeys.privateKey,
+    ).toString("base64");
+    await db.pool.query(
+      `INSERT INTO servers(id,name,mode,state,configuration,capabilities,agent_state)
+       VALUES($1,'Release catalog worker','dedicated','paused','{}',$2,$3)`,
+      [
+        worker,
+        { architecture: "amd64" },
+        { upgradeReady: true, scheduling: "paused" },
+      ],
+    );
+    await db.pool.query(
+      `INSERT INTO sessions(user_id,token_hash,csrf_hash,expires_at)
+       SELECT id,$1,$2,now()+interval '1 hour' FROM users WHERE email='browser@example.com'`,
+      [hash(token), hash(csrfToken(token, "ab".repeat(32)))],
+    );
+    await page.context().addCookies([
+      {
+        name: "ci_session",
+        value: token,
+        httpOnly: true,
+        url: "http://localhost:4015",
+      },
+    ]);
+    await page.goto("/scheduling?tab=worker-upgrades");
+    await page
+      .getByRole("button", { name: "Approve release", exact: true })
+      .click();
+    const editor = page.getByRole("dialog");
+    await editor.getByLabel("Signed manifest files").setInputFiles({
+      name: "worker-amd64.manifest.json",
+      mimeType: "application/json",
+      buffer: Buffer.from(JSON.stringify({ document, signature })),
+    });
+    await editor.getByLabel("Workers").fill(worker);
+    await editor.getByRole("button", { name: "Save changes" }).click();
+    await expect(editor).toBeHidden();
+    await expect(page.getByText("0.2.0", { exact: true })).toBeVisible();
+
+    await page.goto(`/servers/${worker}?tab=configuration`);
+    await page
+      .getByRole("button", { name: "Upgrade agent", exact: true })
+      .click();
+    await editor.getByLabel("Approved release").selectOption(document.id);
+    await editor.getByRole("button", { name: "Stage upgrade" }).click();
+    await expect(editor).toBeHidden();
+    const { rows } = await db.pool.query(
+      "SELECT payload FROM agent_commands WHERE server_id=$1 AND type='PREPARE_UPGRADE'",
+      [worker],
+    );
+    expect(rows).toHaveLength(1);
+    expect(cipher("ab".repeat(32)).open(rows[0].payload)).toEqual({
+      type: "PREPARE_UPGRADE",
+      release: { document, signature },
+    });
   });
 
   test("opens the scoped operator console without administrator navigation", async ({

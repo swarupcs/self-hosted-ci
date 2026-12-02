@@ -14,9 +14,16 @@ import {
   approveWorkerRollout,
   requestWorkerRollback,
   setWorkerRollout,
+  workerReleaseCatalog,
   workerRolloutStatus,
 } from "../../apps/api/src/worker-rollout.js";
+import {
+  inspectStagingRollout,
+  reviewedStagingReleasePair,
+} from "../../apps/api/src/staging-rollout.js";
 import { releaseDocument } from "../../src/security/releases.js";
+import { inspectStagingEnrollment } from "../../apps/api/src/staging-enrollment.js";
+import { inspectNetworkRecovery } from "../../apps/api/src/network-recovery-evidence.js";
 import type { GitHub } from "../../src/github/github.client.js";
 // Explicit opt-in; each run uses an isolated schema and never production credentials.
 const url = process.env.TEST_DATABASE_URL;
@@ -584,6 +591,153 @@ describe.skipIf(!url)(
         (await db.pool.query("SELECT * FROM job_reservations")).rowCount,
       ).toBe(0);
     });
+    it("stages only an authorized, compatible, newer signed catalog release", async () => {
+      const directory = await mkdtemp(join(tmpdir(), "worker-catalog-"));
+      const keyPath = join(directory, "public.pem");
+      const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+      const trustedPem = publicKey.export({ type: "spki", format: "pem" });
+      const catalogApp = createApp(db, {
+        ...env,
+        WORKER_RELEASE_PUBLIC_KEY_FILE: keyPath,
+      });
+      const worker = randomUUID();
+      const makeRelease = (
+        architecture: "arm64" | "amd64",
+        sequence: number,
+      ) => {
+        const document = releaseDocument.parse({
+          id: randomUUID(),
+          architecture,
+          version: "0.2.0",
+          sequence,
+          sha256: "a".repeat(64),
+          artifactUrl:
+            "https://github.com/example/ci/releases/download/v2/worker.tar.gz",
+          artifactBytes: 100,
+          build: {
+            architecture,
+            commit: "b".repeat(40),
+            nodeAbi: 137,
+            nodeMajor: 24,
+            glibc: "2.39",
+          },
+        });
+        return {
+          document,
+          signature: sign(
+            null,
+            Buffer.from(JSON.stringify(document)),
+            privateKey,
+          ).toString("base64"),
+        };
+      };
+      const [compatible, older, wrongArchitecture, revoked] = [
+        makeRelease("amd64", 9),
+        makeRelease("amd64", 8),
+        makeRelease("arm64", 10),
+        makeRelease("amd64", 11),
+      ] as const;
+      const releaseKeys = [compatible, older, wrongArchitecture, revoked].map(
+        ({ document }) => "worker-release-catalog:" + document.id,
+      );
+      const revokedKey = "worker-release-revoked:" + revoked.document.id;
+      const path = "/api/v1/servers/" + worker;
+      const stage = (releaseId: string) =>
+        request(catalogApp)
+          .post(path + "/upgrade")
+          .set("Cookie", cookie)
+          .set("Origin", env.WEB_ORIGINS)
+          .set("X-CSRF-Token", csrf)
+          .send({ releaseId });
+      try {
+        await writeFile(keyPath, trustedPem);
+        await db.pool.query(
+          `INSERT INTO servers(id,name,mode,state,configuration,capabilities,agent_state)
+          VALUES($1,'catalog fixture','dedicated','active','{}',$2,$3)`,
+          [
+            worker,
+            { architecture: "amd64" },
+            {
+              upgradeReady: true,
+              scheduling: "paused",
+              installedRelease: { sequence: 8 },
+            },
+          ],
+        );
+        for (const release of [compatible, older, wrongArchitecture, revoked])
+          await db.pool.query(
+            "INSERT INTO scheduler_state(key,value) VALUES($1,$2)",
+            ["worker-release-catalog:" + release.document.id, release],
+          );
+        await db.pool.query(
+          "INSERT INTO scheduler_state(key,value) VALUES($1,'true')",
+          [revokedKey],
+        );
+        expect(
+          (await request(catalogApp).get(path + "/upgrade-releases")).status,
+        ).toBe(401);
+        const listed = await request(catalogApp)
+          .get(path + "/upgrade-releases")
+          .set("Cookie", cookie);
+        expect(listed.status).toBe(200);
+        expect(listed.body).toEqual({
+          enabled: true,
+          items: [
+            {
+              id: compatible.document.id,
+              architecture: "amd64",
+              sequence: 9,
+              version: "0.2.0",
+              commit: "b".repeat(40),
+            },
+          ],
+        });
+        expect((await stage(compatible.document.id)).text).toContain(
+          "before upgrading",
+        );
+        await db.pool.query("UPDATE servers SET state='paused' WHERE id=$1", [
+          worker,
+        ]);
+        expect((await stage(older.document.id)).text).toContain("newer");
+        expect((await stage(wrongArchitecture.document.id)).text).toContain(
+          "architecture",
+        );
+        expect((await stage(revoked.document.id)).text).toContain("revoked");
+        await writeFile(
+          keyPath,
+          generateKeyPairSync("ed25519").publicKey.export({
+            type: "spki",
+            format: "pem",
+          }),
+        );
+        expect((await stage(compatible.document.id)).text).toContain(
+          "current release key",
+        );
+        await writeFile(keyPath, trustedPem);
+        const accepted = await stage(compatible.document.id);
+        expect(accepted.status).toBe(202);
+        expect((await stage(compatible.document.id)).status).toBe(409);
+        const { rows } = await db.pool.query(
+          "SELECT id,payload FROM agent_commands WHERE server_id=$1 AND type='PREPARE_UPGRADE'",
+          [worker],
+        );
+        expect(rows).toHaveLength(1);
+        expect(rows[0].id).toBe(accepted.body.commandId);
+        expect(cipher(key).open(rows[0].payload)).toEqual({
+          type: "PREPARE_UPGRADE",
+          release: compatible,
+        });
+      } finally {
+        await db.pool.query("DELETE FROM agent_commands WHERE server_id=$1", [
+          worker,
+        ]);
+        await db.pool.query("DELETE FROM servers WHERE id=$1", [worker]);
+        await db.pool.query("DELETE FROM scheduler_state WHERE key=ANY($1)", [
+          [...releaseKeys, revokedKey],
+        ]);
+        await rm(directory, { recursive: true, force: true });
+      }
+    });
     it("serves private artifacts only for the drained worker's live command", async () => {
       const directory = await mkdtemp(join(tmpdir(), "worker-artifact-"));
       const files = createApp(db, {
@@ -657,6 +811,8 @@ describe.skipIf(!url)(
     });
     it("honors the rollout window and concurrency, then authorizes an operator rollback", async () => {
       const worker = randomUUID();
+      const rolloutCredential = randomUUID() + randomUUID();
+      const since = new Date().toISOString();
       const others = [randomUUID(), randomUUID(), randomUUID()];
       const directory = await mkdtemp(join(tmpdir(), "worker-key-"));
       const keyPath = join(directory, "release.pub");
@@ -717,6 +873,43 @@ describe.skipIf(!url)(
             [id, capabilities, report],
           );
         await db.pool.query(
+          "UPDATE servers SET credential_hash=$2 WHERE id=$1",
+          [worker, hash(rolloutCredential)],
+        );
+        const workerReport = async (
+          scheduling: string,
+          installedRelease?: object,
+          commands: string[] = [],
+        ) => {
+          const events = commands.map((commandId) => ({
+            id: randomUUID(),
+            type: "command.completed",
+            commandId,
+            detail: "private fixture diagnostic",
+          }));
+          const response = await request(app)
+            .post("/api/v1/agent/heartbeat")
+            .set("Authorization", "Bearer " + rolloutCredential)
+            .send({
+              version: 1,
+              capabilities,
+              runners: [],
+              events,
+              agent: { ...report, scheduling, installedRelease },
+            });
+          expect(response.status).toBe(200);
+          expect(response.body.acknowledged).toEqual(
+            events.map((event) => event.id),
+          );
+        };
+        const latestResume = async () =>
+          (
+            await db.pool.query(
+              "SELECT id FROM agent_commands WHERE server_id=$1 AND type='RESUME' ORDER BY sequence DESC LIMIT 1",
+              [worker],
+            )
+          ).rows[0].id as string;
+        await db.pool.query(
           "UPDATE system_settings SET value=jsonb_set(value,'{paused}','false') WHERE key='scheduler'",
         );
         // Previous scheduling cases may retain switch history, so end any pending test switch before this scenario.
@@ -766,12 +959,17 @@ describe.skipIf(!url)(
           commit: document.build!.commit,
           sequence: 2,
         };
-        await heartbeat({ ...installed, pending: true });
+        const upgradeCommand = (await workerRolloutStatus(db))!.current!
+          .command!;
+        await workerReport("draining", { ...installed, pending: true }, [
+          upgradeCommand,
+        ]);
         await tick();
         expect((await workerRolloutStatus(db))?.finished).toEqual([]);
         await heartbeat(installed);
         await tick();
         expect((await workerRolloutStatus(db))?.finished).toEqual([worker]);
+        await workerReport("enabled", installed, [await latestResume()]);
         const progress = await workerRolloutStatus(db);
         expect([
           progress?.current?.id,
@@ -794,6 +992,7 @@ describe.skipIf(!url)(
           ...document,
           id: randomUUID(),
           sequence: 1,
+          build: { ...document.build!, commit: "c".repeat(40) },
         });
         const manifest = {
           document: older,
@@ -803,16 +1002,38 @@ describe.skipIf(!url)(
             privateKey,
           ).toString("base64"),
         };
-        const rollbackCredential = randomUUID() + randomUUID();
+        const pair = reviewedStagingReleasePair(document, older)!;
+        const inspect = () =>
+          inspectStagingRollout(
+            db,
+            { worker, since, offlineSeconds: 60 },
+            pair,
+          );
+        expect(await inspect()).toMatchObject({
+          status: "pending",
+          reason: expect.stringContaining("rollback"),
+        });
         await db.pool.query(
           "UPDATE servers SET agent_state=$2,credential_hash=$3 WHERE id=$1",
           [
             worker,
             { ...report, installedRelease: installed },
-            hash(rollbackCredential),
+            hash(rolloutCredential),
           ],
         );
-        await requestWorkerRollback(db, keyPath, { worker, manifest }, "test");
+        await db.pool.query(
+          "INSERT INTO scheduler_state(key,value) VALUES($1,$2)",
+          ["worker-release-catalog:" + older.id, manifest],
+        );
+        expect(await workerReleaseCatalog(db)).toMatchObject([
+          { id: older.id, sequence: 1 },
+        ]);
+        await requestWorkerRollback(
+          db,
+          keyPath,
+          { worker, releaseId: older.id },
+          "test",
+        );
         await tick();
         await heartbeat(installed);
         await tick();
@@ -827,7 +1048,7 @@ describe.skipIf(!url)(
         const authorize = (action: string) =>
           request(app)
             .get(`/api/v1/agent/upgrades/${commandId}/${older.id}/${action}`)
-            .set("Authorization", "Bearer " + rollbackCredential);
+            .set("Authorization", "Bearer " + rolloutCredential);
         expect((await authorize("authorize")).status).toBe(403);
         expect((await authorize("authorize-rollback")).status).toBe(204);
         await heartbeat({ ...installed, id: randomUUID() });
@@ -841,17 +1062,308 @@ describe.skipIf(!url)(
         await db.pool.query("DELETE FROM scheduler_state WHERE key=$1", [
           "worker-release-revoked:" + older.id,
         ]);
-        const restored = { ...installed, id: older.id };
-        await heartbeat({ ...restored, pending: true });
+        const restored = {
+          ...installed,
+          id: older.id,
+          commit: older.build!.commit,
+        };
+        await workerReport("draining", { ...restored, pending: true }, [
+          commandId!,
+        ]);
         await tick();
         expect((await workerRolloutStatus(db))?.finished).toEqual([]);
         await heartbeat(restored);
         await tick();
         expect((await workerRolloutStatus(db))?.status).toBe("completed");
         expect((await workerRolloutStatus(db))?.approvalSequence).toBe(2);
+        expect(await inspect()).toMatchObject({
+          status: "pending",
+          reason: expect.stringContaining("acknowledgements"),
+        });
+        const resume = await latestResume();
+        await workerReport("enabled", restored, [resume]);
+        const evidence = await inspect();
+        expect(evidence).toMatchObject({
+          status: "passed",
+          worker,
+          sequenceFloor: 2,
+          upgrade: { release: document.id, command: upgradeCommand },
+          rollback: {
+            release: older.id,
+            command: commandId,
+            resumeCommand: resume,
+            rollbackFrom: document.id,
+          },
+        });
+        expect(JSON.stringify(evidence)).not.toMatch(
+          /private fixture diagnostic|artifactUrl|signature/,
+        );
+        await workerReport("enabled", { ...restored, sequence: 1 });
+        expect(await inspect()).toMatchObject({
+          status: "failed",
+          reason: expect.stringContaining("sequence floor"),
+        });
+        await workerReport("enabled", restored);
+        await db.pool.query(
+          "UPDATE agent_commands SET generation=generation+1 WHERE id=$1",
+          [resume],
+        );
+        expect(await inspect()).toMatchObject({
+          status: "failed",
+          reason: expect.stringContaining("generation"),
+        });
+        await db.pool.query(
+          "UPDATE agent_commands SET generation=generation-1 WHERE id=$1",
+          [resume],
+        );
+        await db.pool.query(
+          "UPDATE servers SET heartbeat_at=now()-interval '2 minutes' WHERE id=$1",
+          [worker],
+        );
+        expect(await inspect()).toMatchObject({
+          status: "pending",
+          reason: expect.stringContaining("fresh healthy heartbeat"),
+        });
       } finally {
         await rm(directory, { recursive: true, force: true });
       }
+    });
+    it("records network recovery independently of periodic worker metrics", async () => {
+      const worker = randomUUID();
+      const secret = randomUUID() + randomUUID();
+      const started = Math.floor(Date.now() / 1000) - 20;
+      const since = new Date((started - 5) * 1000).toISOString();
+      const invalidatedAt = new Date(started * 1000).toISOString();
+      const capabilities = {
+        architecture: "amd64",
+        cpu: 6,
+        memoryMb: 16384,
+        availableMemoryMb: 14000,
+        diskGb: 100,
+        cpuPercent: 1,
+        memoryPercent: 15,
+        pressure: false,
+        linux: true,
+        cgroupV2: true,
+        verified: true,
+        images: [],
+      };
+      await db.pool.query(
+        `INSERT INTO servers(id,name,mode,configuration,credential_hash,credential_expires_at)
+         VALUES($1,'network evidence worker','dedicated','{}',$2,now()+interval '1 hour')`,
+        [worker, hash(secret)],
+      );
+      const heartbeat = async (change: object, scheduling = "enabled") => {
+        const response = await request(app)
+          .post("/api/v1/agent/heartbeat")
+          .set("Authorization", "Bearer " + secret)
+          .send({
+            version: 1,
+            capabilities: { ...capabilities, ...change },
+            events: [],
+            runners: [],
+            agent: { scheduling },
+          });
+        expect(response.status).toBe(200);
+      };
+      const inspect = (input: "routes" | "dns" = "routes") =>
+        inspectNetworkRecovery(db, {
+          worker,
+          since,
+          input,
+          offlineSeconds: 45,
+        });
+      await heartbeat({});
+      expect(await inspect()).toMatchObject({
+        status: "pending",
+        reason: expect.stringContaining("controlled network change"),
+      });
+      const runtimeVerificationFailure = {
+        invalidatedAt,
+        changedInputs: ["routes"],
+        unreadableInputs: [],
+      };
+      const blocked = { verified: false, runtimeVerificationFailure };
+      await heartbeat(blocked);
+      await heartbeat(blocked);
+      expect(await inspect()).toMatchObject({
+        status: "pending",
+        reason: expect.stringContaining("fresh runtime verification"),
+      });
+      expect(await inspect("dns")).toMatchObject({ status: "failed" });
+
+      const recovery = {
+        phase: "recovered",
+        code: "VERIFIED",
+        attempt: 2,
+        lastAttemptAt: started + 1,
+        nextAttemptAt: null,
+        lastVerifiedAt: started - 1,
+        lastCheckedAt: started - 1,
+      };
+      const runtimeStatus = {
+        brokerResponsive: true,
+        verifiedAt: started + 2,
+        checkedAt: started + 3,
+        recovery,
+      };
+      await heartbeat({
+        runtimeVerificationFailure,
+        runtimeStatus: { ...runtimeStatus, verifiedAt: started - 1 },
+      });
+      expect(await inspect()).toMatchObject({ status: "pending" });
+      await heartbeat({ runtimeVerificationFailure, runtimeStatus }, "paused");
+      expect(await inspect()).toMatchObject({
+        status: "pending",
+        reason: expect.stringContaining("local scheduling enabled"),
+      });
+      await heartbeat({ runtimeVerificationFailure, runtimeStatus });
+      await heartbeat({
+        runtimeVerificationFailure,
+        runtimeStatus: { ...runtimeStatus, checkedAt: started + 4 },
+      });
+      expect(await inspect()).toMatchObject({
+        status: "passed",
+        worker,
+        generation: 1,
+        invalidatedAt,
+        verifiedAt: started + 2,
+        attempt: 2,
+        changedInputs: ["routes"],
+      });
+      const {
+        rows: [{ count }],
+      } = await db.pool.query(
+        "SELECT count(*)::int AS count FROM server_metrics WHERE server_id=$1",
+        [worker],
+      );
+      expect(count).toBe(1);
+      await db.pool.query("UPDATE servers SET generation=2 WHERE id=$1", [
+        worker,
+      ]);
+      expect(await inspect()).toMatchObject({
+        status: "failed",
+        reason: expect.stringContaining("generation changed"),
+      });
+    });
+    it("serializes token renewal and accepts a single healthy staging enrollment", async () => {
+      const since = new Date(Date.now() - 1000).toISOString();
+      const adminPost = (path: string) =>
+        request(app)
+          .post("/api/v1/" + path)
+          .set("Cookie", cookie)
+          .set("Origin", env.WEB_ORIGINS)
+          .set("X-CSRF-Token", csrf);
+      const created = await adminPost("servers").send({
+        name: "Disposable enrollment worker",
+        mode: "dedicated",
+      });
+      expect(created.status).toBe(201);
+      const worker = created.body.id;
+      const enroll = (secret: string) =>
+        request(app).post("/api/v1/agent/enroll").send({ token: secret });
+      const inspect = (architecture: "amd64" | "arm64" = "amd64") =>
+        inspectStagingEnrollment(db, {
+          worker,
+          since,
+          architecture,
+          offlineSeconds: 45,
+        });
+      expect(await inspect()).toMatchObject({
+        status: "pending",
+        reason: expect.stringContaining("successful worker enrollment"),
+      });
+
+      const leftover = randomUUID() + randomUUID();
+      const saveLeftover = () =>
+        db.pool.query(
+          "INSERT INTO server_enrollment_tokens(token_hash,server_id,expires_at) VALUES($1,$2,now()+interval '10 minutes')",
+          [hash(leftover), worker],
+        );
+      await saveLeftover();
+      const [initial, renewed] = await Promise.all([
+        enroll(created.body.enrollmentToken),
+        adminPost("servers/" + worker + "/enrollment").send({}),
+      ]);
+      let accepted = initial;
+      let used = created.body.enrollmentToken;
+      if (renewed.status === 200) {
+        expect(initial.status).toBe(401);
+        used = renewed.body.enrollmentToken;
+        await saveLeftover();
+        accepted = await enroll(used);
+      } else {
+        expect(renewed.status).toBe(409);
+      }
+      expect((await enroll(leftover)).status).toBe(401);
+      const unused = await db.pool.query(
+        "SELECT 1 FROM server_enrollment_tokens WHERE token_hash=$1 AND used_at IS NULL",
+        [hash(leftover)],
+      );
+      expect(unused.rowCount).toBe(0);
+      expect(accepted.status).toBe(200);
+      expect((await enroll(used)).status).toBe(401);
+      expect(await inspect()).toMatchObject({
+        status: "pending",
+        reason: expect.stringContaining("fresh idle Linux heartbeat"),
+      });
+      const caps = {
+        architecture: "amd64",
+        cpu: 6,
+        memoryMb: 16384,
+        availableMemoryMb: 14000,
+        diskGb: 100,
+        cpuPercent: 1,
+        memoryPercent: 15,
+        pressure: false,
+        linux: true,
+        cgroupV2: true,
+        verified: true,
+        images: [
+          {
+            image: "ghcr.io/example/runner@sha256:" + "a".repeat(64),
+            verified: true,
+          },
+        ],
+      };
+      const heartbeat = await request(app)
+        .post("/api/v1/agent/heartbeat")
+        .set("Authorization", "Bearer " + accepted.body.credential)
+        .send({
+          version: 1,
+          capabilities: caps,
+          runners: [],
+          events: [],
+          agent: { scheduling: "enabled" },
+        });
+      expect(heartbeat.status).toBe(200);
+      const evidence = await inspect();
+      expect(evidence).toMatchObject({
+        status: "passed",
+        worker,
+        generation: accepted.body.generation,
+        verifiedImages: 1,
+      });
+      expect(JSON.stringify(evidence)).not.toContain(accepted.body.credential);
+      expect(JSON.stringify(evidence)).not.toContain(used);
+      expect(await inspect("arm64")).toMatchObject({
+        status: "failed",
+        reason: expect.stringContaining("different architecture"),
+      });
+
+      await db.pool.query(
+        "UPDATE servers SET heartbeat_at=now()-interval '2 minutes' WHERE id=$1",
+        [worker],
+      );
+      expect(await inspect()).toMatchObject({ status: "pending" });
+      await db.pool.query(
+        "UPDATE servers SET generation=generation+1 WHERE id=$1",
+        [worker],
+      );
+      expect(await inspect()).toMatchObject({
+        status: "failed",
+        reason: expect.stringContaining("generation"),
+      });
     });
     it("retains an overlap window when rotating credentials and revokes access immediately", async () => {
       const rotated = await request(app)

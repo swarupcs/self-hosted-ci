@@ -34,4 +34,25 @@ openssl pkeyutl -sign -rawin -inkey release-private.pem -in statement.json |
   openssl base64 -A | tr '+/' '-_' | tr -d '='
 ```
 
-Verification checks the signature, the current GitHub artifact metadata, and the SHA-256 of the downloaded archive. Downloads are capped at 256 MiB. Promotion requires recent administrator authentication and rechecks the artifact, key, and run attempt. The recorded promotion is an audited decision inside Self-Hosted CI. Publishing to a package registry or creating a GitHub release remains a separate release step.
+Verification checks the signature, the current GitHub artifact metadata, and the SHA-256 of the downloaded archive. Downloads are capped at 256 MiB. Promotion requires recent administrator authentication and rechecks the artifact, key, and run attempt. The recorded promotion is an audited decision inside Self-Hosted CI. Creating a GitHub draft release remains a separate step.
+
+## Upload a promoted archive to a GitHub draft release
+
+Enable `RELEASE_PUBLISH_REPOS` with a comma-separated list of private repository IDs and grant the GitHub App repository Contents write access. In GitHub, create the version tag directly at the verified source commit and create a draft release targeting that exact commit and tag. In **Release verification**, record promotion, then enter the numeric release ID through **Upload to draft release**. The API rechecks the signature, trusted run, repository, reference, and download digest before uploading. Uploads are limited to 64 MiB. A matching existing asset can be accepted on retry and a conflicting digest blocks replacement. Review the draft assets before publication.
+
+## Publish a reviewed GitHub release
+
+Set `RELEASE_FINALIZE_REPOS` to the private repository IDs where administrators may publish directly from CI. The same IDs must also appear in `RELEASE_PUBLISH_REPOS`. Open **Review draft release**, enter the release ID, and review its tag, commit, notes, prerelease status, and asset digests. Type the exact version tag to confirm publication.
+
+Every attached asset must have been uploaded and promoted from the same workflow attempt. The API rejects extra assets, moved tags, changed notes or release content, and proofs signed with an inactive key. It records the reviewed intent before calling GitHub. Retrying the same review can confirm publication if GitHub accepted the request before the response was lost. Protect release tags and limit concurrent GitHub release editors during publication. GitHub-side editors can still change a draft independently.
+
+## Publish to a private OCI registry
+
+Using a trusted HTTPS registry that supports OCI Distribution uploads by digest, configure:
+
+- `RELEASE_REGISTRY_REPOS` with the private repository IDs allowed to publish.
+- `RELEASE_REGISTRY_ORIGIN` with the exact registry origin, such as `https://registry.example.com`.
+- `RELEASE_REGISTRY_NAMESPACE` with a dedicated namespace, such as `ci-artifacts`.
+- `RELEASE_REGISTRY_AUTHORIZATION` with a protected namespace-scoped `Basic` or pre-issued `Bearer` authorization value. Use a registry that accepts this credential directly.
+
+After recording promotion, choose **Publish to OCI registry**. The controller downloads and verifies the archive again and publishes the ZIP as an OCI artifact without extracting it. It returns an immutable OCI reference under the configured namespace and repository ID. The registry must confirm each stored digest. Retrying the upload for the same archive and commit returns the same manifest digest. The upload limit is 64 MiB.

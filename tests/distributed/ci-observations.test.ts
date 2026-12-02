@@ -5,7 +5,11 @@ import { junitCases } from "../../apps/api/src/ci-observations.js";
 import { hash } from "../../apps/api/src/crypto.js";
 import { runFailureAnalysis } from "../../apps/api/src/failure-ai.js";
 import { envSchema } from "../../apps/api/src/config.js";
-import type { GitHubSync } from "../../apps/api/src/github.js";
+import { GitHubSync } from "../../apps/api/src/github.js";
+import {
+  optionalCheckRunClaim,
+  workflowJobCheckRunId,
+} from "../../apps/api/src/github-check-run.js";
 import {
   failureAutomation,
   permitsAutomation,
@@ -19,7 +23,7 @@ import { database, migrate } from "../../packages/database/src/index.js";
 const failed =
   '<testsuites><testsuite name="suite"><testcase classname="repo" name="works" time="0.02"><failure>never-store-this</failure></testcase></testsuite></testsuites>';
 const passed =
-  '<testsuite name="suite"><testcase classname="repo" name="works"/></testsuite>';
+  '<testsuite name="suite"><testcase classname="repo" name="works" time="0.02"/></testsuite>';
 const policy = {
   trusted: true,
   enabled: true,
@@ -27,6 +31,19 @@ const policy = {
   events: ["push"],
   runnerRouting: "self-hosted",
 };
+
+it("normalizes signed check run claims and inventory URLs without trusting alternate origins", () => {
+  expect(optionalCheckRunClaim.parse("1999")).toBe("1999");
+  expect(optionalCheckRunClaim.parse(1999)).toBe("1999");
+  expect(optionalCheckRunClaim.parse(2 ** 54)).toBeUndefined();
+  expect(optionalCheckRunClaim.parse(undefined)).toBeUndefined();
+  const url = "https://api.github.com/repos/example/repo/check-runs/1999";
+  expect(workflowJobCheckRunId(url)).toBe("1999");
+  expect(
+    workflowJobCheckRunId(url.replace("github.com", "example.org")),
+  ).toBeUndefined();
+  expect(workflowJobCheckRunId(url + "?redirect=1")).toBeUndefined();
+});
 
 it("parses bounded JUnit without preserving failure text or accepting declarations", () => {
   expect(junitCases(failed)).toMatchObject([
@@ -94,8 +111,15 @@ it.skipIf(!url)(
         [policy],
       );
       await db.pool.query(
-        "INSERT INTO workflow_runs(id,repo_id,attempt,status,branch,event,head_repo_id,metadata) VALUES(71,13,1,'in_progress','main','push',13,$1),(72,13,1,'completed','main','push',13,$1)",
-        [{ head_sha: "a".repeat(40) }],
+        "INSERT INTO workflows(id,repo_id,name,path,state) VALUES(5,13,'test','.github/workflows/test.yml','active')",
+      );
+      const revision = { head_sha: "a".repeat(40) };
+      await db.pool.query(
+        "INSERT INTO workflow_runs(id,repo_id,workflow_id,attempt,status,conclusion,branch,event,head_repo_id,metadata) VALUES(71,13,5,1,'in_progress',NULL,'main','push',13,$1),(72,13,5,1,'completed','success','main','push',13,$2)",
+        [
+          { ...revision, created_at: "2026-01-03T00:00:00Z" },
+          { ...revision, created_at: "2026-01-01T00:00:00Z" },
+        ],
       );
       const { publicKey, privateKey } = generateKeyPairSync("rsa", {
         modulusLength: 2048,
@@ -123,6 +147,12 @@ it.skipIf(!url)(
       const { default: request } =
         await import("../../apps/api/node_modules/supertest/index.js");
       const client = request(app);
+      const get = (path: string) =>
+        client
+          .get("/api/v1/" + path)
+          .set("Cookie", "ci_session=observer-session");
+      const runLogs = (run = 71, search = "") =>
+        get(`runs/${run}/observations${search}`);
       const send = (
         run: string,
         data: Record<string, unknown>,
@@ -173,7 +203,7 @@ it.skipIf(!url)(
         (
           await send("71", {
             kind: "log",
-            text: "Authorization: Bearer disposable-secret",
+            text: "Authorization: Bearer disposable-secret\n\u001b[33m  ##[ADD-MASK]legacy-mask-value\u001b[0m\n ::ADD-MASK::mixed-case-value",
           })
         ).status,
       ).toBe(204);
@@ -189,6 +219,100 @@ it.skipIf(!url)(
           )
         ).status,
       ).toBe(403);
+      const inventory = new GitHubSync(db, {} as GitHubSync["github"]);
+      const job = (id: number, check: number) => ({
+        id,
+        name: "Observation job " + id,
+        html_url:
+          "https://github.com/owner/test-observations/actions/runs/71/job/" +
+          id,
+        check_run_url:
+          "https://api.github.com/repos/owner/test-observations/check-runs/" +
+          check,
+        created_at: new Date().toISOString(),
+        started_at: new Date().toISOString(),
+        completed_at: null,
+        status: "in_progress" as const,
+        conclusion: null,
+        labels: ["self-hosted"],
+      });
+      await inventory.persistJob(13, 71, 1, job(901, 9101));
+      await inventory.persistJob(13, 71, 1, job(902, 9102));
+      await inventory.persistJob(13, 72, 1, job(903, 9103));
+      const scopedLog = {
+        kind: "log",
+        scope: "job",
+        text: "first job message",
+      };
+      const getLogs = (jobId: number, query = "attempt=1") =>
+        client
+          .get("/api/v1/jobs/" + jobId + "/observations?" + query)
+          .set("Cookie", "ci_session=observer-session");
+      await send("71", scopedLog).expect(403);
+      await send("71", scopedLog, { check_run_id: "9103" }).expect(409);
+      await send(
+        "71",
+        { ...scopedLog, job_id: "902" },
+        { check_run_id: "9101" },
+      ).expect(400);
+      await send("71", scopedLog, { check_run_id: "9101" }).expect(204);
+      await send(
+        "71",
+        { ...scopedLog, text: "duplicate" },
+        { check_run_id: "9101" },
+      ).expect(204);
+      await send(
+        "71",
+        { ...scopedLog, text: "second job message" },
+        { check_run_id: 9102 },
+      ).expect(204);
+      await send(
+        "71",
+        {
+          ...scopedLog,
+          text: "Authorization: Bearer scoped-secret",
+          key: "next",
+        },
+        { check_run_id: "9101" },
+      ).expect(204);
+      await client.get("/api/v1/jobs/901/observations?attempt=1").expect(401);
+      const firstJob = await getLogs(901)
+        .expect("Cache-Control", "no-store")
+        .expect(200);
+      expect(firstJob.body.logs).toHaveLength(2);
+      expect(firstJob.body.logs[0].text).toBe("first job message");
+      expect(JSON.stringify(firstJob.body)).not.toContain("scoped-secret");
+      const secondJob = await getLogs(902).expect(200);
+      expect(
+        secondJob.body.logs.map(({ text }: { text: string }) => text),
+      ).toEqual(["second job message"]);
+      expect(
+        (
+          await getLogs(901, "attempt=1&after=" + firstJob.body.cursor).expect(
+            200,
+          )
+        ).body.logs,
+      ).toEqual([]);
+      await getLogs(901, "attempt=2").expect(404);
+      await db.pool.query(
+        'UPDATE repositories SET metadata=\'{"visibility":"public"}\' WHERE id=13',
+      );
+      await getLogs(901).expect(404);
+      await runLogs().expect(404);
+      await db.pool.query("UPDATE repositories SET metadata='{}' WHERE id=13");
+      const refreshed = job(901, 9101);
+      await inventory.persistJob(13, 71, 2, {
+        ...refreshed,
+        check_run_url: undefined,
+      });
+      expect(
+        (
+          await db.pool.query(
+            "SELECT metadata ? 'check_run_id' AS scoped FROM jobs WHERE id=901",
+          )
+        ).rows[0].scoped,
+      ).toBe(false);
+      await getLogs(901).expect(404);
       expect(
         (
           await send(
@@ -201,16 +325,59 @@ it.skipIf(!url)(
       expect((await client.get("/api/v1/runs/71/observations")).status).toBe(
         401,
       );
-      const observed = await client
-        .get("/api/v1/runs/71/observations")
-        .set("Cookie", "ci_session=observer-session");
-      expect(observed.status).toBe(200);
+      const observed = await runLogs()
+        .expect("Cache-Control", "no-store")
+        .expect(200);
       expect(observed.body.logs).toHaveLength(1);
       expect(observed.body.logs[0].text).not.toContain("disposable-secret");
+      expect(observed.body.logs[0].text).not.toMatch(
+        /legacy-mask-value|mixed-case-value/,
+      );
       expect(observed.body.reports[0].failures[0]).toMatchObject({
         suspectedFlaky: true,
         observations: 2,
       });
+      const shards = (run = 71) => get(`runs/${run}/test-shards`);
+      expect(
+        (await shards().expect("Cache-Control", "no-store").expect(200)).body,
+      ).toMatchObject({ sampleRuns: 1, totalTests: 1 });
+      await runLogs(71, "?attempt=2").expect(404);
+      for (const change of [
+        { metadata: { visibilityPending: true }, policy },
+        { metadata: { installed: false }, policy },
+        { metadata: {}, policy: { ...policy, trusted: false } },
+        { metadata: {}, policy: { ...policy, branches: ["release"] } },
+        { metadata: {}, policy: { ...policy, events: ["workflow_dispatch"] } },
+      ]) {
+        await db.pool.query(
+          "UPDATE repositories SET metadata=$1,policy=$2 WHERE id=13",
+          [change.metadata, change.policy],
+        );
+        await runLogs().expect(404);
+      }
+      await db.pool.query(
+        "UPDATE repositories SET metadata=$1,policy=$2 WHERE id=13",
+        [{ trustInvalidatedAt: "2026-01-02T00:00:00Z" }, policy],
+      );
+      await runLogs(72).expect(404);
+      await shards(72).expect(404);
+      expect((await shards().expect(200)).body).toMatchObject({
+        sampleRuns: 0,
+        totalTests: 0,
+      });
+      const reviewed = await runLogs().expect(200);
+      expect(reviewed.body.reports[0].failures[0]).toMatchObject({
+        suspectedFlaky: false,
+        observations: 1,
+      });
+      await db.pool.query("UPDATE repositories SET metadata='{}' WHERE id=13");
+      await db.pool.query(
+        "UPDATE workflow_runs SET branch='unreviewed' WHERE id=72",
+      );
+      expect(
+        (await runLogs().expect(200)).body.reports[0].failures[0],
+      ).toMatchObject({ suspectedFlaky: false });
+      await db.pool.query("UPDATE workflow_runs SET branch='main' WHERE id=72");
       const server = randomUUID(),
         profile = randomUUID(),
         runner = "personal-ci-13-personal-ci-amd64-abcdef123456";

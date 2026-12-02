@@ -39,7 +39,13 @@ type CapacityForecast = {
   expectedAt: string | null;
 };
 type AutoscaleDecision = {
-  action: "park" | "resume" | "hold";
+  action:
+    | "park"
+    | "resume"
+    | "hold"
+    | "cloud-create"
+    | "cloud-starting"
+    | "cloud-stopping";
   worker: string | null;
   reason: string;
   hourlyCents: number;
@@ -61,6 +67,13 @@ function limitForecast(forecast: CapacityForecast) {
     projected: "limit projected",
   }[forecast.state];
 }
+const autoscaleAction = {
+  park: "Park",
+  resume: "Resume",
+  "cloud-create": "Provision",
+  "cloud-starting": "Boot",
+  "cloud-stopping": "Shut down",
+} as const;
 function AutoScaling() {
   const q = useQuery<{
     configured: boolean;
@@ -86,7 +99,7 @@ function AutoScaling() {
           <p>
             {d.action === "hold"
               ? "Hold capacity"
-              : (d.action === "resume" ? "Resume " : "Park ") + d.worker}{" "}
+              : autoscaleAction[d.action] + " " + d.worker}{" "}
             · {d.reason}
           </p>
           {!!d.forecasts?.length && (
