@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { database, migrate } from "../../packages/database/src/index.js";
 import { createApp } from "../../apps/api/src/app.js";
 import { envSchema } from "../../apps/api/src/config.js";
@@ -335,11 +335,15 @@ jobs:
         "INSERT INTO workflows(id,repo_id,name,path,state) VALUES(701,13,'CI',$1,'active')",
         [workflow],
       );
+      const external = "fixture-public/action@" + "c".repeat(40);
+      files[workflow] += "\n      - uses: " + external;
       const onboarding = await get("repositories/13/onboarding").expect(200);
       expect(refs).toEqual([commit, commit, commit]);
       expect(onboarding.body.actionReport).toMatchObject({
         commit,
-        complete: true,
+        complete: false,
+        canInspectPublicActions: true,
+        publicInspectionRequested: false,
         findings: expect.arrayContaining([
           expect.objectContaining({
             job: "nested",
@@ -356,6 +360,54 @@ jobs:
         },
         { name: "plain", supportedRoute: true },
       ]);
+      const publicFetch = vi.fn(async (url: string, init: RequestInit) => {
+        expect(url).toBe(
+          "https://api.github.com/repos/fixture-public/action/contents/action.yml?ref=" +
+            "c".repeat(40),
+        );
+        expect(init.credentials).toBe("omit");
+        expect(new Headers(init.headers).has("Authorization")).toBe(false);
+        const manifest = "runs: {using: docker, image: Dockerfile}";
+        return Response.json({
+          type: "file",
+          encoding: "base64",
+          size: Buffer.byteLength(manifest),
+          content: Buffer.from(manifest).toString("base64"),
+        });
+      });
+      vi.stubGlobal("fetch", publicFetch);
+      try {
+        await app
+          .get("/api/v1/repositories/13/onboarding?publicActions=1")
+          .expect(401);
+        expect(publicFetch).not.toHaveBeenCalled();
+        const expanded = await get(
+          "repositories/13/onboarding?publicActions=1",
+        ).expect(200);
+        expect(publicFetch).toHaveBeenCalledTimes(1);
+        expect(expanded.headers["cache-control"]).toBe("private, no-store");
+        expect(expanded.body.actionReport).toMatchObject({
+          complete: true,
+          publicInspectionRequested: true,
+          findings: expect.arrayContaining([
+            {
+              workflow,
+              job: "plain",
+              reference: external,
+              scope: "public",
+              runtime: "docker",
+              status: "docker",
+            },
+          ]),
+        });
+        expect(expanded.body.workflows[0].jobs[1]).toMatchObject({
+          name: "plain",
+          supportedRoute: false,
+          reasons: ["Docker actions are unsupported"],
+        });
+      } finally {
+        vi.unstubAllGlobals();
+      }
     } finally {
       await db.pool.end();
       await root.pool.query(`DROP SCHEMA IF EXISTS ${space} CASCADE`);

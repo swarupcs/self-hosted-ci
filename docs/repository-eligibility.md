@@ -25,9 +25,18 @@ rechecks the branch revision before a write.
 An explicit GitHub-hosted preference can disable a supported guarded switch
 even when its self-hosted job has a Docker dependency. Review the workflow
 for manual dispatch paths that select a self-hosted runner independently of
-the variable. Continue reviewing external action implementations, custom
-checkout behavior, reusable workflows, and dynamic references when approving
-a workflow.
+the variable. When approving a workflow, review action implementations, custom checkout
+behavior, reusable workflows, and dynamic references.
+
+In **Onboarding → Action compatibility**, choose **Inspect pinned public
+actions** to read public action manifests at the full commit SHA written in
+the workflow. The controller uses GitHub's public API with no app token.
+It can follow pinned public references inside composites and identify Docker
+requirements. A manifest can remain unavailable when its repository is private,
+GitHub throttles requests, or the scan reaches its limits. Moving refs and
+relative references inside a public composite still need manual review.
+The check reads manifest metadata only. Automatic variable reconciliation
+continues to inspect same-repository dependencies.
 
 ## Public trust and execution boundary
 

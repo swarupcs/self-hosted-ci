@@ -1,3 +1,4 @@
+import { publicActionReader } from "../public-action-content.js";
 import { createHash, randomUUID } from "node:crypto";
 import express from "express";
 import { z } from "zod";
@@ -15,6 +16,7 @@ import type { PoolClient } from "pg";
 import type { GitHubSync } from "../github.js";
 import { inspectRunnerRouting, onboardingSnippet } from "../inventory.js";
 import {
+  canReviewPublicAction,
   inspectWorkflowActions,
   readActionContent,
   type ActionUsage,
@@ -690,6 +692,9 @@ export function repositories(
       res.status(503).json({ error: "GitHub App not configured" });
       return;
     }
+    const inspectPublic =
+      z.literal("1").optional().parse(req.query.publicActions) === "1";
+    res.set("Cache-Control", "private, no-store");
     const id = z.coerce.number().int().positive().parse(req.params.id);
     const repo = (
       await db.pool.query("SELECT * FROM repositories WHERE id=$1", [id])
@@ -967,6 +972,7 @@ export function repositories(
               }),
             );
           },
+          inspectPublic && access ? { readPublic: publicActionReader() } : {},
         )
       : undefined;
     if (actionReport) {
@@ -1051,7 +1057,19 @@ export function repositories(
       workflows: reports,
       canUsePrivateTools: repo.eligible && access && admittedVisibility,
       stack,
-      actionReport: actionReport && { ...actionReport, commit: sourceCommit },
+      actionReport: actionReport && {
+        ...actionReport,
+        commit: sourceCommit,
+        publicInspectionRequested: inspectPublic && access,
+        canInspectPublicActions:
+          access &&
+          actionReport.findings.some(({ reference }) =>
+            canReviewPublicAction(
+              { ...sourceRepository, ref: sourceCommit ?? "" },
+              reference,
+            ),
+          ),
+      },
       dependencyReport,
       workflowCatalog: catalog,
       adoption,

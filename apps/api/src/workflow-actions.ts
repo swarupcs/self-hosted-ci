@@ -76,6 +76,13 @@ function target(
   };
 }
 
+export function canReviewPublicAction(
+  repository: Repository,
+  reference: string,
+) {
+  return !!target(repository, reference, true)?.publicRepository;
+}
+
 function localAction(repository: Repository, reference: string) {
   const [owner, repo] = reference.toLowerCase().split("@", 1)[0]!.split("/");
   return (
