@@ -99,13 +99,19 @@ export async function inspectWorkflowActions(
   options: {
     localOnly?: boolean;
     readPublic?: (target: PublicActionTarget) => Promise<string | undefined>;
+    queued?: boolean;
   } = {},
 ) {
   const findings: Finding[] = [];
-  const selected = (reference: string) =>
-    !options.localOnly ||
-    reference.startsWith("docker://") ||
-    localAction(repository, reference);
+  const requestLimit = options.queued ? 6 : 24;
+  const selected = (reference: string) => {
+    if (reference.startsWith("docker://")) return true;
+    if (options.queued)
+      return (
+        !reference.startsWith("./") && !!target(repository, reference, false)
+      );
+    return !options.localOnly || localAction(repository, reference);
+  };
   usages = usages.filter(({ reference }) => selected(reference));
   let complete = usages.length <= 48 && sha.test(repository.ref);
   if (!sha.test(repository.ref)) return { complete, findings };
@@ -127,7 +133,7 @@ export async function inspectWorkflowActions(
         : target(
             repository,
             usage.reference,
-            !!options.readPublic && !options.localOnly,
+            !!options.readPublic && !options.localOnly && !options.queued,
           );
     const key = JSON.stringify([
       usage.workflow,
@@ -150,7 +156,7 @@ export async function inspectWorkflowActions(
       let result;
       try {
         for (const file of ["action.yml", "action.yaml"]) {
-          if (requests >= 24 || bytes >= 1024 ** 2) break;
+          if (requests >= requestLimit || bytes >= 1024 ** 2) break;
           requests++;
           const path = action.path ? action.path + "/" + file : file;
           const source = action.publicRepository
@@ -163,7 +169,9 @@ export async function inspectWorkflowActions(
           if (source === undefined) continue;
           bytes += Buffer.byteLength(source);
           if (bytes > 1024 ** 2) break;
-          result = inspectActionManifest(source);
+          result = inspectActionManifest(source, {
+            unconditionalOnly: options.queued,
+          });
           break;
         }
       } catch {

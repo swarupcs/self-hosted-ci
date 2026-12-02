@@ -12,14 +12,22 @@ const manifest = z.object({
       "node24",
     ]),
     steps: z
-      .array(z.object({ uses: z.string().min(1).max(255).optional() }))
+      .array(
+        z.object({
+          uses: z.string().min(1).max(255).optional(),
+          if: z.unknown().optional(),
+        }),
+      )
       .max(250)
       .optional(),
   }),
 });
 
 /** Inspect static action metadata without running any step. */
-export function inspectActionManifest(source: string) {
+export function inspectActionManifest(
+  source: string,
+  options: { unconditionalOnly?: boolean } = {},
+) {
   if (Buffer.byteLength(source) > 256 * 1024)
     throw new Error("Action manifest is too large");
   const doc = parseDocument(source);
@@ -31,7 +39,11 @@ export function inspectActionManifest(source: string) {
     runtime: runs.using,
     references:
       runs.using === "composite"
-        ? (runs.steps ?? []).flatMap(({ uses }) => (uses ? [uses] : []))
+        ? (runs.steps ?? []).flatMap(({ uses, if: condition }) =>
+            uses && (!options.unconditionalOnly || condition === undefined)
+              ? [uses]
+              : [],
+          )
         : [],
   };
 }
