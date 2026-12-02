@@ -1,5 +1,6 @@
 #!/bin/bash
 set -euo pipefail
+export PATH=/opt/self-hosted-ci-tools/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 [[ $EUID == 0 ]] || exit 1
 : "${PROBE_IMAGE:?Set an approved node runner image with @sha256 digest}"
 [[ "$PROBE_IMAGE" =~ ^[a-z0-9./:_-]+@sha256:[a-f0-9]{64}$ ]] || exit 1
@@ -74,7 +75,7 @@ docker_ci exec "$name" sh -ec '
   for capability in CapPrm CapEff CapBnd; do
     grep -Eq "^${capability}:[[:space:]]+0+$" /proc/self/status
   done
-  grep -Eq "^Seccomp:[[:space:]]+2$" /proc/self/status
+  grep -Eq "^Seccomp:[[:space:]]+2$" /proc/self/status || { echo "Runtime seccomp filtering was not enforced" >&2; exit 1; }
   grep -Eq "^NoNewPrivs:[[:space:]]+1$" /proc/self/status
   grep -Eq "[[:space:]]/[[:space:]][^[:space:]]+[[:space:]]+ro([,[:space:]]|$)" /proc/mounts
   test ! -e /var/run/docker.sock

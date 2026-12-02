@@ -6,7 +6,18 @@ The incident journal first recorded a fingerprint invalidation and later repeate
 
 ## Recovery and security
 
-At boot, the network unit runs the full verifier. The broker can start its restricted Unix socket even if verification fails. Systemd probes that socket before considering the transport up. Runner operations still require a fresh attestation and a rootless Docker daemon with systemd cgroup v2. The agent keeps reporting health during a broker outage and reconciles local runner state before reporting readiness again.
+At boot, the network unit runs the full verifier. The probe and the broker
+use the same Docker confinement flags. The probe uses small test budgets
+and requires a native non-root image with no declared volumes. It checks
+cgroup CPU, memory, swap and process limits, zero Linux capability sets,
+seccomp filtering, no-new-privileges, mount behavior, and absence of host
+sockets and credentials before writing the verification record.
+
+The broker can start its restricted Unix socket even if verification fails.
+Systemd probes that socket before considering the transport up. Runner
+operations still require a fresh attestation and a rootless Docker daemon
+with systemd cgroup v2. The agent keeps reporting health during a broker
+outage and reconciles local runner state before reporting readiness again.
 
 The 30-second timer compares canonical fingerprints for the CI firewall, addresses, routes, and DNS. It normalizes nftables handles and counter values, JSON key ordering, and route cache fields. Firewall expression order, interfaces, host addresses, and IPv4 and IPv6 routes remain covered. A changed input, failed read, or missing or invalid attestation triggers recovery while the runtime service is active. The worker does not start a broker or agent that an administrator stopped.
 

@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { it, expect, vi } from "vitest";
 import { Docker } from "../../src/runtime/docker.adapter.js";
 import { architecture } from "../../src/hardware/hardware.service.js";
@@ -48,11 +49,66 @@ it("restricts container options and keeps credentials out of creation metadata",
     "/runner:rw,exec,nosuid,nodev,uid=1000,gid=1000,size=1536m",
   );
   expect(args).toContain("/tmp:rw,nosuid,nodev,noexec,size=256m");
+  const fixture = {
+    Os: "linux",
+    Architecture: architecture(),
+    Config: { User: "1000:1000", Volumes: null },
+  };
+  const probe = spawnSync(
+    process.execPath,
+    [
+      "scripts/runtime-probe-args.mjs",
+      JSON.stringify(["9.9.9.9", "2620:fe::fe"]),
+    ],
+    { input: JSON.stringify(fixture), encoding: "utf8" },
+  );
+  expect(probe.status, probe.stderr).toBe(0);
+  const expectedProbe = args.slice(
+    args.indexOf("--platform"),
+    args.indexOf("--env"),
+  );
+  for (const [flag, value] of [
+    ["--cpus", "0.5"],
+    ["--memory", "256m"],
+    ["--memory-swap", "256m"],
+    ["--pids-limit", "64"],
+    ["--tmpfs", "/runner:rw,exec,nosuid,nodev,uid=1000,gid=1000,size=2m"],
+  ] as const)
+    expectedProbe[expectedProbe.indexOf(flag) + 1] = value;
+  expect(probe.stdout.split("\0")).toEqual([...expectedProbe, ""]);
   expect(args).not.toContain("--privileged");
   expect(args).not.toContain("--volume");
   expect(args.join(" ")).not.toMatch(
     /github-app|broker\.sock|docker\.sock|jitconfig|GITHUB_TOKEN/,
   );
+});
+it("fails the verifier argument compiler for invalid probe images or DNS", () => {
+  const native = architecture();
+  const valid = {
+    Os: "linux",
+    Architecture: native,
+    Config: { User: "1000:1000" },
+  };
+  for (const [image, resolver] of [
+    [valid, ["--privileged"]],
+    [
+      { ...valid, Architecture: native === "amd64" ? "arm64" : "amd64" },
+      ["9.9.9.9"],
+    ],
+    [{ ...valid, Config: { User: "0:0" } }, ["9.9.9.9"]],
+    [
+      { ...valid, Config: { ...valid.Config, Volumes: { "/workspace": {} } } },
+      ["9.9.9.9"],
+    ],
+  ]) {
+    const output = spawnSync(
+      process.execPath,
+      ["scripts/runtime-probe-args.mjs", JSON.stringify(resolver)],
+      { input: JSON.stringify(image), encoding: "utf8" },
+    );
+    expect(output.status).toBe(1);
+    expect(output.stdout).toBe("");
+  }
 });
 it("rejects unapproved budgets before reaching Docker", async () => {
   const docker = new Docker(config());
