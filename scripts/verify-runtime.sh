@@ -28,7 +28,7 @@ network_snapshot=$(bash "$(dirname "$0")/check-network.sh" --snapshot)
 firewall=$(jq -er '.networkInputs.firewall' <<<"$network_snapshot")
 [[ -f "$config/applied-firewall.sha256" && "$firewall" == "$(cat "$config/applied-firewall.sha256")" ]] ||
   { echo 'SECURITY_FIREWALL_DOES_NOT_MATCH_APPLIED_POLICY' >&2; exit 1; }
-dns_json=$(jq -ce '.runnerDns | select(type == "array" and length > 0)' /etc/self-hosted-ci/network-dns.json)
+dns_json=$(jq -ce '.runnerDns | select(type == "array" and length > 0)' "$config/network-dns.json")
 name="personal-ci-probe-$$"
 probe_dir=$(mktemp -d)
 listener=
@@ -103,9 +103,15 @@ docker_ci exec "$name" curl -fsS --connect-timeout 10 --max-time 20 https://gith
 for registry in https://ghcr.io/v2/ https://registry.npmjs.org/; do
   docker_ci exec "$name" curl -sS --connect-timeout 10 --max-time 20 "$registry" >/dev/null
 done
-for target in "http://10.0.2.2:$port/" http://169.254.169.254 http://10.0.2.2 http://127.0.0.1 http://10.0.0.1 http://172.16.0.1 http://192.168.0.1 'http://[::1]' 'http://[fd00:ec2::254]'; do
-  if docker_ci exec "$name" curl --noproxy '*' -sS --connect-timeout 2 --max-time 3 "$target" >/dev/null 2>&1; then echo "Network isolation failed: $target"; exit 1; fi
-done
+if ! probe_result=$(docker_ci exec -i "$name" node --input-type=module - "$port" < "$(dirname "$0")/runtime-network-probe.mjs") ||
+  [[ "$probe_result" != RUNTIME_NETWORK_BOUNDARY_VERIFIED ]]; then
+  echo 'Runtime network isolation could not be verified. Review the TCP probe and rootless Docker diagnostics.' >&2
+  exit 1
+fi
+curl --noproxy '*' -fsS --max-time 2 "http://127.0.0.1:$port/" >/dev/null || {
+  echo 'The host TCP control listener stopped responding during verification.' >&2
+  exit 1
+}
 [[ "$(bash "$(dirname "$0")/check-network.sh" --snapshot)" == "$network_snapshot" ]] || {
   echo 'Network policy changed during verification; retry.' >&2
   exit 1

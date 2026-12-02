@@ -12,7 +12,10 @@ const denied = new Set([
 export function probeTcp(host, port, connect = createConnection) {
   return new Promise((resolve) => {
     let socket;
+    let finished = false;
     const finish = (status, code) => {
+      if (finished) return;
+      finished = true;
       clearTimeout(timer);
       socket?.destroy();
       resolve({ status, code });
@@ -24,6 +27,7 @@ export function probeTcp(host, port, connect = createConnection) {
       socket.once("error", ({ code }) =>
         finish(denied.has(code) ? "denied" : "inconclusive", code ?? "UNKNOWN"),
       );
+      socket.once("close", () => finish("inconclusive", "CLOSED"));
     } catch (error) {
       finish("inconclusive", error.code ?? "UNKNOWN");
     }
@@ -87,6 +91,7 @@ if (process.argv[1] === "-") {
       console.error(`Runtime network probe ${status} at ${endpoint} (${code})`);
       process.exitCode = 1;
     }
+    if (!process.exitCode) console.log("RUNTIME_NETWORK_BOUNDARY_VERIFIED");
   } catch {
     console.error(
       "Runtime network probe could not verify its TCP control or targets",
