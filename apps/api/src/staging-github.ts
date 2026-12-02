@@ -11,6 +11,10 @@ export const stagingRepositoryName = z
   );
 const githubId = z.number().int().positive();
 const repository = z.object({ id: githubId, private: z.literal(true) });
+const jobTiming = z.object({
+  started_at: z.iso.datetime(),
+  completed_at: z.iso.datetime(),
+});
 const job = z.object({
   id: githubId,
   run_id: githubId,
@@ -19,6 +23,8 @@ const job = z.object({
   runner_id: githubId,
   status: z.literal("completed"),
   conclusion: z.literal("success"),
+  started_at: z.unknown().optional(),
+  completed_at: z.unknown().optional(),
   steps: z
     .array(
       z.object({
@@ -141,5 +147,18 @@ export async function verifyStagingOnGitHub(
       status: "pending" as const,
       reason: "The assigned runner is still registered in GitHub",
     };
-  return { status: "passed" as const, githubVerified: true };
+  const timing = jobTiming.safeParse(assigned).data;
+  return {
+    status: "passed" as const,
+    githubVerified: true as const,
+    ...(timing &&
+    Date.parse(timing.started_at) <= Date.parse(timing.completed_at)
+      ? {
+          githubJobTiming: {
+            startedAt: timing.started_at,
+            completedAt: timing.completed_at,
+          },
+        }
+      : {}),
+  };
 }
