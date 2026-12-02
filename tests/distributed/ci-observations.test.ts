@@ -203,7 +203,7 @@ it.skipIf(!url)(
         (
           await send("71", {
             kind: "log",
-            text: "Authorization: Bearer disposable-secret",
+            text: "Authorization: Bearer disposable-secret\n\u001b[33m  ##[ADD-MASK]legacy-mask-value\u001b[0m\n ::ADD-MASK::mixed-case-value",
           })
         ).status,
       ).toBe(204);
@@ -330,6 +330,9 @@ it.skipIf(!url)(
         .expect(200);
       expect(observed.body.logs).toHaveLength(1);
       expect(observed.body.logs[0].text).not.toContain("disposable-secret");
+      expect(observed.body.logs[0].text).not.toMatch(
+        /legacy-mask-value|mixed-case-value/,
+      );
       expect(observed.body.reports[0].failures[0]).toMatchObject({
         suspectedFlaky: true,
         observations: 2,

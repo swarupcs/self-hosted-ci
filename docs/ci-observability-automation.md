@@ -20,6 +20,8 @@ steps:
       api: https://ci.api.swarupdas.dev
       source: unit-tests
       log-scope: job
+      mask-values: |
+        ${{ secrets.TEST_SERVICE_TOKEN }}
       script: pnpm test --reporter=junit --outputFile=reports/junit.xml
       junit: reports/junit.xml
 ```
@@ -43,11 +45,18 @@ same-commit comparisons, test shard samples, and CI health flake reports.
 The dashboard clears the displayed observations when a refresh fails or the
 section closes.
 
-Use this action with reviewed commands and register any explicit masks
-inside the command before emitting output. It masks registered values
-within the wrapped command and drops oversized or truncated lines. The
-dashboard receives a bounded excerpt from selected steps. GitHub applies
-its own masking to the complete job log.
+Use `mask-values` to supply explicit values before the command starts,
+one value per line. The action removes this input from the child process
+environment. For values generated inside the command, emit the `add-mask`
+directive before any output that contains the value. The action combines
+stdout and stderr in one pipe to preserve the order of registrations and
+output, and masks registered values before sending each batch. It discards
+pending output and stops the optional stream if an overlong or invalid
+mask command is encountered or the 64-value budget is exhausted. This
+limit includes workflow identity tokens. The wrapped command keeps its
+exit status. For reliable masking, register every sensitive value up front
+or before first use. The dashboard receives bounded excerpts from selected
+steps, and GitHub applies its own masking to the complete job log.
 
 JUnit accepts at most 350 KB of XML and 2,500 unique tests per report. The parser rejects external declarations and stores names, statuses and durations. Test output and XML failure bodies are discarded. The dashboard flags a failed test as suspected flaky when a distinct attempt of the same commit and source recorded that test as passing. A single failed observation is insufficient. Logs expire after seven days and reports after 90 days.
 

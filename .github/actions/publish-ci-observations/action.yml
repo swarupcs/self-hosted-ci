@@ -16,6 +16,9 @@ inputs:
   log-scope:
     description: Show streamed output in the run view or bind it to this GitHub job
     default: run
+  mask-values:
+    description: Optional values to redact before streaming. Supply one value per line.
+    required: false
 runs:
   using: composite
   steps:
@@ -27,4 +30,5 @@ runs:
         OBSERVATION_JUNIT: ${{ inputs.junit }}
         OBSERVATION_SOURCE: ${{ inputs.source }}
         OBSERVATION_LOG_SCOPE: ${{ inputs.log-scope }}
+        OBSERVATION_MASK_VALUES: ${{ inputs.mask-values }}
       run: node "$GITHUB_ACTION_PATH/publish.mjs"

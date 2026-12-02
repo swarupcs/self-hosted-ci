@@ -8,7 +8,7 @@ import { policySchema } from "@self-hosted-ci/shared";
 import { CacheCredentials } from "./cache-auth.js";
 import type { Environment } from "./config.js";
 import { HttpError, notFound } from "./errors.js";
-import { sanitizeLog } from "./failure-evidence.js";
+import { sanitizeLog, stripLogControls } from "./failure-evidence.js";
 
 type Case = {
   id: string;
@@ -225,8 +225,8 @@ export function observationIngress(db: DB, env: Environment): express.Router {
             ? { cases: junitCases(input.xml) }
             : {
                 text: sanitizeLog(
-                  input.text.replace(
-                    /^::add-mask::[^\r\n]*/gm,
+                  stripLogControls(input.text).replace(
+                    /^[ \t]*(?:::add-mask|##\[add-mask)\b[^\n]*/gim,
                     "[mask registered]",
                   ),
                 ),
