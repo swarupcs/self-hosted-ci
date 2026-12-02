@@ -9,6 +9,7 @@ import { autoscaleRoutes } from "./autoscaling.js";
 import { shardRoutes } from "./test-shards.js";
 import { releaseVerificationRoutes } from "./release-verification.js";
 import { incidentRoutes } from "./incidents.js";
+import { recordNetworkRecoveryEvidence } from "./network-recovery-evidence.js";
 import { regressionRoutes } from "./regressions.js";
 import {
   preflightRoutes,
@@ -532,6 +533,14 @@ export function createApp(
         for (const event of transition.events)
           await audit(c, `worker:${s.id}`, event, s.id);
       }
+      await recordNetworkRecoveryEvidence(
+        c,
+        s.id,
+        s.generation,
+        previous.capabilities,
+        data.capabilities,
+        now,
+      );
       // Telemetry is sampled once per minute per server to bound PostgreSQL growth.
       await c.query(
         "INSERT INTO server_metrics(server_id,data) SELECT $1,$2 WHERE NOT EXISTS(SELECT 1 FROM server_metrics WHERE server_id=$1 AND created_at>now()-interval '55 seconds')",
