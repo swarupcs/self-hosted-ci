@@ -3,7 +3,11 @@ import type { GitHub } from "@self-hosted-ci/engine/github/github.client";
 import { parseDocument } from "yaml";
 import { z } from "zod";
 import { sanitizeLog } from "./failure-evidence.js";
-import { readActionContent } from "./workflow-actions.js";
+import {
+  inspectWorkflowActions,
+  readActionContent,
+  type ActionUsage,
+} from "./workflow-actions.js";
 
 const path = z
   .string()
@@ -38,19 +42,21 @@ const job = z.object({
 const definition = z.object({
   jobs: z.record(z.string(), job),
 });
-const dockerStep = z.object({
-  uses: z.string().regex(/^docker:\/\/.+/),
+const actionStep = z.object({
+  uses: z.string().min(1),
   if: z.undefined().optional(),
 });
 
-export function knownContainerRequirements(source: string) {
+export function inspectQueuedWorkflow(source: string, workflow: string) {
+  const requirements = new Map<string, string>();
+  const actions: ActionUsage[] = [];
+  const result = { requirements, actions };
   const document = parseDocument(source);
-  if (document.errors.length) return new Map<string, string>();
+  if (document.errors.length) return result;
   const parsed = definition.safeParse(
     document.toJS({ maxAliasCount: 50 }),
   ).data;
-  const requirements = new Map<string, string>();
-  if (!parsed) return requirements;
+  if (!parsed) return result;
   const jobs = Object.entries(parsed.jobs);
   if (
     jobs.length > 250 ||
@@ -58,7 +64,7 @@ export function knownContainerRequirements(source: string) {
       ([, job]) => job.uses || job.strategy || job.name?.includes("${{"),
     )
   )
-    return requirements;
+    return result;
   const names = jobs.map(([key, job]) => job.name ?? key);
   // GitHub job inventory displays a bounded, sanitized label. A changed label
   // cannot be used as evidence for another job in the same workflow.
@@ -72,18 +78,26 @@ export function knownContainerRequirements(source: string) {
       displayed.lastIndexOf(name) !== index
     )
       continue;
+    const references = (job.steps ?? []).flatMap((step) => {
+      const action = actionStep.safeParse(step).data;
+      return action ? [action.uses] : [];
+    });
     const reason = image.safeParse(job.container).success
       ? reasons.container
       : Object.values(job.services ?? {}).some(
             (value) => image.safeParse(value).success,
           )
         ? reasons.services
-        : job.steps?.some((step) => dockerStep.safeParse(step).success)
+        : references.some((ref) => /^docker:\/\/\S+$/.test(ref))
           ? reasons.action
           : undefined;
     if (reason) requirements.set(name, reason);
+    else
+      actions.push(
+        ...references.map((reference) => ({ workflow, job: name, reference })),
+      );
   }
-  return requirements;
+  return result;
 }
 
 type KnownJob = {
@@ -147,32 +161,59 @@ export class QueuedWorkflowCompatibility {
     budget.remaining--;
     this.busy = true;
     const signal = AbortSignal.timeout(2_000);
+    let requirements: Map<string, string> | undefined;
     const load = async () => {
-      let requirements;
+      let complete = false;
       try {
         const auth = await this.github.repositoryAuthorization(candidate.id, {
           contents: "read",
         });
         if (auth && !signal.aborted) {
-          const source = await readActionContent(() =>
-            this.github.api.rest.repos.getContent({
-              owner: this.github.c.github.owner,
-              repo: row.repo_name,
-              ref: candidate.source.head_sha,
-              path: candidate.source.path,
-              ...auth,
-              request: { ...auth.request, signal },
-            }),
-          );
-          if (source !== undefined && !signal.aborted)
-            requirements = knownContainerRequirements(source);
+          const repository = {
+            owner: this.github.c.github.owner,
+            repo: row.repo_name,
+            ref: candidate.source.head_sha,
+          };
+          const read = async (path: string, ref: string) => {
+            signal.throwIfAborted();
+            const content = await readActionContent(() =>
+              this.github.api.rest.repos.getContent({
+                ...repository,
+                ref,
+                path,
+                ...auth,
+                request: { ...auth.request, signal },
+              }),
+            );
+            signal.throwIfAborted();
+            return content;
+          };
+          const source = await read(candidate.source.path, repository.ref);
+          if (source !== undefined) {
+            const definition = inspectQueuedWorkflow(
+              source,
+              candidate.source.path,
+            );
+            requirements = definition.requirements;
+            const scan = await inspectWorkflowActions(
+              repository,
+              definition.actions,
+              read,
+              { queued: true },
+            );
+            for (const finding of scan.findings) {
+              if (finding.status === "docker")
+                requirements.set(finding.job, reasons.action);
+            }
+            complete = scan.complete;
+          }
         }
       } catch {
         // A missing or ambiguous definition does not change existing scheduling.
       } finally {
         this.cache.delete(candidate.key);
         this.cache.set(candidate.key, {
-          until: Date.now() + (requirements ? 15 * 60_000 : 30_000),
+          until: Date.now() + (complete ? 15 * 60_000 : 30_000),
           requirements,
         });
         if (this.cache.size > 128)
@@ -181,6 +222,11 @@ export class QueuedWorkflowCompatibility {
       }
       return requirements?.get(candidate.name);
     };
-    return Promise.race([load(), wait(2_000, undefined, { ref: false })]);
+    return Promise.race([
+      load(),
+      wait(2_000, undefined, { ref: false }).then(() =>
+        requirements?.get(candidate.name),
+      ),
+    ]);
   }
 }

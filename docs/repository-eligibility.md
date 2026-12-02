@@ -42,16 +42,19 @@ continues to inspect same-repository dependencies.
 
 Before provisioning a runner, the scheduler can inspect the workflow file at
 the commit GitHub reports for the queued run using repository-scoped read
-access. When the queued job name matches a unique static job with a literal
-job or service container or an unconditional `docker://` step, Scheduling
-shows why the job needs a GitHub-hosted route. The scheduler skips the capacity
-reservation and just-in-time runner registration for that job.
+access. When the queued job name matches a unique static job, the scheduler
+can detect a literal job or service container, an unconditional `docker://`
+step, or a Docker action pinned to a full commit SHA in the same repository.
+It also follows unconditional steps in pinned same-repository composites.
+Scheduling shows why the job needs a GitHub-hosted route. The scheduler skips
+the capacity reservation and just-in-time runner registration for that job.
 
 The scheduler caches checks by repository, commit, and workflow path. It
-limits how often it reads uncached workflows and how long it waits. Unavailable
-definitions, ambiguous labels, matrices, reusable workflows, and conditional
-Docker steps continue through the existing scheduling checks. This inspection
-does not change GitHub's assignment of jobs to a registered runner.
+checks at most six action manifest paths for each uncached workflow and waits
+up to two seconds for the optional inspection. Unavailable definitions,
+ambiguous labels, matrices, reusable workflows, conditional steps, references
+relative to the checkout, other repositories, and moving refs continue through
+the existing scheduling checks. GitHub still assigns jobs to registered runners.
 
 ## Public trust and execution boundary
 

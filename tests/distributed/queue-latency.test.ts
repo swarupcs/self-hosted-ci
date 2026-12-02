@@ -126,23 +126,40 @@ it.skipIf(!url)(
         };
       });
       const remove = vi.fn(async () => {});
+      const composite = "b".repeat(40);
+      const action = "c".repeat(40);
       const workflow = `jobs:
   check:
     steps:
       - run: pnpm check
   container-build:
-    services:
-      db:
-        image: postgres:18
+    steps:
+      - uses: owner/app/composite@${composite}
 `;
-      const getContent = vi.fn(async () => ({
-        data: {
-          type: "file",
-          encoding: "base64",
-          size: Buffer.byteLength(workflow),
-          content: Buffer.from(workflow).toString("base64"),
-        },
-      }));
+      const files = new Map([
+        [run.path, workflow],
+        [
+          "composite/action.yml",
+          `runs:
+  using: composite
+  steps:
+    - uses: owner/app/docker@${action}
+`,
+        ],
+        ["docker/action.yml", "runs: {using: docker, image: Dockerfile}"],
+      ]);
+      const getContent = vi.fn(async ({ path }: { path: string }) => {
+        const source = files.get(path);
+        if (source === undefined) throw { status: 404 };
+        return {
+          data: {
+            type: "file",
+            encoding: "base64",
+            size: Buffer.byteLength(source),
+            content: Buffer.from(source).toString("base64"),
+          },
+        };
+      });
       const repositoryAuthorization = vi.fn(async () => ({
         headers: { authorization: "stub-workflow-token" },
         request: {},
@@ -338,12 +355,26 @@ it.skipIf(!url)(
             )
           ).rows[0],
         ).toEqual({
-          reason: expect.stringContaining("service containers"),
+          reason: expect.stringContaining("Docker action"),
           unschedulable: true,
         }),
       );
       expect(jit).toHaveBeenCalledTimes(1);
-      expect(getContent).toHaveBeenCalledTimes(1);
+      expect(getContent.mock.calls.map(([call]) => call)).toEqual(
+        [
+          [run.path, run.head_sha],
+          ["composite/action.yml", composite],
+          ["docker/action.yml", action],
+        ].map(([path, ref]) =>
+          expect.objectContaining({
+            path,
+            ref,
+            repo: "app",
+            owner: "owner",
+            headers: { authorization: "stub-workflow-token" },
+          }),
+        ),
+      );
       expect(
         (
           await db.pool.query(

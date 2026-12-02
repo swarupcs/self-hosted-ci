@@ -105,7 +105,8 @@ export async function inspectWorkflowActions(
   const findings: Finding[] = [];
   const requestLimit = options.queued ? 6 : 24;
   const selected = (reference: string) => {
-    if (reference.startsWith("docker://")) return true;
+    if (reference.startsWith("docker://"))
+      return !options.queued || /^docker:\/\/\S+$/.test(reference);
     if (options.queued)
       return (
         !reference.startsWith("./") && !!target(repository, reference, false)
