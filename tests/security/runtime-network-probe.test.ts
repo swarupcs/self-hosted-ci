@@ -98,10 +98,12 @@ it.skipIf(process.platform !== "linux")(
         "exec-failed",
         "missing-proof",
         "lost-host-control",
+        "socket-changed",
         "verified",
       ]) {
         writeFileSync(state, "stale proof\n");
         rmSync(join(root, "host-contact"), { force: true });
+        rmSync(join(root, "socket-contact"), { force: true });
         const result = spawnSync(
           "bash",
           [
@@ -113,11 +115,20 @@ it.skipIf(process.platform !== "linux")(
           if [[ "$1" == -er ]]; then echo fixture
           elif [[ "$1" == -ce ]]; then echo '["9.9.9.9"]'; fi
         }
-        node() { printf 'fixture\\0'; }
+        node() {
+          if [[ "$1" == *runtime-socket-identity.mjs ]]; then
+            if [[ "$MODE" == socket-changed && -f "$FIXTURE/socket-contact" ]]; then
+              echo '8:42019:1766010000000100000'
+            else
+              touch "$FIXTURE/socket-contact"
+              echo '8:42018:1766010000000000000'
+            fi
+          else printf 'fixture\\0'; fi
+        }
         python3() {
           cat >/dev/null
           if [[ $# == 2 ]]; then printf '42017' > "$2"
-          else echo '{"verified":true}'; fi
+          else printf '{"socketIdentity":"%s"}\\n' "$SOCKET_IDENTITY"; fi
         }
         curl() {
           if [[ "$MODE" == lost-host-control && -f "$FIXTURE/host-contact" ]]; then return 7; fi
@@ -156,10 +167,12 @@ it.skipIf(process.platform !== "linux")(
         expect(result.status, result.stderr).toBe(passed ? 0 : 1);
         expect(existsSync(state)).toBe(passed);
         if (passed)
-          expect(readFileSync(state, "utf8")).toContain('"verified":true');
+          expect(JSON.parse(readFileSync(state, "utf8"))).toEqual({
+            socketIdentity: "8:42018:1766010000000000000",
+          });
         else
           expect(result.stderr).toMatch(
-            /could not be verified|stopped responding/,
+            /could not be verified|stopped responding|socket changed during verification/,
           );
       }
     } finally {

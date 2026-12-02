@@ -20,6 +20,8 @@ for ((attempt=0; attempt<30; attempt++)); do
   fi
   sleep 1
 done
+socket_reader="$(dirname "$0")/runtime-socket-identity.mjs"
+socket_identity=$(node "$socket_reader" "$dhost")
 info=$(docker_ci info --format '{{json .}}')
 jq -e '.CgroupVersion == "2" and .CgroupDriver == "systemd" and any(.SecurityOptions[]; contains("rootless"))' <<< "$info" >/dev/null
 bash "$(dirname "$0")/check-registry.sh" ghcr.io
@@ -116,12 +118,17 @@ curl --noproxy '*' -fsS --max-time 2 "http://127.0.0.1:$port/" >/dev/null || {
   echo 'Network policy changed during verification; retry.' >&2
   exit 1
 }
-RUNNER_DNS="$dns_json" NETWORK_SNAPSHOT="$network_snapshot" BOOT_ID=$(cat /proc/sys/kernel/random/boot_id) DOCKER_HOST_VALUE="$dhost" python3 - <<'PY' | runtime_atomic_write "$config/runtime-verified.json"
+[[ "$(node "$socket_reader" "$dhost")" == "$socket_identity" ]] || {
+  echo 'The rootless Docker socket changed during verification. Retry with the daemon running.' >&2
+  exit 1
+}
+RUNNER_DNS="$dns_json" NETWORK_SNAPSHOT="$network_snapshot" BOOT_ID=$(cat /proc/sys/kernel/random/boot_id) DOCKER_HOST_VALUE="$dhost" SOCKET_IDENTITY="$socket_identity" python3 - <<'PY' | runtime_atomic_write "$config/runtime-verified.json"
 import json, os, time
 now = int(time.time())
 print(json.dumps(dict(
-    version=2, verifiedAt=now, checkedAt=now, bootId=os.environ['BOOT_ID'],
-    dockerHost=os.environ['DOCKER_HOST_VALUE'], enforcement=True, network=True,
+    version=3, verifiedAt=now, checkedAt=now, bootId=os.environ['BOOT_ID'],
+    dockerHost=os.environ['DOCKER_HOST_VALUE'], socketIdentity=os.environ['SOCKET_IDENTITY'],
+    enforcement=True, network=True,
     runnerDns=json.loads(os.environ['RUNNER_DNS']),
     **json.loads(os.environ['NETWORK_SNAPSHOT']),
 )))
