@@ -491,6 +491,12 @@ const routes: [method: string, path: string, auth: Auth, summary: string][] = [
   ],
   [
     "post",
+    "/api/v1/jobs/{id}/log-search",
+    "session",
+    "Search sanitized archived output from an exact completed private job attempt",
+  ],
+  [
+    "post",
     "/api/v1/jobs/{id}/retry-provision",
     "session",
     "Reset provisioning backoff",

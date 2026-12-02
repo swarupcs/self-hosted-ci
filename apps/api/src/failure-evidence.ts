@@ -2,20 +2,41 @@ import { createHash } from "node:crypto";
 
 export const evidenceLimit = 512 * 1024;
 
-// Strip terminal controls before matching. Drop complete assignment/header lines
-// for secret-shaped names so quoting and spaces in values cannot defeat masking.
-export function sanitizeLog(input: string) {
+export function stripLogControls(input: string) {
   return input
     .replace(/\x1b\][^\x07\n]*(?:\x07|\x1b\\|$)|\x1b\[[0-?]*[ -/]*[@-~]/g, "")
-    .replace(/[\x00-\x08\x0b-\x1f\x7f]/g, "")
-    .replace(
+    .replace(/[\x00-\x08\x0b-\x1f\x7f\u202a-\u202e\u2066-\u2069]/g, "");
+}
+
+const sensitiveName =
+  /\b(?:authorization|proxy-authorization|cookie|set-cookie)$|password|passwd|secret|token|credential|api[_-]?key|access[_-]?key|private[_-]?key/i;
+
+// Scan whole tokens and whitespace once so long diagnostic lines stay cheap.
+// Leave line breaks intact, including assignments split across lines.
+export function redactLogAssignments(input: string) {
+  const names = /[\w.-]+/g;
+  const separator = /\s*(?:["']\s*)?[:=]/y;
+  const redacted: string[] = [];
+  let cursor = 0;
+  for (let match = names.exec(input); match; match = names.exec(input)) {
+    if (!sensitiveName.test(match[0])) continue;
+    separator.lastIndex = names.lastIndex;
+    if (!separator.test(input)) continue;
+    const newline = input.indexOf("\n", separator.lastIndex);
+    redacted.push(input.slice(cursor, separator.lastIndex), " [redacted]");
+    cursor = newline < 0 ? input.length : newline;
+    names.lastIndex = cursor;
+  }
+  return redacted.length ? redacted.join("") + input.slice(cursor) : input;
+}
+
+export function sanitizeLog(input: string) {
+  return redactLogAssignments(
+    stripLogControls(input).replace(
       /-----BEGIN [^-\r\n]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-\r\n]*PRIVATE KEY-----|$)/gi,
       "[redacted private key]",
-    )
-    .replace(
-      /^(.*?\b(?:authorization|proxy-authorization|cookie|set-cookie|[\w.-]*(?:password|passwd|secret|token|credential|api[_-]?key|access[_-]?key|private[_-]?key)[\w.-]*)\s*["']?\s*[:=]).*$/gim,
-      "$1 [redacted]",
-    )
+    ),
+  )
     .replace(
       /\b(?:Bearer|Basic)\s+[A-Za-z0-9+/_=.\-]+/gi,
       "[redacted authorization]",
@@ -29,7 +50,7 @@ export function sanitizeLog(input: string) {
       "[redacted JWT]",
     )
     .replace(
-      /\b[a-z][a-z0-9+.-]*:\/\/[^\s/@]+(?::[^\s@]*)?@/gi,
+      /(?<![a-z0-9+._-])[a-z0-9+._-]+:\/\/[^\s:/@]*(?::[^\s@]*)?@/gi,
       "[redacted connection credentials]@",
     )
     .replace(/(https?:\/\/[^\s?'"]+)\?[^\s'"]+/gi, "$1?[redacted query]")

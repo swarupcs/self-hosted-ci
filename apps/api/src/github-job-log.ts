@@ -7,6 +7,7 @@ export async function readGitHubJobLog(
   sync: GitHubSync,
   params: Record<string, unknown>,
   transport = fetch,
+  maximumBytes = evidenceLimit,
 ) {
   const url = new URL(
     await signedLocation(
@@ -39,15 +40,15 @@ export async function readGitHubJobLog(
   let size = 0;
   let text = "";
   try {
-    while (size < evidenceLimit) {
+    while (size < maximumBytes) {
       const chunk = await reader.read();
       if (chunk.done) break;
-      text += decoder.decode(chunk.value.subarray(0, evidenceLimit - size), {
+      text += decoder.decode(chunk.value.subarray(0, maximumBytes - size), {
         stream: true,
       });
       size += chunk.value.length;
     }
-    return { text: text + decoder.decode(), capped: size >= evidenceLimit };
+    return { text: text + decoder.decode(), capped: size >= maximumBytes };
   } finally {
     await reader.cancel().catch(() => {});
   }
