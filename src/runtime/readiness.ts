@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { lstatSync, readFileSync } from "node:fs";
-import { isIP } from "node:net";
+import { runnerDnsSchema } from "./runner-isolation.js";
 import { z } from "zod";
 
 export const runtimeErrorCode = z.enum([
@@ -39,10 +39,7 @@ const attestationSchema = z.strictObject({
     z.enum(["firewall", "routes", "addresses", "dns"]),
     z.string().regex(/^[0-9a-f]{64}$/),
   ),
-  runnerDns: z
-    .array(z.string().refine((ip) => isIP(ip) !== 0))
-    .min(1)
-    .max(3),
+  runnerDns: runnerDnsSchema,
 });
 
 export function parseAttestation(

@@ -12,6 +12,10 @@ import {
   type ContainerInfo,
 } from "./broker.schema.js";
 import { architecture } from "../hardware/hardware.service.js";
+import {
+  approvedRunnerImage,
+  runnerIsolationArgs,
+} from "./runner-isolation.js";
 import { Management } from "./management.js";
 const exec = promisify(execFile);
 export function dockerBytePair(value: unknown) {
@@ -258,12 +262,10 @@ export class Docker {
     const rows = JSON.parse(
       await this.command(["image", "inspect", reference], 5000),
     );
-    const image = rows[0];
     return (
-      image?.Os === "linux" &&
-      image?.Architecture === architecture() &&
-      image?.Config?.User === "1000:1000" &&
-      !Object.keys(image?.Config?.Volumes ?? {}).length
+      Array.isArray(rows) &&
+      rows.length === 1 &&
+      approvedRunnerImage(rows[0], architecture())
     );
   }
   async preload(image: string) {
@@ -330,38 +332,14 @@ export class Docker {
       `io.self-hosted-ci.instance=${this.c.instance.name}`,
       "--label",
       `io.self-hosted-ci.profile=${r.profile}`,
-      "--platform",
-      `linux/${architecture()}`,
-      "--cpus",
-      String(r.cpu),
-      "--memory",
-      `${r.memoryMb}m`,
-      "--memory-swap",
-      `${r.memoryMb}m`,
-      "--pids-limit",
-      String(this.c.runtime.pids_limit),
-      "--cap-drop",
-      "ALL",
-      "--security-opt",
-      "no-new-privileges:true",
-      "--read-only",
-      "--tmpfs",
-      `/runner:rw,exec,nosuid,nodev,uid=1000,gid=1000,size=${workspaceMb}m`,
-      "--tmpfs",
-      "/tmp:rw,nosuid,nodev,noexec,size=256m",
-      "--shm-size",
-      "512m",
-      "--dns-search",
-      ".",
-      ...runnerDns.flatMap((resolver) => ["--dns", resolver]),
-      "--init",
-      "--interactive",
-      "--log-driver",
-      "local",
-      "--log-opt",
-      "max-size=10m",
-      "--log-opt",
-      "max-file=2",
+      ...runnerIsolationArgs({
+        architecture: architecture(),
+        cpu: r.cpu,
+        memoryMb: r.memoryMb,
+        pids: this.c.runtime.pids_limit,
+        workspaceMb,
+        dns: runnerDns,
+      }),
       "--env",
       `CI_LOW_RESOURCE_MODE=${r.low}`,
       "--env",

@@ -28,9 +28,6 @@ firewall=$(jq -er '.networkInputs.firewall' <<<"$network_snapshot")
 [[ -f "$config/applied-firewall.sha256" && "$firewall" == "$(cat "$config/applied-firewall.sha256")" ]] ||
   { echo 'SECURITY_FIREWALL_DOES_NOT_MATCH_APPLIED_POLICY' >&2; exit 1; }
 dns_json=$(jq -ce '.runnerDns | select(type == "array" and length > 0)' /etc/self-hosted-ci/network-dns.json)
-dns_lines=$(jq -r '.[]' <<< "$dns_json")
-dns_args=(--dns-search .)
-while IFS= read -r resolver; do dns_args+=(--dns "$resolver"); done <<< "$dns_lines"
 name="personal-ci-probe-$$"
 probe_dir=$(mktemp -d)
 listener=
@@ -40,6 +37,10 @@ cleanup() {
   rm -rf -- "$probe_dir"
 }
 trap cleanup EXIT
+docker_ci image inspect --format '{{json .}}' "$PROBE_IMAGE" > "$probe_dir/image.json"
+node "$(dirname "$0")/runtime-probe-args.mjs" "$dns_json" \
+  < "$probe_dir/image.json" > "$probe_dir/create.args"
+mapfile -d '' -t isolation_args < "$probe_dir/create.args"
 python3 - "$probe_dir/port" <<'PYTHON' &
 import http.server, pathlib, sys
 class Probe(http.server.BaseHTTPRequestHandler):
@@ -59,9 +60,10 @@ for ((attempt=0; attempt<20; attempt++)); do
 done
 port=$(cat "$probe_dir/port")
 curl --noproxy '*' -fsS --max-time 2 "http://127.0.0.1:$port/" >/dev/null
-docker_ci create --name "$name" --read-only --cap-drop ALL --security-opt no-new-privileges:true --cpus .5 --memory 256m --memory-swap 256m --pids-limit 64 --tmpfs /runner:rw,exec,nosuid,nodev,uid=1000,gid=1000,size=2m --tmpfs /tmp:rw,noexec,nosuid,nodev,size=2m "${dns_args[@]}" --entrypoint /bin/sleep "$PROBE_IMAGE" 180 >/dev/null
+docker_ci create --name "$name" "${isolation_args[@]}" --entrypoint /bin/sleep "$PROBE_IMAGE" 180 >/dev/null
 docker_ci start "$name" >/dev/null
-[[ "$(docker_ci exec "$name" cat /sys/fs/cgroup/memory.max)" == 268435456 ]]
+[[ "$(docker_ci exec "$name" cat /sys/fs/cgroup/memory.max)" == 268435456 ]] || { echo 'Runtime memory limit was not enforced' >&2; exit 1; }
+[[ "$(docker_ci exec "$name" cat /sys/fs/cgroup/memory.swap.max)" == 0 ]] || { echo 'Runtime swap restriction was not enforced' >&2; exit 1; }
 [[ "$(docker_ci exec "$name" cat /sys/fs/cgroup/pids.max)" == 64 ]]
 # Expansion belongs to the shell inside the container.
 # shellcheck disable=SC2016
@@ -69,10 +71,15 @@ docker_ci exec "$name" sh -c 'read q p < /sys/fs/cgroup/cpu.max; test "$q" != ma
 # shellcheck disable=SC2016
 docker_ci exec "$name" sh -ec '
   test "$(id -u):$(id -g)" = "1000:1000"
-  grep -Eq "^CapEff:[[:space:]]+0+$" /proc/self/status
+  for capability in CapPrm CapEff CapBnd; do
+    grep -Eq "^${capability}:[[:space:]]+0+$" /proc/self/status
+  done
+  grep -Eq "^Seccomp:[[:space:]]+2$" /proc/self/status
   grep -Eq "^NoNewPrivs:[[:space:]]+1$" /proc/self/status
   grep -Eq "[[:space:]]/[[:space:]][^[:space:]]+[[:space:]]+ro([,[:space:]]|$)" /proc/mounts
   test ! -e /var/run/docker.sock
+  test ! -e /run/docker.sock
+  test ! -e /var/lib/self-hosted-ci-agent/identity.json
   test ! -e /run/self-hosted-ci-runtime/broker.sock
   test ! -e /etc/self-hosted-ci/github-app.pem
   printf "#!/bin/sh\nexit 0\n" > /runner/probe
