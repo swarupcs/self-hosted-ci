@@ -15,6 +15,7 @@ import {
 import { reconcileCloudWorkers } from "../../apps/api/src/cloud-workers.js";
 import { envSchema } from "../../apps/api/src/config.js";
 import { hash } from "../../apps/api/src/crypto.js";
+import { inspectStagingCloudLifecycle } from "../../apps/api/src/staging-cloud-lifecycle.js";
 
 const url = process.env.TEST_DATABASE_URL;
 it.skipIf(!url)(
@@ -449,10 +450,24 @@ it.skipIf(!url)(
       await scaleRunnerPool(db, scaled(true));
       expect((await operation()).body.operation).toBeNull();
       await db.pool.query("UPDATE jobs SET updated_at=now() WHERE id=4102");
+      const since = (
+        await db.pool.query<{ now: Date }>("SELECT now()")
+      ).rows[0]!.now.toISOString();
       await scaleRunnerPool(db, scaled(true));
-      expect((await operation()).body.operation).toMatchObject({
+      const requested = (await operation()).body.operation;
+      expect(requested).toMatchObject({
         state: "requested",
         triggeredByQueue: true,
+      });
+      const expected = {
+        worker: automatic,
+        request: requested.label.slice("ci-worker-".length),
+        instanceId: 123,
+        since,
+      };
+      expect(await inspectStagingCloudLifecycle(db, expected)).toMatchObject({
+        status: "pending",
+        reason: "Waiting for cloud.worker.submitted",
       });
       await scaleRunnerPool(db, scaled(true));
       const runDemand = () =>
@@ -728,6 +743,55 @@ it.skipIf(!url)(
       await retireIdle();
       expect(writes.at(-1)).toBe("DELETE /linode/instances/123");
       expect((await operation()).body.operation.state).toBe("retired");
+      const report = await inspectStagingCloudLifecycle(db, expected);
+      expect(report).toMatchObject({
+        status: "passed",
+        triggeringJob: "4102",
+        triggeringRepository: "4100",
+        generation: 2,
+        drainedAt: expect.any(Date),
+        retiredAt: expect.any(Date),
+      });
+      expect(report).not.toHaveProperty("providerEventId");
+      expect(JSON.stringify(report)).not.toContain("test-provider-token");
+      expect(
+        await inspectStagingCloudLifecycle(db, {
+          ...expected,
+          instanceId: 456,
+        }),
+      ).toMatchObject({
+        status: "failed",
+        reason: expect.stringContaining("different Linode instance"),
+      });
+      expect(
+        await inspectStagingCloudLifecycle(db, {
+          ...expected,
+          request: randomUUID(),
+        }),
+      ).toMatchObject({
+        status: "failed",
+        reason: expect.stringContaining("reviewed cloud request"),
+      });
+      await db.pool.query(
+        "UPDATE agent_commands SET generation=2 WHERE id=$1",
+        [drain],
+      );
+      expect(await inspectStagingCloudLifecycle(db, expected)).toMatchObject({
+        status: "failed",
+        reason: expect.stringContaining("completed drain"),
+      });
+      await db.pool.query(
+        "UPDATE agent_commands SET generation=1 WHERE id=$1",
+        [drain],
+      );
+      await db.pool.query(
+        "UPDATE audit_logs SET detail=detail||'{\"automatic\":false}'::jsonb WHERE action='cloud.worker.retired' AND target=$1",
+        [automatic],
+      );
+      expect(await inspectStagingCloudLifecycle(db, expected)).toMatchObject({
+        status: "failed",
+        reason: expect.stringContaining("automatic retirement"),
+      });
     } finally {
       await db.pool.end();
       await base.pool.query(`DROP SCHEMA IF EXISTS ${namespace} CASCADE`);

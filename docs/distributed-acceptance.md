@@ -258,3 +258,51 @@ Exit `0` means passed, `1` means conflicting or incomplete transition
 evidence, `2` means invalid input or database access failure, and `3` means
 the change, recovery, or healthy heartbeat is pending. A change and recovery
 that finish between heartbeats provide insufficient evidence for this check.
+
+## Verify the queue-driven Linode lifecycle
+
+Use a disposable staging account, worker, and private repository with the
+reviewed [queue-driven Linode settings](ci-automation.md#create-and-retire-managed-linode-workers).
+Record the UTC start time from PostgreSQL before a fresh demand request. Let
+the worker enroll, complete a staging job, and retire through the automatic
+idle policy. Use the request UUID from the `ci-worker-<UUID>` provider label
+and the numeric Linode ID from the managed worker record.
+
+```sh
+pnpm verify:staging-cloud --worker "$STAGING_WORKER_ID" \
+  --request "$STAGING_CLOUD_REQUEST_ID" --instance "$STAGING_LINODE_ID" \
+  --since "$STAGING_STARTED_AT"
+```
+
+Set `STAGING_DATABASE_URL` to the read-only staging connection. The command
+checks one request from queue demand, submission and provider readiness
+through enrollment, acknowledged drain, credential fencing and confirmed
+retirement in the controller records. It checks the current worker has no
+remaining credentials, unused enrollment tokens, reservations or active
+runners. The report includes the matching provider event ID when the
+controller recovered a lost deletion response. The verifier reads PostgreSQL
+only and does not contact Linode or GitHub. Keep the separate provider and
+first-job evidence for the staging run.
+
+Exit `0` means passed, `1` means conflicting or missing evidence for a
+completed request, `2` means invalid input or database access failure,
+and `3` means a transition is pending. Start the exercise with the updated
+controller. Older requests lack the correlation fields. Collect the report
+before retention removes audit records, agent commands, or events. In the
+default `public` schema, grant the required columns:
+
+```sql
+GRANT USAGE ON SCHEMA public TO staging_evidence_reader;
+GRANT SELECT (id,actor,action,target,detail,created_at)
+  ON audit_logs TO staging_evidence_reader;
+GRANT SELECT (key,value) ON scheduler_state TO staging_evidence_reader;
+GRANT SELECT (id,state,generation,credential_expires_at)
+  ON servers TO staging_evidence_reader;
+GRANT SELECT (server_id) ON server_credentials,job_reservations TO staging_evidence_reader;
+GRANT SELECT (server_id,used_at) ON server_enrollment_tokens TO staging_evidence_reader;
+GRANT SELECT (server_id,state) ON runner_instances TO staging_evidence_reader;
+GRANT SELECT (id,server_id,generation,type,state,created_at)
+  ON agent_commands TO staging_evidence_reader;
+GRANT SELECT (command_id,server_id,type,created_at)
+  ON agent_events TO staging_evidence_reader;
+```
