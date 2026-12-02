@@ -346,7 +346,7 @@ export async function reconcileRepositoryRouting(
           "Self-hosted execution is blocked by repository policy.";
       else if (!revision)
         synchronization =
-          "The default branch revision could not be verified. No routing variable was changed.";
+          "Verify the default branch revision before synchronizing this variable.";
       else if (wanted === "true" && compatibility)
         synchronization = compatibility;
       else if (!automatic && !(current?.toLowerCase() === "true" && !ready))
@@ -355,52 +355,50 @@ export async function reconcileRepositoryRouting(
       else if (wanted === "true" && !ready)
         synchronization =
           "Approve and enable the repository, allow pushes on its default branch, and provide a matching approved runner profile.";
+      else if (current?.toLowerCase() === wanted)
+        synchronization = "synchronized";
       else {
-        if (
-          current?.toLowerCase() !== wanted &&
-          (await readRevision()) !== revision
-        )
-          synchronization =
-            "The default branch changed during inspection. Reconcile again.";
-        else if (current?.toLowerCase() !== wanted) {
-          await transaction(db, async (c) => {
-            const unchanged = await c.query(
-              "SELECT 1 FROM repositories WHERE id=$1 AND eligible=$2 AND policy=$3::jsonb AND metadata=$4::jsonb FOR SHARE",
-              [
-                repo.id,
-                repo.eligible,
-                JSON.stringify(repo.policy),
-                JSON.stringify(repo.metadata),
-              ],
+        const wrote = await transaction(db, async (c) => {
+          const unchanged = await c.query(
+            "SELECT 1 FROM repositories WHERE id=$1 AND eligible=$2 AND policy=$3::jsonb AND metadata=$4::jsonb FOR SHARE",
+            [
+              repo.id,
+              repo.eligible,
+              JSON.stringify(repo.policy),
+              JSON.stringify(repo.metadata),
+            ],
+          );
+          if (!unchanged.rowCount)
+            throw new Error("Repository changed during reconciliation");
+          if ((await readRevision()) !== revision) return false;
+          if (current === undefined)
+            await github.api.request(
+              "POST /repos/{owner}/{repo}/actions/variables",
+              { ...parameters, value: wanted },
             );
-            if (!unchanged.rowCount)
-              throw new Error("Repository changed during reconciliation");
-            if (current === undefined)
-              await github.api.request(
-                "POST /repos/{owner}/{repo}/actions/variables",
-                { ...parameters, value: wanted },
-              );
-            else
-              await github.api.request(
-                "PATCH /repos/{owner}/{repo}/actions/variables/{name}",
-                { ...parameters, value: wanted },
-              );
-            await audit(
-              c,
-              "github",
-              "repository.routing.reconciled",
-              String(repo.id),
-              {
-                variable,
-                previous: current ?? null,
-                next: wanted,
-                reason: "Compatible workflow routing reconciled",
-              },
+          else
+            await github.api.request(
+              "PATCH /repos/{owner}/{repo}/actions/variables/{name}",
+              { ...parameters, value: wanted },
             );
-          });
-          current = wanted;
-          synchronization = "synchronized";
-        } else synchronization = "synchronized";
+          await audit(
+            c,
+            "github",
+            "repository.routing.reconciled",
+            String(repo.id),
+            {
+              variable,
+              previous: current ?? null,
+              next: wanted,
+              reason: "Compatible workflow routing reconciled",
+            },
+          );
+          return true;
+        });
+        if (wrote) current = wanted;
+        synchronization = wrote
+          ? "synchronized"
+          : "The default branch changed during inspection. Reconcile again.";
       }
       for (const item of users)
         item.routes.push({

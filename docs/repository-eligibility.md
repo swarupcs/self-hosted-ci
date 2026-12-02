@@ -13,6 +13,22 @@ Open **Repositories → Details → Effective repository policy** to review the 
 
 The control plane writes GitHub Actions variables only for supported guarded workflow patterns. A hard-coded `runs-on: ubuntu-latest` or an unsupported expression requires a reviewed workflow edit. The routing tab provides a migration snippet and a copyable prompt for compatible migrations. The dashboard distinguishes a blocked self-hosted preference from observed GitHub routing. A blocked self-hosted preference leaves the routing variable unchanged. An explicit GitHub-hosted preference can update the variable so subsequent runs follow the alternate runner expression already in the workflow. Review that expression and GitHub billing before changing preferences.
 
+### Workflow compatibility during reconciliation
+
+Reconciliation inspects the workflow and supported same-repository action
+references at the default branch commit. A Docker action nested in a local
+composite, an unsupported job or service container, or incomplete local
+inspection holds a guarded self-hosted flag for review. The Runner routing tab
+shows the reason and the observed GitHub variable value. The controller
+rechecks the branch revision before a write.
+
+An explicit GitHub-hosted preference can disable a supported guarded switch
+even when its self-hosted job has a Docker dependency. Review the workflow
+for manual dispatch paths that select a self-hosted runner independently of
+the variable. Continue reviewing external action implementations, custom
+checkout behavior, reusable workflows, and dynamic references when approving
+a workflow.
+
 ## Public trust and execution boundary
 
 Repository-level GitHub JIT registration identifies a repository and runner labels. GitHub can assign another compatible job to that runner before the platform receives an assignment event. A public workflow restricted to a protected branch can share runner labels with workflows submitted by an untrusted contributor. Pull requests, forks, and alternate events can therefore reach a repository-scoped runner unless GitHub enforces the restriction before assignment.
