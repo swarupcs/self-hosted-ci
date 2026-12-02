@@ -120,3 +120,69 @@ Repeat the smoke with the native standby after switching. Record isolation,
 network recovery, reboot, signed upgrade and rollback evidence separately.
 Use the direct GitHub check for live acceptance. The manual host and
 failure tests remain part of complete deployment acceptance.
+
+## Verify a staged signed upgrade and operator rollback
+
+Use one disposable worker on the staging deployment. Build the matching checkout
+and deploy its API before starting the test so it records the completed
+transitions. Record the UTC start time from the staging database clock before
+requesting the upgrade. Keep the worker assigned to its existing active or
+standby role for the test.
+
+1. Select two reviewed, separately signed native manifests for the same
+   architecture and distinct commits. Keep the independently reviewed Ed25519
+   public key available to verify both signatures.
+2. Use Scheduling to roll out the newer candidate to the one disposable
+   worker. Wait for the rollout to complete and the worker to report local
+   scheduling enabled.
+3. Use **Roll back worker** to select the older signed release for the same
+   worker. Wait for the rollout to complete. Run the verifier before any other
+   rollout, worker re-enrollment, or change to its scheduling role.
+
+Set `STAGING_DATABASE_URL` in the protected environment using the read-only
+staging database connection.
+
+```sh
+pnpm build:engine
+pnpm build:packages
+pnpm --filter @self-hosted-ci/api build
+pnpm verify:staging-rollout --worker "$STAGING_WORKER_ID" --since "$STAGING_STARTED_AT" \\
+  --release-key "$REVIEWED_RELEASE_PUBLIC_KEY" \\
+  --upgrade-manifest "$REVIEWED_UPGRADE_MANIFEST" \\
+  --rollback-manifest "$REVIEWED_ROLLBACK_MANIFEST"
+```
+
+`STAGING_STARTED_AT` uses UTC ISO 8601 format, such as
+`2026-01-01T10:00:00Z`. The optional `--offline-seconds` matches the
+staging API's worker heartbeat threshold and defaults to 45 seconds.
+
+The report compares the signed release IDs, commits, artifact digests and
+sequences against two ordered controller completion records. It confirms
+the same worker generation and scheduling role, the worker acknowledgements
+for staging and resuming both transitions, and a fresh verified heartbeat
+for the committed rollback. The restored release must report the higher
+sequence from the upgrade. The report contains the IDs, digests and
+timestamps needed to correlate evidence. Artifact URLs, signatures,
+command payloads and event bodies stay out of the report.
+
+Exit status `0` means passed, `1` means conflicting evidence, `2` means
+the command could not verify the signatures or open the evidence source,
+and `3` means completion or a healthy resumed heartbeat is pending.
+Preserve the JSON report with separate worker-side enrollment, reboot,
+runtime recovery, and installer recovery evidence.
+
+An existing staging evidence reader can be granted the required columns
+in the default `public` schema without granting access to command
+payloads, event details or worker credentials.
+
+```sql
+GRANT USAGE ON SCHEMA public TO staging_evidence_reader;
+GRANT SELECT (id,actor,action,target,detail,created_at)
+  ON audit_logs TO staging_evidence_reader;
+GRANT SELECT (id,server_id,generation,type,state,created_at)
+  ON agent_commands TO staging_evidence_reader;
+GRANT SELECT (server_id,command_id,type,created_at)
+  ON agent_events TO staging_evidence_reader;
+GRANT SELECT (id,generation,state,capabilities,agent_state,heartbeat_at,credential_expires_at)
+  ON servers TO staging_evidence_reader;
+```

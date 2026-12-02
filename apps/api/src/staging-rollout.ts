@@ -34,6 +34,7 @@ const completion = z.object({
   release: z.uuid(),
   commit: z.string().regex(/^[a-f0-9]{40}$/),
   version: z.string().min(1).max(40),
+  artifactSha256: z.string().regex(/^[a-f0-9]{64}$/),
   sequence: z.number().int().positive(),
   installedSequence: z.number().int().positive(),
   generation: z.number().int().positive(),
@@ -43,6 +44,9 @@ const completion = z.object({
   rollbackFrom: z.uuid().optional(),
 });
 type Completion = z.infer<typeof completion>;
+const { scheduling, installedRelease } =
+  heartbeatSchema.shape.agent.unwrap().shape;
+const agentState = z.object({ scheduling, installedRelease });
 
 type CommandRow = {
   id: string;
@@ -79,6 +83,7 @@ export async function inspectStagingRollout(
     entry.release === release.id &&
     entry.commit === release.build.commit &&
     entry.version === release.version &&
+    entry.artifactSha256 === release.sha256 &&
     entry.sequence === release.sequence &&
     entry.installedSequence === upgrade.sequence;
   return transaction(db, async (client) => {
@@ -210,9 +215,7 @@ export async function inspectStagingRollout(
         "The worker generation or restored scheduling role changed",
       );
     const { capabilities, issues } = workerHealth(current, offlineSeconds);
-    const agent = heartbeatSchema.shape.agent.safeParse(
-      current.agent_state,
-    ).data;
+    const agent = agentState.safeParse(current.agent_state).data;
     const installed = agent?.installedRelease;
     if (
       capabilities?.architecture !== rollback.architecture ||

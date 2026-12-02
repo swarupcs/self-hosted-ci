@@ -491,6 +491,7 @@ export async function advanceWorkerRollout(
             release: release.document.id,
             commit: installed.commit,
             version: installed.version,
+            artifactSha256: release.document.sha256,
             sequence: release.document.sequence,
             installedSequence: installed.sequence,
             generation: current.generation,

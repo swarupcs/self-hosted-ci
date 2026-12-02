@@ -17,6 +17,10 @@ import {
   workerReleaseCatalog,
   workerRolloutStatus,
 } from "../../apps/api/src/worker-rollout.js";
+import {
+  inspectStagingRollout,
+  reviewedStagingReleasePair,
+} from "../../apps/api/src/staging-rollout.js";
 import { releaseDocument } from "../../src/security/releases.js";
 import type { GitHub } from "../../src/github/github.client.js";
 // Explicit opt-in; each run uses an isolated schema and never production credentials.
@@ -805,6 +809,8 @@ describe.skipIf(!url)(
     });
     it("honors the rollout window and concurrency, then authorizes an operator rollback", async () => {
       const worker = randomUUID();
+      const rolloutCredential = randomUUID() + randomUUID();
+      const since = new Date().toISOString();
       const others = [randomUUID(), randomUUID(), randomUUID()];
       const directory = await mkdtemp(join(tmpdir(), "worker-key-"));
       const keyPath = join(directory, "release.pub");
@@ -865,6 +871,43 @@ describe.skipIf(!url)(
             [id, capabilities, report],
           );
         await db.pool.query(
+          "UPDATE servers SET credential_hash=$2 WHERE id=$1",
+          [worker, hash(rolloutCredential)],
+        );
+        const workerReport = async (
+          scheduling: string,
+          installedRelease?: object,
+          commands: string[] = [],
+        ) => {
+          const events = commands.map((commandId) => ({
+            id: randomUUID(),
+            type: "command.completed",
+            commandId,
+            detail: "private fixture diagnostic",
+          }));
+          const response = await request(app)
+            .post("/api/v1/agent/heartbeat")
+            .set("Authorization", "Bearer " + rolloutCredential)
+            .send({
+              version: 1,
+              capabilities,
+              runners: [],
+              events,
+              agent: { ...report, scheduling, installedRelease },
+            });
+          expect(response.status).toBe(200);
+          expect(response.body.acknowledged).toEqual(
+            events.map((event) => event.id),
+          );
+        };
+        const latestResume = async () =>
+          (
+            await db.pool.query(
+              "SELECT id FROM agent_commands WHERE server_id=$1 AND type='RESUME' ORDER BY sequence DESC LIMIT 1",
+              [worker],
+            )
+          ).rows[0].id as string;
+        await db.pool.query(
           "UPDATE system_settings SET value=jsonb_set(value,'{paused}','false') WHERE key='scheduler'",
         );
         // Previous scheduling cases may retain switch history, so end any pending test switch before this scenario.
@@ -914,12 +957,17 @@ describe.skipIf(!url)(
           commit: document.build!.commit,
           sequence: 2,
         };
-        await heartbeat({ ...installed, pending: true });
+        const upgradeCommand = (await workerRolloutStatus(db))!.current!
+          .command!;
+        await workerReport("draining", { ...installed, pending: true }, [
+          upgradeCommand,
+        ]);
         await tick();
         expect((await workerRolloutStatus(db))?.finished).toEqual([]);
         await heartbeat(installed);
         await tick();
         expect((await workerRolloutStatus(db))?.finished).toEqual([worker]);
+        await workerReport("enabled", installed, [await latestResume()]);
         const progress = await workerRolloutStatus(db);
         expect([
           progress?.current?.id,
@@ -942,6 +990,7 @@ describe.skipIf(!url)(
           ...document,
           id: randomUUID(),
           sequence: 1,
+          build: { ...document.build!, commit: "c".repeat(40) },
         });
         const manifest = {
           document: older,
@@ -951,13 +1000,23 @@ describe.skipIf(!url)(
             privateKey,
           ).toString("base64"),
         };
-        const rollbackCredential = randomUUID() + randomUUID();
+        const pair = reviewedStagingReleasePair(document, older)!;
+        const inspect = () =>
+          inspectStagingRollout(
+            db,
+            { worker, since, offlineSeconds: 60 },
+            pair,
+          );
+        expect(await inspect()).toMatchObject({
+          status: "pending",
+          reason: expect.stringContaining("rollback"),
+        });
         await db.pool.query(
           "UPDATE servers SET agent_state=$2,credential_hash=$3 WHERE id=$1",
           [
             worker,
             { ...report, installedRelease: installed },
-            hash(rollbackCredential),
+            hash(rolloutCredential),
           ],
         );
         await db.pool.query(
@@ -987,7 +1046,7 @@ describe.skipIf(!url)(
         const authorize = (action: string) =>
           request(app)
             .get(`/api/v1/agent/upgrades/${commandId}/${older.id}/${action}`)
-            .set("Authorization", "Bearer " + rollbackCredential);
+            .set("Authorization", "Bearer " + rolloutCredential);
         expect((await authorize("authorize")).status).toBe(403);
         expect((await authorize("authorize-rollback")).status).toBe(204);
         await heartbeat({ ...installed, id: randomUUID() });
@@ -1001,14 +1060,68 @@ describe.skipIf(!url)(
         await db.pool.query("DELETE FROM scheduler_state WHERE key=$1", [
           "worker-release-revoked:" + older.id,
         ]);
-        const restored = { ...installed, id: older.id };
-        await heartbeat({ ...restored, pending: true });
+        const restored = {
+          ...installed,
+          id: older.id,
+          commit: older.build!.commit,
+        };
+        await workerReport("draining", { ...restored, pending: true }, [
+          commandId!,
+        ]);
         await tick();
         expect((await workerRolloutStatus(db))?.finished).toEqual([]);
         await heartbeat(restored);
         await tick();
         expect((await workerRolloutStatus(db))?.status).toBe("completed");
         expect((await workerRolloutStatus(db))?.approvalSequence).toBe(2);
+        expect(await inspect()).toMatchObject({
+          status: "pending",
+          reason: expect.stringContaining("acknowledgements"),
+        });
+        const resume = await latestResume();
+        await workerReport("enabled", restored, [resume]);
+        const evidence = await inspect();
+        expect(evidence).toMatchObject({
+          status: "passed",
+          worker,
+          sequenceFloor: 2,
+          upgrade: { release: document.id, command: upgradeCommand },
+          rollback: {
+            release: older.id,
+            command: commandId,
+            resumeCommand: resume,
+            rollbackFrom: document.id,
+          },
+        });
+        expect(JSON.stringify(evidence)).not.toMatch(
+          /private fixture diagnostic|artifactUrl|signature/,
+        );
+        await workerReport("enabled", { ...restored, sequence: 1 });
+        expect(await inspect()).toMatchObject({
+          status: "failed",
+          reason: expect.stringContaining("sequence floor"),
+        });
+        await workerReport("enabled", restored);
+        await db.pool.query(
+          "UPDATE agent_commands SET generation=generation+1 WHERE id=$1",
+          [resume],
+        );
+        expect(await inspect()).toMatchObject({
+          status: "failed",
+          reason: expect.stringContaining("generation"),
+        });
+        await db.pool.query(
+          "UPDATE agent_commands SET generation=generation-1 WHERE id=$1",
+          [resume],
+        );
+        await db.pool.query(
+          "UPDATE servers SET heartbeat_at=now()-interval '2 minutes' WHERE id=$1",
+          [worker],
+        );
+        expect(await inspect()).toMatchObject({
+          status: "pending",
+          reason: expect.stringContaining("fresh healthy heartbeat"),
+        });
       } finally {
         await rm(directory, { recursive: true, force: true });
       }
