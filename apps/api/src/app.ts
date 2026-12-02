@@ -406,7 +406,7 @@ export function createApp(
       } = await c.query<{ id: string; generation: number }>(
         `SELECT s.id,s.generation FROM servers s
          JOIN server_enrollment_tokens t ON t.server_id=s.id
-         WHERE t.token_hash=$1 AND t.used_at IS NULL AND t.expires_at>now()
+         WHERE t.token_hash=$1 AND t.used_at IS NULL AND t.expires_at>clock_timestamp()
          AND s.credential_hash IS NULL AND s.state NOT IN ('revoked','decommissioned')
          FOR UPDATE OF s`,
         [tokenHash],
@@ -422,7 +422,7 @@ export function createApp(
             eq(tokens.tokenHash, tokenHash),
             eq(tokens.serverId, pending.id),
             isNull(tokens.usedAt),
-            gt(tokens.expiresAt, sql`now()`),
+            gt(tokens.expiresAt, sql`clock_timestamp()`),
             sql`NOT EXISTS (
               SELECT 1 FROM scheduler_state WHERE key=${cloudWorkerKey} || ${tokens.serverId}::text
               AND value->>'state' IN ('requested','submitted','booting')

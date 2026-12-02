@@ -16,6 +16,44 @@ Use disposable infrastructure and a disposable private repository first. Preserv
 
 Unsupported: Docker actions, job/service containers, privileged/nested Docker, host networking, arbitrary host mounts, Windows/macOS jobs, QEMU execution, workflows requiring sudo, shared writable caches, live migration. Some referenced actions may themselves require Docker; inspect them before onboarding. Shared-host rootless containers do not provide the isolation boundary of a dedicated VM.
 
+## Verify staging enrollment
+
+Run the built controller revision and enroll one disposable worker through
+the normal installer. Record the worker ID, native architecture, and UTC
+start time from the staging database before enrolling. Run this check
+while the worker is still on standby, before assigning jobs.
+
+```sh
+pnpm verify:staging-enrollment --worker "$STAGING_WORKER_ID" \
+  --since "$STAGING_STARTED_AT" --architecture amd64
+```
+
+Set `STAGING_DATABASE_URL` to the read-only staging connection. Use
+`arm64` when appropriate and set `--offline-seconds` to match any custom
+controller heartbeat threshold. The verifier checks one successful
+enrollment on the current fencing generation, retirement of outstanding
+tokens, and a fresh idle heartbeat with a verified Linux runtime and
+at least one verified image. It reports timestamps, architecture and a
+count of verified images. Collect the report before token or audit
+retention removes the records. Exercise replay rejection separately on
+the disposable staging endpoint. The command reads evidence without
+sending another token or opening a worker connection.
+
+Exit `0` means passed, `1` means conflicting evidence, `2` means invalid
+input or unavailable data, and `3` means enrollment or a healthy heartbeat
+is pending. In the default `public` schema, the evidence reader needs
+only these column grants for this command.
+
+```sql
+GRANT USAGE ON SCHEMA public TO staging_evidence_reader;
+GRANT SELECT (id,actor,action,target,detail,created_at)
+  ON audit_logs TO staging_evidence_reader;
+GRANT SELECT (id,generation,state,capabilities,agent_state,heartbeat_at,credential_expires_at)
+  ON servers TO staging_evidence_reader;
+GRANT SELECT (server_id,used_at,expires_at)
+  ON server_enrollment_tokens TO staging_evidence_reader;
+```
+
 ## Verify the first staging job
 
 The smoke workflow and verifier produce repeatable evidence for step 4. Use

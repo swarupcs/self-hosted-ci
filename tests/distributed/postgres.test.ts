@@ -22,6 +22,7 @@ import {
   reviewedStagingReleasePair,
 } from "../../apps/api/src/staging-rollout.js";
 import { releaseDocument } from "../../src/security/releases.js";
+import { inspectStagingEnrollment } from "../../apps/api/src/staging-enrollment.js";
 import { inspectNetworkRecovery } from "../../apps/api/src/network-recovery-evidence.js";
 import type { GitHub } from "../../src/github/github.client.js";
 // Explicit opt-in; each run uses an isolated schema and never production credentials.
@@ -1243,6 +1244,125 @@ describe.skipIf(!url)(
       expect(await inspect()).toMatchObject({
         status: "failed",
         reason: expect.stringContaining("generation changed"),
+      });
+    });
+    it("serializes token renewal and accepts a single healthy staging enrollment", async () => {
+      const since = new Date(Date.now() - 1000).toISOString();
+      const adminPost = (path: string) =>
+        request(app)
+          .post("/api/v1/" + path)
+          .set("Cookie", cookie)
+          .set("Origin", env.WEB_ORIGINS)
+          .set("X-CSRF-Token", csrf);
+      const created = await adminPost("servers").send({
+        name: "Disposable enrollment worker",
+        mode: "dedicated",
+      });
+      expect(created.status).toBe(201);
+      const worker = created.body.id;
+      const enroll = (secret: string) =>
+        request(app).post("/api/v1/agent/enroll").send({ token: secret });
+      const inspect = (architecture: "amd64" | "arm64" = "amd64") =>
+        inspectStagingEnrollment(db, {
+          worker,
+          since,
+          architecture,
+          offlineSeconds: 45,
+        });
+      expect(await inspect()).toMatchObject({
+        status: "pending",
+        reason: expect.stringContaining("successful worker enrollment"),
+      });
+
+      const leftover = randomUUID() + randomUUID();
+      const saveLeftover = () =>
+        db.pool.query(
+          "INSERT INTO server_enrollment_tokens(token_hash,server_id,expires_at) VALUES($1,$2,now()+interval '10 minutes')",
+          [hash(leftover), worker],
+        );
+      await saveLeftover();
+      const [initial, renewed] = await Promise.all([
+        enroll(created.body.enrollmentToken),
+        adminPost("servers/" + worker + "/enrollment").send({}),
+      ]);
+      let accepted = initial;
+      let used = created.body.enrollmentToken;
+      if (renewed.status === 200) {
+        expect(initial.status).toBe(401);
+        used = renewed.body.enrollmentToken;
+        await saveLeftover();
+        accepted = await enroll(used);
+      } else {
+        expect(renewed.status).toBe(409);
+      }
+      expect((await enroll(leftover)).status).toBe(401);
+      const unused = await db.pool.query(
+        "SELECT 1 FROM server_enrollment_tokens WHERE token_hash=$1 AND used_at IS NULL",
+        [hash(leftover)],
+      );
+      expect(unused.rowCount).toBe(0);
+      expect(accepted.status).toBe(200);
+      expect((await enroll(used)).status).toBe(401);
+      expect(await inspect()).toMatchObject({
+        status: "pending",
+        reason: expect.stringContaining("fresh idle Linux heartbeat"),
+      });
+      const caps = {
+        architecture: "amd64",
+        cpu: 6,
+        memoryMb: 16384,
+        availableMemoryMb: 14000,
+        diskGb: 100,
+        cpuPercent: 1,
+        memoryPercent: 15,
+        pressure: false,
+        linux: true,
+        cgroupV2: true,
+        verified: true,
+        images: [
+          {
+            image: "ghcr.io/example/runner@sha256:" + "a".repeat(64),
+            verified: true,
+          },
+        ],
+      };
+      const heartbeat = await request(app)
+        .post("/api/v1/agent/heartbeat")
+        .set("Authorization", "Bearer " + accepted.body.credential)
+        .send({
+          version: 1,
+          capabilities: caps,
+          runners: [],
+          events: [],
+          agent: { scheduling: "enabled" },
+        });
+      expect(heartbeat.status).toBe(200);
+      const evidence = await inspect();
+      expect(evidence).toMatchObject({
+        status: "passed",
+        worker,
+        generation: accepted.body.generation,
+        verifiedImages: 1,
+      });
+      expect(JSON.stringify(evidence)).not.toContain(accepted.body.credential);
+      expect(JSON.stringify(evidence)).not.toContain(used);
+      expect(await inspect("arm64")).toMatchObject({
+        status: "failed",
+        reason: expect.stringContaining("different architecture"),
+      });
+
+      await db.pool.query(
+        "UPDATE servers SET heartbeat_at=now()-interval '2 minutes' WHERE id=$1",
+        [worker],
+      );
+      expect(await inspect()).toMatchObject({ status: "pending" });
+      await db.pool.query(
+        "UPDATE servers SET generation=generation+1 WHERE id=$1",
+        [worker],
+      );
+      expect(await inspect()).toMatchObject({
+        status: "failed",
+        reason: expect.stringContaining("generation"),
       });
     });
     it("retains an overlap window when rotating credentials and revokes access immediately", async () => {
