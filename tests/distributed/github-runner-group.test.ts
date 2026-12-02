@@ -7,6 +7,7 @@ import {
   runnerHasDeregistered,
 } from "../../apps/api/src/github-public-assignment.js";
 import {
+  expectedRunnerGroup,
   matchesRunnerGroup,
   verifyRunnerGroup,
 } from "../../apps/api/src/github-runner-group.js";
@@ -165,13 +166,71 @@ const job = {
   ],
 };
 
+const alternate = {
+  workflow: ".github/workflows/alternate.yml",
+  runId: 9010,
+  attempt: 1,
+  runnerId: 8009,
+  seconds: 15,
+};
+const alternatePath = repositoryPath + "/actions/runs/" + alternate.runId;
+const alternateAttempt = alternatePath + "/attempts/1";
+const alternateJobs = alternateAttempt + "/jobs?per_page=2";
+const groupRunners = groupPath + "/runners?per_page=2";
+const alternateTemplate = readFileSync(
+  new URL(
+    "../../config/self-hosted-ci-public-alternate.example.yml",
+    import.meta.url,
+  ),
+);
+const alternateSha = createHash("sha1")
+  .update("blob " + alternateTemplate.length + "\0")
+  .update(alternateTemplate)
+  .digest("hex");
+const queuedRun = {
+  ...run,
+  id: alternate.runId,
+  run_attempt: alternate.attempt,
+  path: alternate.workflow,
+  status: "queued",
+  conclusion: null,
+};
+const queuedJob = {
+  ...job,
+  id: 141,
+  run_id: alternate.runId,
+  run_attempt: alternate.attempt,
+  name: "alternate",
+  status: "queued",
+  conclusion: null,
+  runner_id: null,
+  runner_group_id: null,
+  runner_name: "",
+  steps: [],
+};
+const idleRunner = {
+  id: alternate.runnerId,
+  os: "linux",
+  status: "online",
+  busy: false,
+  labels: [{ name: "self-hosted" }, { name: "Linux" }, { name: "X64" }],
+};
 function github(
   change?: (path: string, response: unknown, count: number) => unknown,
   assignment?: typeof assigned,
+  observe?: typeof alternate,
 ) {
   const reads = new Map<string, number>();
+  const sleeps: number[] = [];
   const responses = new Map<string, unknown>([
-    [groupPath, assignment ? { ...group, name: stagingGroup } : group],
+    [
+      groupPath,
+      assignment || observe ? { ...group, name: stagingGroup } : group,
+    ],
+    [alternatePath, queuedRun],
+    [alternateAttempt, queuedRun],
+    [alternateJobs, { total_count: 1, jobs: [queuedJob] }],
+    [groupRunners, { total_count: 1, runners: [idleRunner] }],
     [membersPath, members],
     [runPath, run],
     [attemptPath, run],
@@ -214,6 +273,13 @@ function github(
             mode: "100644",
             sha: smokeBlobId,
           },
+          {
+            path: "alternate.yml",
+            type: "blob",
+            mode: "100644",
+            size: 100,
+            sha: alternateSha,
+          },
         ],
       },
     ],
@@ -237,8 +303,16 @@ function github(
   };
   return {
     verify: () =>
-      verifyRunnerGroup({ ...expected, assignment }, token, transport),
+      verifyRunnerGroup(
+        { ...expected, assignment, alternate: observe },
+        token,
+        transport,
+        async (ms) => {
+          sleeps.push(ms);
+        },
+      ),
     reads,
+    sleeps,
   };
 }
 
@@ -444,4 +518,141 @@ it("requires all assignment identifiers to be positive safe integers", () => {
     { ...assigned, runnerId: Number.MAX_SAFE_INTEGER + 1 },
   ])
     expect(publicAssignment.safeParse(input).success).toBe(false);
+});
+
+it("pins the manually dispatched alternate with the same group and scheduling labels", () => {
+  const allowed = parse(smokeTemplate.toString("utf8"));
+  const candidate = parse(alternateTemplate.toString("utf8"));
+  expect(Object.keys(candidate.on)).toEqual(["workflow_dispatch"]);
+  expect(candidate.permissions).toEqual({});
+  expect(Object.keys(candidate.jobs)).toEqual(["alternate"]);
+  expect(candidate.jobs.alternate["runs-on"]).toEqual(
+    allowed.jobs.staging["runs-on"],
+  );
+  expect(candidate.jobs.alternate.if).toBe(allowed.jobs.staging.if);
+  expect(candidate.jobs.alternate.steps).toHaveLength(1);
+  expect(candidate.jobs.alternate.steps[0]).toMatchObject({
+    run: expect.stringContaining("exit 1"),
+  });
+});
+
+it("records a stable queued attempt while the dedicated runner remains online and idle", async () => {
+  const fixture = github(undefined, undefined, { ...alternate, seconds: 17 });
+  const report = await fixture.verify();
+  expect(report).toMatchObject({
+    status: "verified",
+    alternateObservation: { jobId: 141, group: stagingGroup, samples: 5 },
+  });
+  expect(fixture.sleeps).toEqual([5000, 5000, 5000, 2000]);
+  expect(fixture.reads.get(groupRunners)).toBe(10);
+  expect(fixture.reads.get(alternateAttempt)).toBe(5);
+  expect(fixture.reads.get(alternatePath)).toBe(2);
+  expect(fixture.reads.get(groupPath)).toBe(2);
+});
+
+it("rejects assignment, unavailable capacity, different jobs and policy drift", async () => {
+  const mismatches: [string, unknown, number][] = [
+    [
+      alternateJobs,
+      {
+        total_count: 1,
+        jobs: [{ ...queuedJob, runner_id: alternate.runnerId }],
+      },
+      2,
+    ],
+    [alternateJobs, { total_count: 1, jobs: [{ ...queuedJob, id: 142 }] }, 2],
+    [
+      alternateJobs,
+      { total_count: 1, jobs: [{ ...queuedJob, status: "waiting" }] },
+      1,
+    ],
+    [
+      alternateJobs,
+      {
+        total_count: 1,
+        jobs: [{ ...queuedJob, labels: ["self-hosted", "windows"] }],
+      },
+      1,
+    ],
+    [alternateAttempt, { ...queuedRun, run_attempt: 2 }, 2],
+    [
+      alternatePath,
+      { ...queuedRun, status: "completed", conclusion: "cancelled" },
+      2,
+    ],
+    [
+      groupRunners,
+      { total_count: 1, runners: [{ ...idleRunner, busy: true }] },
+      2,
+    ],
+    [
+      groupRunners,
+      { total_count: 1, runners: [{ ...idleRunner, status: "offline" }] },
+      3,
+    ],
+    [
+      groupRunners,
+      { total_count: 1, runners: [{ ...idleRunner, id: 8002 }] },
+      1,
+    ],
+    [groupRunners, { total_count: 2, runners: [idleRunner] }, 1],
+    [
+      groupPath,
+      {
+        ...group,
+        name: stagingGroup,
+        selected_workflows: [reference, "example/project/alternate.yml"],
+      },
+      2,
+    ],
+    [
+      contentsPath,
+      {
+        truncated: false,
+        tree: [
+          {
+            path: "ci.yml",
+            type: "blob",
+            mode: "100644",
+            size: 100,
+            sha: smokeBlobId,
+          },
+        ],
+      },
+      1,
+    ],
+  ];
+  for (const [path, value, after] of mismatches)
+    expect(
+      (
+        await github(
+          (p, r, n) => (p === path && n >= after ? value : r),
+          undefined,
+          alternate,
+        ).verify()
+      ).status,
+    ).toBe("failed");
+
+  const unavailable = await github(
+    (path, response) =>
+      path === groupRunners
+        ? new Response("private failure", { status: 403 })
+        : response,
+    undefined,
+    alternate,
+  ).verify();
+  expect(unavailable.status).toBe("unavailable");
+  expect(JSON.stringify(unavailable)).not.toMatch(
+    /private failure|fixture-read-token/,
+  );
+});
+
+it("requires mutually exclusive verified assignment and alternate inputs with a bounded window", () => {
+  for (const input of [
+    { ...expected, alternate: { ...alternate, workflow: expected.workflow } },
+    { ...expected, alternate: { ...alternate, seconds: 14 } },
+    { ...expected, alternate: { ...alternate, seconds: 121 } },
+    { ...expected, alternate, assignment: assigned },
+  ])
+    expect(expectedRunnerGroup.safeParse(input).success).toBe(false);
 });

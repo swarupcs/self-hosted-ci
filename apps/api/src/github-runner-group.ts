@@ -356,22 +356,20 @@ export async function verifyRunnerGroup(
       return report();
   }
 
-  const observe = () =>
-    check(
+  if (alternate) {
+    alternateObservation = await check(
       "alternate-unassigned",
       () =>
         observeAlternateAssignment(
           get,
           { group: groupPath, runs: runsPath },
           expected,
-          alternate!,
+          alternate,
           actual.default_branch,
           pause,
         ),
       "The alternate run must remain queued and unassigned while its only matching runner is online and idle.",
     );
-  if (alternate) {
-    alternateObservation = await observe();
     if (!alternateObservation) return report();
   }
 

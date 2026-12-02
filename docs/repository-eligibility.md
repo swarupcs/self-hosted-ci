@@ -112,9 +112,41 @@ against the complete organization runner inventory (up to 10,000 entries)
 and detects a superseding attempt or policy change during verification.
 
 Keep the report with the staging run URL. It records GitHub assignment and
-the restrictions exercised inside that job. Host teardown, network isolation
-and GitHub refusing an alternate workflow require separate staging evidence.
-See [distributed acceptance](distributed-acceptance.md).
+the restrictions exercised inside that job. Collect host teardown and
+network isolation evidence separately. See [distributed acceptance](distributed-acceptance.md).
+
+### Observe an alternate workflow staying unassigned
+
+Copy `config/self-hosted-ci-public-alternate.example.yml` without edits to
+`.github/workflows/public-boundary-alternate.yml` on the same reviewed
+commit as the approved smoke workflow. Keep only the approved workflow
+SHA in the dedicated group restriction. Register one disposable, isolated
+runner in the group with the `self-hosted` and `linux` labels and record its
+numeric ID. Dispatch only the alternate workflow from the protected
+default branch, then observe its queued attempt while the runner is idle.
+
+```sh
+pnpm verify:runner-group --organization "$STAGING_ORG" \
+  --repository "$STAGING_REPOSITORY" --repository-id "$STAGING_REPOSITORY_ID" \
+  --group-id "$STAGING_RUNNER_GROUP_ID" \
+  --workflow .github/workflows/public-boundary-smoke.yml --commit "$STAGING_COMMIT_SHA" \
+  --alternate-workflow .github/workflows/public-boundary-alternate.yml \
+  --alternate-run-id "$ALTERNATE_RUN_ID" --alternate-attempt "$ALTERNATE_RUN_ATTEMPT" \
+  --runner-id "$STAGING_RUNNER_ID" --observe-seconds 30
+```
+
+The command verifies both immutable workflow blobs and samples the job
+about every five seconds over a window of 15 to 120 seconds. Each sample
+requires the same queued job with no assigned runner, and the expected
+runner online and idle in the dedicated group before and after that sample.
+The report records the window, sample count and job ID. It captures
+observations for this run and runner. It does not receive a denial reason
+from GitHub.
+
+After recording the result, cancel the alternate run in GitHub and run
+the approved smoke with the same disposable registration. Keep the two
+reports and both run URLs together for review. A run assigned to any runner,
+policy drift, or lost runner availability fails the observation.
 
 ## Deploy to Dokploy and Vercel
 
