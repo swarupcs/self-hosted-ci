@@ -20,6 +20,7 @@ import {
 
 import { explainWait, JobWaiting } from "../job-waiting";
 import { CiObservations } from "./ci-observations";
+import { RegressionReport, ReleaseVerification } from "./github-insights";
 import { JobIntelligence } from "./failures";
 import { BuildProvenance } from "./provenance";
 import { RepositoryRouting } from "./repositories";
@@ -327,6 +328,8 @@ export function RunDetail({ id }: { id: string }) {
               <Empty key="j" title="No jobs synchronized" />
             ),
           ],
+          ["Regression report", <RegressionReport id={id} />],
+          ["Release verification", <ReleaseVerification id={id} />],
           [
             "Attempts",
             <ul className="list" key="a">
@@ -487,6 +490,7 @@ export function JobDetail({ id }: { id: string }) {
         {j.status === "queued" &&
           (hasNextStep ? <MoreActions>{retry}</MoreActions> : retry)}
         <Link href={`/runs/${j.run_id}`}>Workflow run</Link>
+        <Link href={`/incidents/${id}`}>Incident timeline</Link>
       </div>
       <OperationStates target={String(j.run_id)} />
       {j.status === "queued" && waitingReason && (

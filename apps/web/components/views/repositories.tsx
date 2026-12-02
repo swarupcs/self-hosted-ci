@@ -18,6 +18,7 @@ import {
   type Options,
 } from "../ui";
 import { explainWait } from "../job-waiting";
+import { WorkflowPreflight } from "./github-insights";
 import { EffectiveRepositoryPolicy } from "./repository-policy";
 import { AuditFor } from "./servers";
 
@@ -401,7 +402,13 @@ export function RepositoryDetail({ id }: { id: string }) {
               </Disclosure>
             </>,
           ],
-          ["Runner routing", <RepositoryRouting id={id} />],
+          [
+            "Runner routing",
+            <>
+              <WorkflowPreflight id={id} />
+              <RepositoryRouting id={id} />
+            </>,
+          ],
           [
             "Settings",
             <>

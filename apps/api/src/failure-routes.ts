@@ -251,7 +251,10 @@ function githubLogHost(url: URL) {
   );
 }
 
-async function githubLog(sync: GitHubSync, row: Context) {
+export async function githubLog(
+  sync: GitHubSync,
+  row: Pick<Context, "id" | "repo_name" | "eligible" | "status">,
+) {
   if (!row.eligible)
     throw new HttpError(403, "Repository is no longer eligible");
   if (row.status !== "completed")
