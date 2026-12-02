@@ -38,6 +38,21 @@ relative references inside a public composite still need manual review.
 The check reads manifest metadata only. Automatic variable reconciliation
 continues to inspect same-repository dependencies.
 
+### Container requirements in queued runs
+
+Before provisioning a runner, the scheduler can inspect the workflow file at
+the commit GitHub reports for the queued run using repository-scoped read
+access. When the queued job name matches a unique static job with a literal
+job or service container or an unconditional `docker://` step, Scheduling
+shows why the job needs a GitHub-hosted route. The scheduler skips the capacity
+reservation and just-in-time runner registration for that job.
+
+The scheduler caches checks by repository, commit, and workflow path. It
+limits how often it reads uncached workflows and how long it waits. Unavailable
+definitions, ambiguous labels, matrices, reusable workflows, and conditional
+Docker steps continue through the existing scheduling checks. This inspection
+does not change GitHub's assignment of jobs to a registered runner.
+
 ## Public trust and execution boundary
 
 Repository-level GitHub JIT registration identifies a repository and runner labels. GitHub can assign another compatible job to that runner before the platform receives an assignment event. A public workflow restricted to a protected branch can share runner labels with workflows submitted by an untrusted contributor. Pull requests, forks, and alternate events can therefore reach a repository-scoped runner unless GitHub enforces the restriction before assignment.
