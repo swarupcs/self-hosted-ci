@@ -7,6 +7,8 @@ import {
 const usage = `Usage: pnpm verify:runner-group --organization ORG --repository REPO
   --repository-id ID --group-id ID --workflow .github/workflows/WORKFLOW.yml
   --commit SHA [--run-id ID --attempt N --runner-id ID]
+  Or use --alternate-workflow PATH --alternate-run-id ID --alternate-attempt N
+  --runner-id ID [--observe-seconds 30] to observe an alternate staging workflow.
 
 Set CI_RUNNER_GROUP_GITHUB_TOKEN in the protected environment.
 Output is JSON. Exit 0 means verified, 1 means settings did not match, and
@@ -28,6 +30,10 @@ async function main() {
       "run-id": { type: "string" },
       attempt: { type: "string" },
       "runner-id": { type: "string" },
+      "alternate-workflow": { type: "string" },
+      "alternate-run-id": { type: "string" },
+      "alternate-attempt": { type: "string" },
+      "observe-seconds": { type: "string" },
       help: { type: "boolean" },
     },
   });
@@ -35,6 +41,12 @@ async function main() {
     console.log(usage);
     return 0;
   }
+  const alternate = [
+    values["alternate-workflow"],
+    values["alternate-run-id"],
+    values["alternate-attempt"],
+    values["observe-seconds"],
+  ].some((value) => value !== undefined);
   const input = expectedRunnerGroup.safeParse({
     organization: values.organization,
     repository: values.repository,
@@ -42,13 +54,29 @@ async function main() {
     groupId: githubId(values["group-id"]),
     workflow: values.workflow,
     commit: values.commit,
-    assignment: [values["run-id"], values.attempt, values["runner-id"]].some(
-      (v) => v !== undefined,
-    )
+    assignment: [
+      values["run-id"],
+      values.attempt,
+      alternate ? undefined : values["runner-id"],
+    ].some((v) => v !== undefined)
       ? {
           runId: githubId(values["run-id"]),
           attempt: githubId(values.attempt),
           runnerId: githubId(values["runner-id"]),
+        }
+      : undefined,
+    alternate: alternate
+      ? {
+          workflow: values["alternate-workflow"],
+          runId: githubId(values["alternate-run-id"]),
+          attempt: githubId(values["alternate-attempt"]),
+          runnerId: githubId(values["runner-id"]),
+          seconds:
+            values["observe-seconds"] === undefined
+              ? undefined
+              : /^[1-9][0-9]{0,2}$/.test(values["observe-seconds"])
+                ? Number(values["observe-seconds"])
+                : NaN,
         }
       : undefined,
   });

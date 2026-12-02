@@ -14,10 +14,12 @@ type GitHubRead = (path: string) => Promise<unknown>;
 export const publicStagingGroup = "ci-public-boundary-staging";
 const smokeStep = "Verify disposable runner identity and restrictions";
 
-export async function publicSmokeBlob() {
+export async function publicSmokeBlob(alternate = false) {
   const template = await readFile(
     new URL(
-      "../../../config/self-hosted-ci-public-boundary.example.yml",
+      alternate
+        ? "../../../config/self-hosted-ci-public-alternate.example.yml"
+        : "../../../config/self-hosted-ci-public-boundary.example.yml",
       import.meta.url,
     ),
   );
@@ -32,7 +34,7 @@ const completed = z.object({
   status: z.literal("completed"),
   conclusion: z.literal("success"),
 });
-const run = completed.extend({
+export const publicRunIdentity = z.object({
   id,
   run_attempt: id,
   event: z.literal("workflow_dispatch"),
@@ -43,6 +45,7 @@ const run = completed.extend({
   head_repository: z.object({ id, private: z.literal(false) }),
   pull_requests: z.tuple([]),
 });
+const run = publicRunIdentity.extend(completed.shape);
 const jobs = z.object({
   total_count: z.literal(1),
   jobs: z.tuple([
@@ -70,21 +73,34 @@ const jobs = z.object({
   ]),
 });
 
+export function matchesPublicRunIdentity(
+  data: z.infer<typeof publicRunIdentity> | undefined,
+  expected: { repositoryId: number; commit: string; workflow: string },
+  selection: { runId: number; attempt: number },
+  branch: string,
+) {
+  return (
+    data?.id === selection.runId &&
+    data.run_attempt === selection.attempt &&
+    data.path === expected.workflow &&
+    data.head_sha === expected.commit &&
+    data.head_branch === branch &&
+    data.repository.id === expected.repositoryId &&
+    data.head_repository.id === expected.repositoryId
+  );
+}
+
 export function matchesPublicRun(
   value: unknown,
   expected: { repositoryId: number; commit: string; workflow: string },
   assignment: Assignment,
   branch: string,
 ) {
-  const data = run.safeParse(value).data;
-  return (
-    data?.id === assignment.runId &&
-    data.run_attempt === assignment.attempt &&
-    data.path === expected.workflow &&
-    data.head_sha === expected.commit &&
-    data.head_branch === branch &&
-    data.repository.id === expected.repositoryId &&
-    data.head_repository.id === expected.repositoryId
+  return matchesPublicRunIdentity(
+    run.safeParse(value).data,
+    expected,
+    assignment,
+    branch,
   );
 }
 

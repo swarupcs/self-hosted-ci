@@ -1,3 +1,4 @@
+import { setTimeout as sleep } from "node:timers/promises";
 import { z } from "zod";
 
 import {
@@ -8,6 +9,11 @@ import {
   publicStagingGroup,
   runnerHasDeregistered,
 } from "./github-public-assignment.js";
+
+import {
+  alternateRunMatches,
+  observeAlternateAssignment,
+} from "./github-public-alternate.js";
 
 const id = z.number().int().positive();
 const slug = z
@@ -20,15 +26,30 @@ const workflow = z
   .max(255)
   .regex(/^\.github\/workflows\/[a-zA-Z0-9_-][a-zA-Z0-9_.-]*\.ya?ml$/);
 
-export const expectedRunnerGroup = z.strictObject({
-  organization: slug,
-  repository: slug,
-  repositoryId: id,
-  groupId: id,
-  workflow,
-  commit,
-  assignment: publicAssignment.optional(),
-});
+export const expectedRunnerGroup = z
+  .strictObject({
+    organization: slug,
+    repository: slug,
+    repositoryId: id,
+    groupId: id,
+    workflow,
+    commit,
+    assignment: publicAssignment.optional(),
+    alternate: z
+      .strictObject({
+        workflow,
+        runId: id,
+        attempt: id,
+        runnerId: id,
+        seconds: z.number().int().min(15).max(120).default(30),
+      })
+      .optional(),
+  })
+  .refine(
+    ({ workflow, alternate, assignment }) =>
+      !alternate || (!assignment && workflow !== alternate.workflow),
+  );
+
 export type ExpectedRunnerGroup = z.infer<typeof expectedRunnerGroup>;
 
 const runnerGroup = z.object({
@@ -109,7 +130,8 @@ type Readout = {
     | "workflow"
     | "attempt"
     | "assignment"
-    | "deregistration";
+    | "deregistration"
+    | "alternate-unassigned";
   reason?: string;
 };
 
@@ -118,10 +140,14 @@ export async function verifyRunnerGroup(
   expected: ExpectedRunnerGroup,
   token: string,
   transport = fetch,
+  pause: (milliseconds: number) => Promise<void> = sleep,
 ) {
   expected = expectedRunnerGroup.parse(expected);
   const readouts: Readout[] = [];
-  const assignment = expected.assignment;
+  const { assignment, alternate } = expected;
+  let alternateObservation: Awaited<
+    ReturnType<typeof observeAlternateAssignment>
+  >;
   let assignedJobId: number | undefined;
   const organization = encodeURIComponent(expected.organization);
   const repo = encodeURIComponent(expected.repository);
@@ -177,7 +203,7 @@ export async function verifyRunnerGroup(
       "group",
       async () => {
         const matched = matchesRunnerGroup(expected, await get(groupPath));
-        return assignment && matched?.name !== publicStagingGroup
+        return (assignment || alternate) && matched?.name !== publicStagingGroup
           ? undefined
           : matched;
       },
@@ -228,6 +254,7 @@ export async function verifyRunnerGroup(
       status,
       ...expected,
       ...(assignedJobId ? { assignedJobId } : {}),
+      ...(alternateObservation ? { alternateObservation } : {}),
       checks: readouts,
       checkedAt: new Date().toISOString(),
     };
@@ -254,13 +281,31 @@ export async function verifyRunnerGroup(
         await entry(github.sha, "workflows"),
       ).data;
       if (!workflows) return;
-      const file = await entry(workflows.sha, expected.workflow.split("/")[2]!);
-      if (!regularFile.safeParse(file).success) return;
-      if (assignment && file?.sha !== (await publicSmokeBlob())) return;
+      const entries = gitTree.safeParse(
+        await get(repoPath + "/git/trees/" + workflows.sha),
+      ).data?.tree;
+      const workflowFile = (path: string) => {
+        const matches = entries?.filter(
+          ({ path: name }) => name === path.split("/")[2],
+        );
+        return matches?.length === 1 &&
+          regularFile.safeParse(matches[0]).success
+          ? matches[0]
+          : undefined;
+      };
+      const file = workflowFile(expected.workflow);
+      if (!file) return;
+      if ((assignment || alternate) && file.sha !== (await publicSmokeBlob()))
+        return;
+      if (
+        alternate &&
+        workflowFile(alternate.workflow)?.sha !== (await publicSmokeBlob(true))
+      )
+        return;
       return true;
     },
-    assignment
-      ? "Copy the shipped public staging smoke workflow byte-for-byte into the reviewed revision."
+    assignment || alternate
+      ? "Copy the supplied staging workflow files byte-for-byte into the reviewed revision."
       : "Confirm the workflow is a regular file in the reviewed commit.",
   );
   if (!pinnedFile) return report();
@@ -311,6 +356,25 @@ export async function verifyRunnerGroup(
       return report();
   }
 
+  const observe = () =>
+    check(
+      "alternate-unassigned",
+      () =>
+        observeAlternateAssignment(
+          get,
+          { group: groupPath, runs: runsPath },
+          expected,
+          alternate!,
+          actual.default_branch,
+          pause,
+        ),
+      "The alternate run must remain queued and unassigned while its only matching runner is online and idle.",
+    );
+  if (alternate) {
+    alternateObservation = await observe();
+    if (!alternateObservation) return report();
+  }
+
   // Re-read mutable policy and the latest attempt before issuing the report.
   if (!(await group()) || !(await members())) return report();
   const current = await repository();
@@ -321,8 +385,20 @@ export async function verifyRunnerGroup(
       status: "failed",
       reason: "The default branch changed during verification.",
     });
-  } else if ((await revision(current.default_branch)) && assignment) {
-    await attempt(runsPath + assignment.runId, assignment);
+  } else if (await revision(current.default_branch)) {
+    if (assignment) await attempt(runsPath + assignment.runId, assignment);
+    if (alternate)
+      await check(
+        "attempt",
+        async () =>
+          alternateRunMatches(
+            await get(runsPath + alternate.runId),
+            expected,
+            alternate,
+            current.default_branch,
+          ) || undefined,
+        "The same alternate run attempt must remain queued after observing the idle runner.",
+      );
   }
   return report();
 }
