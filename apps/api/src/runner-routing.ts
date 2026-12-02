@@ -13,6 +13,10 @@ import {
 } from "./repository-policy.js";
 import { inspectRunnerRouting, routingMigration } from "./inventory.js";
 import { z } from "zod";
+import {
+  inspectWorkflowActions,
+  readActionContent,
+} from "./workflow-actions.js";
 
 export const routingStateKey = (id: number) => "runner-routing:" + id;
 export const routingRequestKey = (id: number) => "runner-routing-request:" + id;
@@ -102,6 +106,24 @@ export async function reconcileRepositoryRouting(
         identityReasons.every(
           (reason) => reason === "Public repositories are rejected",
         )));
+  const branch =
+    typeof repo.metadata.default_branch === "string"
+      ? repo.metadata.default_branch
+      : undefined;
+  const readRevision = async () => {
+    if (!branch || !workflows.length) return;
+    try {
+      const { data } = await github.api.rest.repos.getBranch({
+        ...base,
+        branch,
+      });
+      if (data.name === branch && /^[a-f0-9]{40}$/i.test(data.commit.sha))
+        return data.commit.sha;
+    } catch {
+      // Unpinned content is still useful for a read-only report.
+    }
+  };
+  const revision = await readRevision();
   const reports = await Promise.all(
     workflows.slice(0, 30).map(async (workflow) => {
       let inspection: Report | undefined;
@@ -113,10 +135,7 @@ export async function reconcileRepositoryRouting(
         const { data } = await github.api.rest.repos.getContent({
           ...base,
           path: workflow.path,
-          ref:
-            typeof repo.metadata.default_branch === "string"
-              ? repo.metadata.default_branch
-              : undefined,
+          ref: revision ?? branch,
         });
         if (
           Array.isArray(data) ||
@@ -146,6 +165,7 @@ export async function reconcileRepositoryRouting(
           })),
         },
         error,
+        compatibility: undefined as string | undefined,
         desired: effective.desiredRunner,
         actual: "unknown" as string,
         status: error ? "inspection-failed" : "review-required",
@@ -183,6 +203,63 @@ export async function reconcileRepositoryRouting(
       };
     }),
   );
+  const localActionUsages = reports.flatMap((item) => {
+    const inspection = item.inspection;
+    if (
+      !inspection ||
+      item.desired !== "self-hosted" ||
+      !item.effective.admissionEligible ||
+      !policy.data?.trusted ||
+      !policy.data.enabled
+    )
+      return [];
+    const guarded = inspection.guardedJobs.filter(
+      ({ selfHosted }) => selfHosted,
+    );
+    const issues = [...new Set(guarded.flatMap((job) => job.issues))];
+    if (issues.length) item.compatibility = issues.join(". ") + ".";
+    const candidates = new Set([
+      ...guarded.map(({ name }) => name),
+      ...inspection.jobs
+        .filter(
+          ({ status, runner }) =>
+            status === "labels-compatible" && runner === "platform",
+        )
+        .map(({ name }) => name),
+    ]);
+    if (inspection.truncatedActionJobs.some((name) => candidates.has(name)))
+      item.compatibility ??=
+        "A self-hosted job exceeded the local action inspection limit.";
+    return inspection.actionReferences
+      .filter(({ job }) => candidates.has(job))
+      .map((action) => ({ ...action, workflow: item.path }));
+  });
+  if (revision && localActionUsages.length) {
+    const actions = await inspectWorkflowActions(
+      { ...base, ref: revision },
+      localActionUsages,
+      (path, ref) =>
+        readActionContent(() =>
+          github.api.rest.repos.getContent({ ...base, path, ref }),
+        ),
+      { localOnly: true },
+    );
+    for (const item of reports) {
+      if (!localActionUsages.some(({ workflow }) => workflow === item.path))
+        continue;
+      if (
+        actions.findings.some(
+          ({ workflow, status }) =>
+            workflow === item.path && status === "docker",
+        )
+      )
+        item.compatibility =
+          "A self-hosted job uses a Docker action. Use GitHub-hosted routing or replace that dependency.";
+      else if (!actions.complete)
+        item.compatibility ??=
+          "Local action dependencies could not be fully inspected at the reviewed revision.";
+    }
+  }
   const incomplete =
     workflows.length > reports.length ||
     reports.some((w) => !w.inspection || w.inspection.dynamicReference);
@@ -204,7 +281,9 @@ export async function reconcileRepositoryRouting(
           job.status === "labels-compatible" &&
           matchingProfiles(job.labels).length > 0,
       ) &&
-      item.desired === "self-hosted"
+      item.desired === "self-hosted" &&
+      revision &&
+      !item.compatibility
     )
       item.status =
         policy.success && policy.data.trusted && policy.data.enabled
@@ -242,6 +321,9 @@ export async function reconcileRepositoryRouting(
       );
     });
     const wanted = targets.has("self-hosted") ? "true" : "false";
+    const compatibility = users.find(
+      (item) => item.compatibility,
+    )?.compatibility;
     let current: string | undefined;
     let synchronization: string;
     try {
@@ -262,6 +344,11 @@ export async function reconcileRepositoryRouting(
       else if (blocked)
         synchronization =
           "Self-hosted execution is blocked by repository policy.";
+      else if (!revision)
+        synchronization =
+          "The default branch revision could not be verified. No routing variable was changed.";
+      else if (wanted === "true" && compatibility)
+        synchronization = compatibility;
       else if (!automatic && !(current?.toLowerCase() === "true" && !ready))
         synchronization =
           "Automatic routing is disabled. Request reconciliation to apply this preference.";
@@ -269,7 +356,13 @@ export async function reconcileRepositoryRouting(
         synchronization =
           "Approve and enable the repository, allow pushes on its default branch, and provide a matching approved runner profile.";
       else {
-        if (current?.toLowerCase() !== wanted) {
+        if (
+          current?.toLowerCase() !== wanted &&
+          (await readRevision()) !== revision
+        )
+          synchronization =
+            "The default branch changed during inspection. Reconcile again.";
+        else if (current?.toLowerCase() !== wanted) {
           await transaction(db, async (c) => {
             const unchanged = await c.query(
               "SELECT 1 FROM repositories WHERE id=$1 AND eligible=$2 AND policy=$3::jsonb AND metadata=$4::jsonb FOR SHARE",
@@ -306,8 +399,8 @@ export async function reconcileRepositoryRouting(
             );
           });
           current = wanted;
-        }
-        synchronization = "synchronized";
+          synchronization = "synchronized";
+        } else synchronization = "synchronized";
       }
       for (const item of users)
         item.routes.push({
@@ -337,7 +430,10 @@ export async function reconcileRepositoryRouting(
       !item.effective.admissionEligible
     )
       item.status = "blocked";
-    if (!item.routes.length) continue;
+    if (!item.routes.length) {
+      item.synchronization = item.compatibility;
+      continue;
+    }
     const actual = new Set(item.routes.map((route) => route.actual));
     item.actual = actual.size > 1 ? "mixed" : item.routes[0]!.actual;
     item.status =
@@ -355,6 +451,7 @@ export async function reconcileRepositoryRouting(
   const value = {
     checkedAt: new Date().toISOString(),
     defaultBranch: repo.metadata.default_branch,
+    revision,
     desired: effective.desiredRunner,
     effective,
     workflows: reports,

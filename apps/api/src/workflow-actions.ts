@@ -64,12 +64,27 @@ function target(repository: Repository, reference: string) {
   return { path: match[3] ?? "", ref: match[4]! };
 }
 
+function localAction(repository: Repository, reference: string) {
+  const [owner, repo] = reference.toLowerCase().split("@", 1)[0]!.split("/");
+  return (
+    reference.startsWith("./") ||
+    (owner === repository.owner.toLowerCase() &&
+      repo === repository.repo.toLowerCase())
+  );
+}
+
 export async function inspectWorkflowActions(
   repository: Repository,
   usages: ActionUsage[],
   read: (path: string, ref: string) => Promise<string | undefined>,
+  options: { localOnly?: boolean } = {},
 ) {
   const findings: Finding[] = [];
+  const selected = (reference: string) =>
+    !options.localOnly ||
+    reference.startsWith("docker://") ||
+    localAction(repository, reference);
+  usages = usages.filter(({ reference }) => selected(reference));
   let complete = usages.length <= 48 && sha.test(repository.ref);
   if (!sha.test(repository.ref)) return { complete, findings };
   const pending = usages
@@ -134,9 +149,10 @@ export async function inspectWorkflowActions(
       runtime: manifest.runtime,
       status: manifest.runtime === "docker" ? "docker" : "inspected",
     });
-    if (manifest.references.length > 12) complete = false;
+    const references = manifest.references.filter(selected);
+    if (references.length > 12) complete = false;
     pending.push(
-      ...manifest.references.slice(0, 12).map((reference) => ({
+      ...references.slice(0, 12).map((reference) => ({
         ...usage,
         reference,
         depth: depth + 1,
