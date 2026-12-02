@@ -15,6 +15,7 @@ import type { Environment } from "./config.js";
 import { conflict, HttpError, notFound } from "./errors.js";
 import { audit, enqueue } from "./queue.js";
 import { cipher } from "./crypto.js";
+import { completedLinodeDeletion } from "./linode-deletion-evidence.js";
 import { revokeWorkerAccess } from "./worker-access.js";
 import {
   publicIpv4,
@@ -81,6 +82,7 @@ const operation = identity.extend({
   ]),
   instanceId: providerId.optional(),
   issue: z.string().optional(),
+  deletionIntentAt: z.iso.datetime().optional(),
   retirement: z
     .object({
       generation: z.number().int().positive(),
@@ -1108,7 +1110,98 @@ export async function reconcileCloudWorkers(
     }
     if (!op.instanceId) return;
     const path = "/linode/instances/" + op.instanceId;
-    const actual = owned(await data(await api(path)), op);
+    const response = await api(path);
+    const actual = owned(await data(response), op);
+    if (op.state === "retiring") {
+      if (op.retirement) {
+        const settings = readSettings(
+          (
+            await c.query(
+              "SELECT value FROM system_settings WHERE key='scheduler' FOR UPDATE",
+            )
+          ).rows[0]?.value,
+        );
+        if (
+          !reviewedRetirement(env, op, id, routingLabel, configured.hash) ||
+          settings.paused ||
+          settings.mode !== "automatic" ||
+          !(await freshGitHubInventory(c))
+        ) {
+          await update({
+            issue:
+              "Automatic provider retirement is paused. Restore the reviewed policy or explicitly retire this decommissioned VM.",
+          });
+          return;
+        }
+      }
+      if (!(await safeToRetire(c, id))) {
+        await update({
+          issue:
+            "Retirement blocked by worker state, runner cleanup or scheduler placement",
+        });
+        return;
+      }
+      const finish = async (providerEventId?: number) => {
+        await update({ state: "retired", issue: undefined });
+        await audit(c, "scheduler", "cloud.worker.retired", id, {
+          instanceId: op.instanceId,
+          ...(providerEventId && { providerEventId }),
+        });
+      };
+      if (response?.status === 404 && op.deletionIntentAt) {
+        const eventId = await completedLinodeDeletion(
+          async (url) =>
+            data(
+              await api(url, "GET", undefined, {
+                action: "linode_delete",
+                "+order_by": "created",
+                "+order": "desc",
+              }),
+            ),
+          {
+            instanceId: op.instanceId,
+            label: label(op),
+            deletionIntentAt: op.deletionIntentAt,
+          },
+        );
+        // A denied read or a bare 404 never releases a managed slot.
+        if (eventId && (await api(path))?.status === 404) await finish(eventId);
+        else
+          await update({
+            issue:
+              "Linode deletion is unconfirmed. Check the account's Events read access and the deletion event for this instance.",
+          });
+      } else if (!actual) {
+        await update({
+          issue:
+            "Linode did not confirm the recorded instance and ownership markers",
+        });
+      } else if (actual.status === "running") {
+        const reply = await api(path + "/shutdown", "POST");
+        await update({
+          issue: reply?.ok ? undefined : "Linode has not confirmed shutdown",
+        });
+      } else if (actual.status === "offline" && !op.deletionIntentAt) {
+        // Commit intent before the next reconciliation can send a DELETE.
+        await update({
+          deletionIntentAt: new Date().toISOString(),
+          issue: undefined,
+        });
+      } else if (actual.status === "offline") {
+        const reply = await api(path, "DELETE");
+        if (reply?.status === 200) await finish();
+        else
+          await update({
+            issue:
+              "Deletion was not confirmed. Waiting for Linode to confirm removal.",
+          });
+      } else {
+        await update({
+          issue: "Awaiting confirmed provider shutdown before deletion",
+        });
+      }
+      return;
+    }
     if (!actual) {
       await update({
         issue:
@@ -1139,57 +1232,6 @@ export async function reconcileCloudWorkers(
         await update({
           issue:
             "Awaiting offline deployment or verifying the worker is still unenrolled",
-        });
-      }
-    } else if (op.state === "retiring") {
-      if (op.retirement) {
-        const settings = readSettings(
-          (
-            await c.query(
-              "SELECT value FROM system_settings WHERE key='scheduler' FOR UPDATE",
-            )
-          ).rows[0]?.value,
-        );
-        if (
-          !reviewedRetirement(env, op, id, routingLabel, configured.hash) ||
-          settings.paused ||
-          settings.mode !== "automatic" ||
-          !(await freshGitHubInventory(c))
-        ) {
-          await update({
-            issue:
-              "Automatic provider retirement is paused. Restore the reviewed policy or explicitly retire this decommissioned VM.",
-          });
-          return;
-        }
-      }
-      if (!(await safeToRetire(c, id))) {
-        await update({
-          issue:
-            "Retirement blocked by worker state, runner cleanup or scheduler placement",
-        });
-      } else if (actual.status === "running") {
-        const reply = await api(path + "/shutdown", "POST");
-        await update({
-          issue: reply?.ok ? undefined : "Linode has not confirmed shutdown",
-        });
-      } else if (actual.status === "offline") {
-        const reply = await api(path, "DELETE");
-        await update(
-          reply?.ok
-            ? { state: "retired", issue: undefined }
-            : {
-                issue:
-                  "Deletion was not confirmed. Verify the instance in Linode before releasing this capacity slot.",
-              },
-        );
-        if (reply?.ok)
-          await audit(c, "scheduler", "cloud.worker.retired", id, {
-            instanceId: actual.id,
-          });
-      } else {
-        await update({
-          issue: "Awaiting confirmed provider shutdown before deletion",
         });
       }
     }
