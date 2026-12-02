@@ -27,9 +27,10 @@ export class RuntimeError extends Error {
 }
 
 const attestationSchema = z.strictObject({
-  version: z.literal(2),
+  version: z.literal(3),
   bootId: z.uuid(),
   dockerHost: z.string(),
+  socketIdentity: z.string().regex(/^\d{1,20}:\d{1,20}:\d{1,21}$/),
   enforcement: z.literal(true),
   network: z.literal(true),
   verifiedAt: z.number().int().positive(),
@@ -42,15 +43,29 @@ const attestationSchema = z.strictObject({
   runnerDns: runnerDnsSchema,
 });
 
+export function dockerSocketIdentity(host: string) {
+  if (host.startsWith("unix:///")) {
+    try {
+      const socket = lstatSync(host.slice("unix://".length), { bigint: true });
+      if (socket.isSocket())
+        return `${socket.dev}:${socket.ino}:${socket.ctimeNs}`;
+    } catch {
+      // Treat a missing or unreadable socket as unavailable.
+    }
+  }
+  throw new RuntimeError("ROOTLESS_DOCKER_UNAVAILABLE");
+}
+
 export function parseAttestation(
   value: unknown,
   boot: string,
   host: string,
   now: number,
+  identifySocket = dockerSocketIdentity,
 ) {
   if (typeof value !== "object" || value === null)
     throw new RuntimeError("VERIFICATION_RECORD_INVALID");
-  if (!("version" in value) || value.version !== 2)
+  if (!("version" in value) || value.version !== 3)
     throw new RuntimeError("VERIFICATION_SCHEMA_UNSUPPORTED");
   const result = attestationSchema.safeParse(value);
   if (!result.success) throw new RuntimeError("VERIFICATION_RECORD_INVALID");
@@ -64,6 +79,8 @@ export function parseAttestation(
     throw new RuntimeError("VERIFICATION_RECORD_INVALID");
   if (now - checkedAt >= 120)
     throw new RuntimeError("VERIFICATION_RECORD_EXPIRED");
+  if (result.data.socketIdentity !== identifySocket(host))
+    throw new RuntimeError("VERIFICATION_RECORD_INVALID");
   return result.data;
 }
 
