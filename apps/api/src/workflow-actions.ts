@@ -2,9 +2,11 @@ import { z } from "zod";
 import { inspectActionManifest } from "./action-manifest.js";
 
 type Repository = { owner: string; repo: string; ref: string };
+export type PublicActionTarget = Repository & { path: string };
 export type ActionUsage = { workflow: string; job: string; reference: string };
 type Finding = ActionUsage & {
   status: "inspected" | "docker" | "manual-review" | "unavailable";
+  scope?: "public";
   runtime?: ReturnType<typeof inspectActionManifest>["runtime"];
 };
 
@@ -44,24 +46,34 @@ function safePath(path: string) {
     .every((part) => segment.test(part) && part !== "." && part !== "..");
 }
 
-function target(repository: Repository, reference: string) {
+function target(
+  repository: Repository,
+  reference: string,
+  allowPublic: boolean,
+) {
   if (reference.length > 255) return;
   if (reference.startsWith("./")) {
     const path = reference.slice(2);
-    if (safePath(path)) return { path, ref: repository.ref };
+    if (safePath(path))
+      return { path, ref: repository.ref, publicRepository: undefined };
     return;
   }
   const match = /^([\w.-]+)\/([\w.-]+)(?:\/([^@]+))?@([a-f0-9]{40})$/i.exec(
     reference,
   );
-  if (
-    !match ||
-    match[1]?.toLowerCase() !== repository.owner.toLowerCase() ||
-    match[2]?.toLowerCase() !== repository.repo.toLowerCase() ||
-    (match[3] && !safePath(match[3]))
-  )
-    return;
-  return { path: match[3] ?? "", ref: match[4]! };
+  if (!match || (match[3] && !safePath(match[3]))) return;
+  const [, owner, repo, path = "", ref] = match;
+  const external =
+    owner!.toLowerCase() !== repository.owner.toLowerCase() ||
+    repo!.toLowerCase() !== repository.repo.toLowerCase();
+  if (external && !allowPublic) return;
+  return {
+    path,
+    ref: ref!,
+    publicRepository: external
+      ? { owner: owner!.toLowerCase(), repo: repo!.toLowerCase() }
+      : undefined,
+  };
 }
 
 function localAction(repository: Repository, reference: string) {
@@ -77,7 +89,10 @@ export async function inspectWorkflowActions(
   repository: Repository,
   usages: ActionUsage[],
   read: (path: string, ref: string) => Promise<string | undefined>,
-  options: { localOnly?: boolean } = {},
+  options: {
+    localOnly?: boolean;
+    readPublic?: (target: PublicActionTarget) => Promise<string | undefined>;
+  } = {},
 ) {
   const findings: Finding[] = [];
   const selected = (reference: string) =>
@@ -89,7 +104,7 @@ export async function inspectWorkflowActions(
   if (!sha.test(repository.ref)) return { complete, findings };
   const pending = usages
     .slice(0, 48)
-    .map((usage) => ({ ...usage, depth: 1, ref: repository.ref }));
+    .map((usage) => ({ ...usage, depth: 1, fromPublicComposite: false }));
   const seen = new Set<string>();
   const documents = new Map<
     string,
@@ -98,8 +113,15 @@ export async function inspectWorkflowActions(
   let requests = 0;
   let bytes = 0;
   while (pending.length && findings.length < 64) {
-    const { depth, ref, ...usage } = pending.shift()!;
-    const action = target({ ...repository, ref }, usage.reference);
+    const { depth, fromPublicComposite, ...usage } = pending.shift()!;
+    const action =
+      fromPublicComposite && usage.reference.startsWith("./")
+        ? undefined
+        : target(
+            repository,
+            usage.reference,
+            !!options.readPublic && !options.localOnly,
+          );
     const key = JSON.stringify([
       usage.workflow,
       usage.job,
@@ -123,10 +145,14 @@ export async function inspectWorkflowActions(
         for (const file of ["action.yml", "action.yaml"]) {
           if (requests >= 24 || bytes >= 1024 ** 2) break;
           requests++;
-          const source = await read(
-            action.path ? action.path + "/" + file : file,
-            action.ref,
-          );
+          const path = action.path ? action.path + "/" + file : file;
+          const source = action.publicRepository
+            ? await options.readPublic!({
+                ...action.publicRepository,
+                path,
+                ref: action.ref,
+              })
+            : await read(path, action.ref);
           if (source === undefined) continue;
           bytes += Buffer.byteLength(source);
           if (bytes > 1024 ** 2) break;
@@ -140,12 +166,17 @@ export async function inspectWorkflowActions(
     }
     const manifest = documents.get(documentKey);
     if (!manifest) {
-      findings.push({ ...usage, status: "unavailable" });
+      findings.push({
+        ...usage,
+        status: "unavailable",
+        ...(action.publicRepository && { scope: "public" as const }),
+      });
       complete = false;
       continue;
     }
     findings.push({
       ...usage,
+      ...(action.publicRepository && { scope: "public" as const }),
       runtime: manifest.runtime,
       status: manifest.runtime === "docker" ? "docker" : "inspected",
     });
@@ -156,7 +187,7 @@ export async function inspectWorkflowActions(
         ...usage,
         reference,
         depth: depth + 1,
-        ref: repository.ref,
+        fromPublicComposite: !!action.publicRepository,
       })),
     );
   }
