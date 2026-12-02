@@ -44,6 +44,8 @@ Supply real values for placeholders. On an existing Docker or Dokploy host, foll
 
 ## Integrate repositories
 
+The distributed control plane automatically enrolls eligible private repositories discovered through the GitHub App installation. Give the installation access to **All repositories** to include current and future private repositories owned by the configured account. See [automatic enrollment](docs/repository-eligibility.md#automatic-private-repository-enrollment).
+
 Use `[self-hosted, linux, personal-ci, node]`, replacing `node` with `light`, `express`, `nextjs`, `playwright`, or `monorepo` as needed. Omit architecture labels for portable jobs. Reusable workflows live in `.github/workflows`.
 
 ```yaml

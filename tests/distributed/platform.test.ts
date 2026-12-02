@@ -1186,7 +1186,7 @@ describe.skipIf(!url)(
       });
       expect(flag).toBe("true");
     });
-    it("discovers an installation repository, inventories workflows, and rechecks trust after visibility changes", async () => {
+    it("enrolls an eligible private repository and routes its default-branch workflow until trust is invalidated", async () => {
       const id = 919195,
         workflow = {
           id: 919196,
@@ -1194,7 +1194,9 @@ describe.skipIf(!url)(
           name: "CI",
           state: "active",
         };
+      const branch = "trunk";
       let visibility = "private";
+      let flag: string | undefined;
       const api = {
         c: { ...github.c, github: { owner: "owner", installation_id: 1 } },
         checkInstallation: async () => {},
@@ -1208,26 +1210,37 @@ describe.skipIf(!url)(
                   private: visibility === "private",
                   visibility,
                   owner: { login: "owner" },
-                  default_branch: "main",
+                  default_branch: branch,
                   fork: false,
                 },
               ];
             return route.endsWith("/workflows") ? [workflow] : [];
           },
-          request: async (route: string) => {
+          request: async (route: string, parameters: { value?: string }) => {
             if (route.includes("/installations/"))
               return { data: { permissions: {}, account: { login: "owner" } } };
             if (route.endsWith("/runs")) return { data: { workflow_runs: [] } };
+            if (route.startsWith("GET ") && flag !== undefined)
+              return { data: { value: flag } };
+            if (route.startsWith("POST ") || route.startsWith("PATCH ")) {
+              flag = parameters.value;
+              return { data: {} };
+            }
             throw Object.assign(new Error("flag missing"), { status: 404 });
           },
           rest: {
             repos: {
+              getBranch: async () => ({
+                data: { name: branch, commit: { sha: "a".repeat(40) } },
+              }),
               getContent: async () => ({
                 data: {
                   encoding: "base64",
-                  content: Buffer.from(guardedWorkflow("ROUTE_CI")).toString(
-                    "base64",
-                  ),
+                  content: Buffer.from(
+                    guardedWorkflow("ROUTE_CI")
+                      .replaceAll("main", branch)
+                      .replace("monorepo", "node"),
+                  ).toString("base64"),
                 },
               }),
             },
@@ -1245,9 +1258,15 @@ describe.skipIf(!url)(
         ).rows[0];
       expect(await repo()).toMatchObject({
         eligible: true,
-        policy: { trusted: false },
+        policy: {
+          trusted: true,
+          enabled: true,
+          branches: [branch],
+          events: ["push", "workflow_dispatch"],
+        },
         metadata: { visibility: "private" },
       });
+      expect(flag).toBe("true");
       expect(
         (
           await db.pool.query("SELECT path FROM workflows WHERE id=$1", [
@@ -1282,6 +1301,90 @@ describe.skipIf(!url)(
           runnerRouting: "github-hosted",
         },
       });
+    });
+
+    it("enrolls existing untouched repositories and preserves opt-outs during discovery", async () => {
+      const id = 929195;
+      const fixtures = [
+        { id, name: "untouched" },
+        { id: id + 1, name: "manually-reviewed" },
+        { id: id + 2, name: "hosted-override" },
+        { id: id + 3, name: "denied-override" },
+        { id: id + 4, name: "private-fork", fork: true },
+        { id: id + 5, name: "public-repository", private: false },
+      ];
+      await db.pool.query(
+        `INSERT INTO repositories(id, name, eligible, metadata)
+         VALUES($1,'untouched',true,$5),($2,'manually-reviewed',true,$5),
+               ($3,'hosted-override',true,$5),($4,'denied-override',true,$5)`,
+        [id, id + 1, id + 2, id + 3, { private: true, installed: true }],
+      );
+      await db.pool.query(
+        "INSERT INTO repository_trust_history(repo_id,policy) SELECT id,policy FROM repositories WHERE id=$1",
+        [id + 1],
+      );
+      await db.pool.query(
+        "UPDATE repositories SET policy=policy || $2 WHERE id=$1",
+        [id + 2, { runnerRouting: "github-hosted" }],
+      );
+      await db.pool.query(
+        "UPDATE repositories SET policy=policy || $2 WHERE id=$1",
+        [id + 3, { eligibilityOverride: "deny" }],
+      );
+      const api = {
+        c: github.c,
+        checkInstallation: async () => {},
+        api: {
+          paginate: async (route: string) =>
+            route.includes("installation/repositories")
+              ? fixtures.map((fixture) => ({
+                  private: true,
+                  owner: { login: "owner" },
+                  default_branch: "main",
+                  fork: false,
+                  ...fixture,
+                }))
+              : [],
+          request: async (route: string) =>
+            route.includes("/installations/")
+              ? { data: { account: { login: "owner" } } }
+              : { data: { workflow_runs: [] } },
+        },
+      } as unknown as GitHub;
+      const inventory = new GitHubSync(db, api);
+      const setting = "/api/v1/settings/repository-policy";
+      const setEnrollment = async (enabled: boolean) =>
+        expect(
+          (
+            await mutate("patch", setting, {
+              automaticPrivateRepositoryEnrollment: enabled,
+            })
+          ).body.settings.automaticPrivateRepositoryEnrollment,
+        ).toBe(enabled);
+      const enrolled = async () =>
+        (
+          await db.pool.query(
+            `SELECT name FROM repositories WHERE id BETWEEN $1 AND $2
+              AND policy->>'trusted'='true' AND policy->>'enabled'='true'`,
+            [id, id + fixtures.length - 1],
+          )
+        ).rows.map(({ name }) => name);
+
+      await setEnrollment(false);
+      await inventory.sync();
+      expect(await enrolled()).toEqual([]);
+      await setEnrollment(true);
+      await inventory.sync();
+      expect(await enrolled()).toEqual(["untouched"]);
+      await inventory.sync(true);
+      expect(
+        (
+          await db.pool.query(
+            "SELECT policy FROM repository_trust_history WHERE repo_id=$1",
+            [id],
+          )
+        ).rows,
+      ).toMatchObject([{ policy: { trusted: true, enabled: true } }]);
     });
 
     it("previews and applies repository settings and fails closed on a signed visibility change", async () => {

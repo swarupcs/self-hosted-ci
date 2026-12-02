@@ -6,12 +6,13 @@ repository poll. A signed installation or repository webhook requests fresh
 discovery. Polling also works without webhooks.
 
 The platform defaults to self-hosted routing for eligible private repositories
-and GitHub-hosted routing for public repositories. Only private, owned,
-non-fork, non-archived, enabled repositories are eligible for self-hosted
-execution. An administrator still reviews collaborators, protected branches,
-and every workflow requesting matching runner labels before enabling and
-trusting a repository. An approved runner profile must match the selected
-workflow labels, architecture and repository policy.
+and GitHub-hosted routing for public repositories. By default, discovery
+enables self-hosted CI for eligible private repositories with untouched trust
+settings. Review collaborators and workflows that can request matching runner
+labels before giving the GitHub App access to a repository. An approved runner
+profile must match the selected workflow labels, architecture and repository
+policy. See [automatic enrollment](repository-eligibility.md#automatic-private-repository-enrollment)
+for eligibility and settings.
 
 ## Review action compatibility
 

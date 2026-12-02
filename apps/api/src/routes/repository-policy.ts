@@ -94,6 +94,9 @@ export function repositoryPolicyRoutes(
           target: schema.systemSettings.key,
           set: { value: next },
         });
+      await tx
+        .delete(schema.githubSyncState)
+        .where(eq(schema.githubSyncState.key, "discovery"));
       // Keyset paging keeps every statement bounded while publishing the policy atomically.
       let after = 0;
       for (;;) {

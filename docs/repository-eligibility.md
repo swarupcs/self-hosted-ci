@@ -1,6 +1,6 @@
 # Repository eligibility and runner routing
 
-Open **Settings → Repository eligibility and routing** to review a proposed change before applying it. A fresh installation and an upgraded installation both start in **private-only** mode. Private repositories prefer self-hosted runners and public repositories prefer GitHub-hosted runners. Discovery, routing reconciliation, and repository overrides start enabled. Public self-hosted execution starts disabled.
+Open **Settings → Repository eligibility and routing** to review a proposed change before applying it. The default visibility policy is **private-only**. Private repositories prefer self-hosted runners and public repositories prefer GitHub-hosted runners. Discovery, private repository enrollment, routing reconciliation, and repository overrides start enabled. Public self-hosted execution starts disabled.
 
 | Visibility policy     | Repositories selected by default                 |
 | --------------------- | ------------------------------------------------ |
@@ -9,7 +9,13 @@ Open **Settings → Repository eligibility and routing** to review a proposed ch
 | Private and public    | Private and public                               |
 | Selected repositories | Repositories with an explicit **Allow** override |
 
-Open **Repositories → Details → Effective repository policy** to review the GitHub visibility, eligibility, trust, preferred runner, effective runner, and decision reasons. GitHub App installation access, account ownership, and repository state apply first. An explicit **Deny** always takes precedence. An **Allow** override takes effect when repository overrides are enabled. Workflow routing preferences take precedence over repository runner preferences, then the visibility-specific default applies. Under **Runner routing**, review the actual workflow, approved profile matches, and variable synchronization state before enabling CI. The **Eligibility and routing** bulk editor previews each selected repository and reports failures individually.
+Open **Repositories → Details → Effective repository policy** to review the GitHub visibility, eligibility, trust, preferred runner, effective runner, and decision reasons. GitHub App installation access, account ownership, and repository state apply first. An explicit **Deny** always takes precedence. An **Allow** override takes effect when repository overrides are enabled. Workflow routing preferences take precedence over repository runner preferences, then the visibility-specific default applies. Under **Runner routing**, review the actual workflow, approved profile matches, and variable synchronization state. The **Eligibility and routing** bulk editor previews each selected repository and reports failures individually.
+
+### Automatic private repository enrollment
+
+At GitHub discovery, the control plane enables eligible private repositories that prefer self-hosted runners and have no prior trust decision or security revocation. This applies to newly discovered repositories and existing repositories with untouched trust settings. The initial policy permits `push` and `workflow_dispatch` on the repository's GitHub default branch. Individual policies can be edited in the dashboard.
+
+For account-wide coverage, install the GitHub App on **All repositories** for the configured owner. This includes future repositories in discovery. Automatic enrollment applies to eligible private repositories in that installation. Review access for repositories whose collaborators can change workflows that request the platform's runner labels. To require manual approval for future enrollments, turn off **Automatically enroll eligible private repositories**. Existing approvals persist, and a previously revoked repository requires manual approval.
 
 The control plane writes GitHub Actions variables only for supported guarded workflow patterns. A hard-coded `runs-on: ubuntu-latest` or an unsupported expression requires a reviewed workflow edit. The routing tab provides a migration snippet and a copyable prompt for compatible migrations. The dashboard distinguishes a blocked self-hosted preference from observed GitHub routing. A blocked self-hosted preference leaves the routing variable unchanged. An explicit GitHub-hosted preference can update the variable so subsequent runs follow the alternate runner expression already in the workflow. Review that expression and GitHub billing before changing preferences.
 

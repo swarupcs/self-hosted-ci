@@ -1,5 +1,6 @@
-import { and, eq, lte, ne, sql } from "drizzle-orm";
+import { and, eq, exists, lte, ne, sql } from "drizzle-orm";
 import { ormFor, schema, transaction, type DB } from "@self-hosted-ci/database";
+import { policySchema } from "@self-hosted-ci/shared";
 import {
   reconcileRepositoryRouting,
   saveRoutingReport,
@@ -409,8 +410,23 @@ export class GitHubSync {
           if (latestRevision?.value !== revision?.value) return;
           const settings = await readRepositorySettings(tx);
           const t = schema.repositories;
+          const history = schema.repositoryTrustHistory;
+          const trustHistory = tx
+            .select({ repoId: history.repoId })
+            .from(history)
+            .where(eq(history.repoId, t.id));
           const known = new Map(
-            (await tx.select().from(t)).map((row) => [row.id, row]),
+            (
+              await tx
+                .select({
+                  repository: t,
+                  hasTrustHistory: sql<boolean>`${exists(trustHistory)}`,
+                })
+                .from(t)
+            ).map(({ repository, hasTrustHistory }) => [
+              repository.id,
+              { ...repository, hasTrustHistory },
+            ]),
           );
           for (const r of repos) {
             const previous = known.get(r.id);
@@ -451,13 +467,46 @@ export class GitHubSync {
                 (previous.metadata.installed !== false &&
                   identityReasons.length > 0 &&
                   previous.eligible));
-            let policy = previous?.policy;
+            let policy: typeof t.$inferSelect.policy =
+              previous?.policy ?? schema.defaultRepositoryPolicy;
             if (identityChanged) {
               policy = { ...previous.policy, trusted: false, enabled: false };
               delete policy.publicTrust;
             }
+            const discovered = { id: r.id, eligible: false, metadata, policy };
+            let enrolled = false;
+            if (
+              settings.automaticPrivateRepositoryEnrollment &&
+              r.private &&
+              visibility === "private" &&
+              !identityChanged &&
+              !previous?.hasTrustHistory &&
+              previous?.metadata.installed !== false &&
+              !previous?.metadata.visibilityPending &&
+              !previous?.metadata.trustInvalidatedAt &&
+              policy.trusted === false &&
+              policy.enabled === false &&
+              !policy.paused
+            ) {
+              const effective = effectiveRepositoryPolicy(discovered, settings);
+              if (
+                effective.admissionEligible &&
+                effective.desiredRunner === "self-hosted"
+              ) {
+                const proposed = policySchema.safeParse({
+                  ...policy,
+                  trusted: true,
+                  enabled: true,
+                  branches: [r.default_branch],
+                });
+                if (proposed.success) {
+                  policy = proposed.data;
+                  enrolled = true;
+                }
+              }
+            }
             const result = materializePolicy(
-              { id: r.id, eligible: false, metadata, policy: policy ?? {} },
+              { ...discovered, policy },
               settings,
             );
             await tx
@@ -470,12 +519,24 @@ export class GitHubSync {
                   ...result,
                   policy,
                   updatedAt: sql`now()`,
-                  nextPollAt: identityChanged ? sql`now()` : undefined,
+                  nextPollAt:
+                    identityChanged || enrolled ? sql`now()` : undefined,
                 },
                 setWhere: sql`${t.name} IS DISTINCT FROM ${r.name}
                   OR ${t.metadata} IS DISTINCT FROM ${JSON.stringify(result.metadata)}::jsonb
-                  OR ${t.eligible} IS DISTINCT FROM ${result.eligible}`,
+                  OR ${t.eligible} IS DISTINCT FROM ${result.eligible}
+                  OR ${t.policy} IS DISTINCT FROM ${JSON.stringify(policy)}::jsonb`,
               });
+            if (enrolled) {
+              await tx.insert(history).values({ repoId: r.id, policy });
+              await audit(
+                c,
+                "github",
+                "repository.auto-enrolled",
+                String(r.id),
+                { branch: r.default_branch },
+              );
+            }
             if (identityChanged) {
               await invalidateRepositoryExecution(
                 c,

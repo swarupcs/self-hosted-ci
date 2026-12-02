@@ -6,7 +6,7 @@ Administration write is required by repository JIT registration and is broad. St
 
 Octokit handles installation authentication and token renewal. Requests paginate and share a safety reserve of 100 calls, honoring reset/retry headers when GitHub reports throttling. Bootstrap and doctor check the installation owner, suspension status and required Actions and Administration grants. Scans never overlap. Installation tokens carry permissions granted to the App; per-repository token scoping remains a future tightening.
 
-Eligibility requires owner match, private visibility, active/nonfork status, include/exclude match and an exact trusted name. Numeric repository IDs survive renames; review trusted names after renaming.
+Standalone manager eligibility requires owner match, private visibility, active/nonfork status, include/exclude match and an exact trusted name. Numeric repository IDs survive renames. Review trusted names after renaming.
 
 Demand comes only from push/workflow_dispatch on configured branches from the same repository. These filters cannot restrict GitHub assignment to an online runner. Every workflow that requests matching labels must be trusted. Do not expose matching labels to pull_request/pull_request_target workflows or permit untrusted workflow changes on trusted branches.
 
@@ -15,6 +15,12 @@ References: [runner API](https://docs.github.com/en/rest/actions/self-hosted-run
 # Distributed deployment note
 
 For the distributed API, put `GITHUB_APP_ID`, the installation owner/ID YAML and the App PEM only in protected backend deployment configuration. Workers do not need the PEM or installation tokens. Existing repository discovery, owner validation, JIT and rate-limit logic is reused. Workflow dispatch/cancel/rerun additionally require Actions write permission; monitoring can use Actions read. Adjust App permissions manually and review installation access; the application never changes them automatically. Workflow compatibility inspection requires Contents read. See [Dokploy deployment](dokploy-deployment.md), [onboarding](repository-onboarding.md) and [authentication](authentication.md).
+
+To cover current and future private repositories owned by the configured
+account, grant the installation access to **All repositories**. The distributed
+control plane enrolls eligible private repositories by default. Use the
+[repository eligibility settings](repository-eligibility.md#automatic-private-repository-enrollment)
+to control automatic enrollment.
 
 For automatic runner routing in the distributed deployment, add repository
 **Contents: read** and **Variables: read and write**, then approve the new

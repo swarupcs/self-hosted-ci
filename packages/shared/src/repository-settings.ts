@@ -14,6 +14,7 @@ export const repositorySettingsSchema = z.strictObject({
   allowRepositoryOverrides: z.boolean().default(true),
   allowPublicSelfHostedExecution: z.boolean().default(false),
   automaticRepositoryDiscovery: z.boolean().default(true),
+  automaticPrivateRepositoryEnrollment: z.boolean().default(true),
   automaticRoutingReconciliation: z.boolean().default(true),
 });
 export type RepositorySettings = z.infer<typeof repositorySettingsSchema>;

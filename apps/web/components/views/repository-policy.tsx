@@ -81,6 +81,12 @@ export function RepositoryPolicySettings() {
                 q.data.settings.automaticRepositoryDiscovery ? "On" : "Off",
               ],
               [
+                "Automatic private repository enrollment",
+                q.data.settings.automaticPrivateRepositoryEnrollment
+                  ? "On"
+                  : "Off",
+              ],
+              [
                 "Automatic routing reconciliation",
                 q.data.settings.automaticRoutingReconciliation ? "On" : "Off",
               ],
@@ -91,6 +97,10 @@ export function RepositoryPolicySettings() {
             label="Edit repository policy"
             controlId="repository-access-policy"
             description="Stage visibility, runner preferences, and security settings for preview before applying them."
+            fieldLabels={{
+              automaticPrivateRepositoryEnrollment:
+                "Automatically enroll eligible private repositories",
+            }}
             initial={draft ?? q.data.settings}
             options={{
               visibilityPolicy: choices([
@@ -117,7 +127,8 @@ export function RepositoryPolicySettings() {
             <>
               <p>
                 {preview.data.changedCount} repositories change. Review the
-                first 50 changes below.
+                first 50 changes below. Automatic enrollment is evaluated on the
+                next GitHub sync.
               </p>
               <KeyValues
                 entries={Object.entries(preview.data.summary).map(
