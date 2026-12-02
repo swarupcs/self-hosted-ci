@@ -160,6 +160,40 @@ network recovery, reboot, signed upgrade and rollback evidence separately.
 Use the direct GitHub check for live acceptance. The manual host and
 failure tests remain part of complete deployment acceptance.
 
+### Verify a drained switch between native workers
+
+Use single-active scheduling on the disposable staging installation. Start
+the source smoke with `hold_seconds: "120"` (or `"60"`). After the hold step
+starts, request a normal switch to the reviewed target in the dashboard.
+Record the switch operation UUID. Wait for the switch to complete and
+dispatch the target smoke at the same protected commit with the default
+hold. Use those two runs in the matrix and verify before changing scheduling
+mode or switching again.
+
+```sh
+pnpm verify:staging --matrix staging-runs.json --switch "$STAGING_SWITCH_ID" \
+  --repository-name "$STAGING_REPOSITORY_NAME" --wait-seconds 300
+```
+
+This check adds a `cutover` result after both smoke runs pass isolation,
+assignment and cleanup verification. It requires GitHub's job timestamps to
+show the source was running when the switch was requested, the source runner
+to be reconciled before activation, and the target runner reservation to
+follow switch completion. It checks an ordered normal drain and the target's
+active placement. Forced, blocked or retried operations fail this exercise.
+Use synchronized UTC clocks on the staging control plane. Keep separate
+evidence for restart, timeout, cancellation and forced-fencing tests.
+
+Apply these three additional grants to the read-only staging role in the
+default `public` schema.
+
+```sql
+GRANT SELECT (id,source_id,target_id,state,forced,attempts,history,previous_policy)
+  ON server_switch_operations TO staging_evidence_reader;
+GRANT SELECT (id,state) ON servers TO staging_evidence_reader;
+GRANT SELECT (key,value) ON system_settings TO staging_evidence_reader;
+```
+
 ## Verify a staged signed upgrade and operator rollback
 
 Use one disposable worker on the staging deployment. Build the matching checkout

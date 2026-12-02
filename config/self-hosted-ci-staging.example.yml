@@ -9,6 +9,11 @@ on:
         options:
           - amd64
           - arm64
+      hold_seconds:
+        description: Keep the source smoke running for a switch exercise
+        type: choice
+        default: "0"
+        options: ["0", "60", "120"]
 permissions:
   contents: read
 jobs:
@@ -93,6 +98,17 @@ jobs:
           }
           JS
           printf '%s\n' 'Verified runner mount, capability, seccomp, cgroup and host-entry restrictions.' >> "$GITHUB_STEP_SUMMARY"
+      - name: Hold source smoke for switch
+        if: inputs.hold_seconds != '0'
+        shell: bash
+        env:
+          HOLD_SECONDS: ${{ inputs.hold_seconds }}
+        run: |
+          set -euo pipefail
+          case "$HOLD_SECONDS" in
+            60|120) sleep "$HOLD_SECONDS" ;;
+            *) exit 1 ;;
+          esac
   arm64:
     name: Managed worker smoke (arm64)
     if: >-

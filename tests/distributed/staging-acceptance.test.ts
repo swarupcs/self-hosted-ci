@@ -13,6 +13,7 @@ import {
 } from "../../apps/api/src/staging-acceptance.js";
 
 import { verifyStagingOnGitHub } from "../../apps/api/src/staging-github.js";
+import { inspectStagingSwitch } from "../../apps/api/src/staging-switch.js";
 
 it("requires separate native runs and workers from the same reviewed commit", () => {
   const first = {
@@ -58,6 +59,10 @@ it("checks runner isolation on both native smoke jobs", () => {
       (step: { name: string }) => step.name === stagingIsolationStep,
     ).run;
   expect(script("amd64")).toEqual(script("arm64"));
+  expect(workflow.on.workflow_dispatch.inputs.hold_seconds).toMatchObject({
+    default: "0",
+    options: ["0", "60", "120"],
+  });
   const source = script("amd64").match(/node <<'JS'\n([\s\S]+?)\nJS\n/)?.[1];
   expect(source).toBeDefined();
   const guardedStatus =
@@ -174,6 +179,10 @@ it("checks GitHub's exact attempt with a read-only request and a complete cleanu
     status: "completed",
     conclusion: "success",
   };
+  const timing = {
+    started_at: "2026-01-01T00:00:00Z",
+    completed_at: "2026-01-01T00:01:00Z",
+  };
   replies.set(attempt, {
     total_count: 1,
     jobs: [{ ...observedJob, steps: [isolation, isolation] }],
@@ -181,11 +190,15 @@ it("checks GitHub's exact attempt with a read-only request and a complete cleanu
   await expect(strict()).resolves.toMatchObject({ status: "failed" });
   replies.set(attempt, {
     total_count: 1,
-    jobs: [{ ...observedJob, steps: [isolation] }],
+    jobs: [{ ...observedJob, ...timing, steps: [isolation] }],
   });
   await expect(strict()).resolves.toMatchObject({
     status: "passed",
     githubVerified: true,
+    githubJobTiming: {
+      startedAt: timing.started_at,
+      completedAt: timing.completed_at,
+    },
   });
   replies.set(runners, { total_count: 1, runners: [{ id: 1705 }] });
   await expect(verify()).resolves.toMatchObject({ status: "pending" });
@@ -210,6 +223,135 @@ it("checks GitHub's exact attempt with a read-only request and a complete cleanu
 });
 
 const connection = process.env.TEST_DATABASE_URL;
+it.skipIf(!connection)(
+  "ties verified smoke runs to a drained native switch",
+  async () => {
+    const namespace = "staging_switch_" + randomUUID().replaceAll("-", "");
+    const base = database(connection!);
+    const scoped = new URL(connection!);
+    scoped.searchParams.set("options", "-csearch_path=" + namespace);
+    const db = database(scoped.toString());
+    const [source, target, operation] = [
+      randomUUID(),
+      randomUUID(),
+      randomUUID(),
+    ];
+    const at = (seconds: number) =>
+      new Date(Date.UTC(2026, 0, 1, 0, 0, seconds));
+    const start = at(10);
+    const cleanup = at(40);
+    const completed = at(42);
+    const sourceSmoke = {
+      worker: source,
+      run: "1",
+      reservedAt: at(1),
+      reconciledAt: cleanup,
+      githubJobTiming: {
+        startedAt: at(5).toISOString(),
+        completedAt: at(38).toISOString(),
+      },
+    };
+    const targetSmoke = {
+      worker: target,
+      run: "2",
+      reservedAt: at(45),
+      reconciledAt: at(58),
+    };
+    const inspect = (runs = [targetSmoke, sourceSmoke]) =>
+      inspectStagingSwitch(db, operation, runs);
+    try {
+      await base.pool.query(`CREATE SCHEMA ${namespace}`);
+      await migrate(db);
+      await db.pool.query(
+        `INSERT INTO servers(id,name,mode,state,configuration)
+      VALUES($1,'source','dedicated','standby','{}'),($2,'target','dedicated','active','{}')`,
+        [source, target],
+      );
+      await db.pool.query(
+        `UPDATE system_settings SET value=value || $1 WHERE key='scheduler'`,
+        [{ mode: "single", activeServerId: target }],
+      );
+      const transitions = [
+        { state: "requested", at: start },
+        { state: "validating", at: at(11) },
+        { state: "draining", at: at(12) },
+        { state: "draining", at: at(20) },
+        { state: "waiting_for_cleanup", at: at(39) },
+        { state: "activating", at: at(41) },
+        { state: "completed", at: completed },
+      ];
+      expect(await inspect()).toMatchObject({ status: "pending" });
+      await db.pool.query(
+        `INSERT INTO server_switch_operations(id,source_id,target_id,state,deadline,previous_policy,history)
+      VALUES($1,$2,$3,'completed',now(),$4,$5)`,
+        [
+          operation,
+          source,
+          target,
+          { mode: "single", activeServerId: source },
+          JSON.stringify(transitions),
+        ],
+      );
+      const editHistory = (value: typeof transitions) =>
+        db.pool.query(
+          "UPDATE server_switch_operations SET history=$2 WHERE id=$1",
+          [operation, JSON.stringify(value)],
+        );
+      expect(await inspect()).toMatchObject({
+        status: "passed",
+        operation,
+        sourceRun: "1",
+        targetRun: "2",
+        requestedAt: start,
+        sourceReconciledAt: cleanup,
+        completedAt: completed,
+        targetReservedAt: at(45),
+      });
+      expect(
+        await inspect([
+          { ...sourceSmoke, githubJobTiming: undefined },
+          targetSmoke,
+        ]),
+      ).toMatchObject({
+        status: "failed",
+        reason: expect.stringContaining("source smoke job running"),
+      });
+      expect(
+        await inspect([{ ...sourceSmoke, reconciledAt: at(43) }, targetSmoke]),
+      ).toMatchObject({
+        status: "failed",
+        reason: expect.stringContaining("cutover order"),
+      });
+      expect(
+        await inspect([sourceSmoke, { ...targetSmoke, reservedAt: at(41) }]),
+      ).toMatchObject({ status: "failed" });
+      expect(
+        await inspect([sourceSmoke, { ...targetSmoke, worker: randomUUID() }]),
+      ).toMatchObject({ status: "failed" });
+      await editHistory(
+        transitions.filter(({ state }) => state !== "activating"),
+      );
+      expect(await inspect()).toMatchObject({
+        status: "failed",
+        reason: expect.stringContaining("ordered"),
+      });
+      await editHistory(transitions);
+      await db.pool.query(
+        "UPDATE server_switch_operations SET forced=true WHERE id=$1",
+        [operation],
+      );
+      expect(await inspect()).toMatchObject({
+        status: "failed",
+        reason: expect.stringContaining("forced"),
+      });
+    } finally {
+      await db.pool.end();
+      await base.pool.query(`DROP SCHEMA IF EXISTS ${namespace} CASCADE`);
+      await base.pool.end();
+    }
+  },
+);
+
 it.skipIf(!connection)(
   "requires the exact private staging run, managed assignment and confirmed cleanup",
   async () => {

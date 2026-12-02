@@ -14,16 +14,18 @@ import {
   stagingRepositoryName,
   verifyStagingOnGitHub,
 } from "./staging-github.js";
+import { inspectStagingSwitch } from "./staging-switch.js";
 
 const usage = `Usage: pnpm verify:staging --repository ID --run ID --attempt N
   --commit SHA --worker UUID --architecture amd64|arm64 [--wait-seconds N]
   [--require-isolation]
-  Or: pnpm verify:staging --matrix FILE --repository-name owner/name [--wait-seconds N]
+  Or: pnpm verify:staging --matrix FILE --repository-name owner/name [--switch UUID] [--wait-seconds N]
 
 Set STAGING_DATABASE_URL to a read-only connection for the staging database.
 To check GitHub directly, set STAGING_GITHUB_TOKEN and pass --repository-name owner/name.
 --require-isolation requires the current smoke workflow and direct GitHub verification.
 The matrix verifies one run per architecture with isolation and direct GitHub checks.
+With --switch, the source job must span the switch request and finish before target provisioning.
 Output is JSON. Exit 0 means passed, 1 means failed, 2 means the command could
 not run, and 3 means evidence was still pending at the deadline.`;
 
@@ -57,6 +59,7 @@ async function main() {
       "wait-seconds": { type: "string", default: "0" },
       "require-isolation": { type: "boolean", default: false },
       matrix: { type: "string" },
+      switch: { type: "string" },
       help: { type: "boolean" },
     },
   }).values;
@@ -70,11 +73,13 @@ async function main() {
     "repository-name": repositoryName,
     "require-isolation": requireIsolation,
     matrix,
+    switch: switchOption,
     ...args
   } = options;
   delete args.help;
   const input = stagingRun.safeParse(args);
   const strict = requireIsolation || matrix !== undefined;
+  const operation = z.uuid().optional().safeParse(switchOption);
   const waitSeconds = z
     .string()
     .regex(/^(0|[1-9][0-9]{0,3})$/)
@@ -86,6 +91,8 @@ async function main() {
   if (
     (matrix === undefined ? !input.success : Object.keys(args).length > 0) ||
     !waitSeconds.success ||
+    !operation.success ||
+    (operation.data !== undefined && matrix === undefined) ||
     !url ||
     (strict && (!token || !repositoryName)) ||
     !!token !== !!repositoryName ||
@@ -125,6 +132,24 @@ async function main() {
         : reports.every(({ status }) => status === "passed")
           ? "passed"
           : "pending";
+      if (operation.data && status === "passed") {
+        const verified = reports.flatMap((run) =>
+          run.status === "passed" &&
+          "githubVerified" in run &&
+          run.githubVerified
+            ? [run]
+            : [],
+        );
+        const cutover =
+          verified.length === reports.length
+            ? await inspectStagingSwitch(db, operation.data, verified)
+            : {
+                status: "failed" as const,
+                operation: operation.data,
+                reason: "Both smoke runs must be verified directly with GitHub",
+              };
+        return { status: cutover.status, runs: reports, cutover };
+      }
       return { status, runs: reports };
     };
     const deadline = performance.now() + waitSeconds.data * 1000;
