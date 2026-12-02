@@ -12,6 +12,8 @@ import {
 
 import {
   alternateRunMatches,
+  cancelledRunMatches,
+  cancelledUnassignedJob,
   observeAlternateAssignment,
 } from "./github-public-alternate.js";
 
@@ -25,6 +27,7 @@ const workflow = z
   .string()
   .max(255)
   .regex(/^\.github\/workflows\/[a-zA-Z0-9_-][a-zA-Z0-9_.-]*\.ya?ml$/);
+const alternateRun = z.strictObject({ workflow, runId: id, attempt: id });
 
 export const expectedRunnerGroup = z
   .strictObject({
@@ -35,19 +38,25 @@ export const expectedRunnerGroup = z
     workflow,
     commit,
     assignment: publicAssignment.optional(),
-    alternate: z
-      .strictObject({
-        workflow,
-        runId: id,
-        attempt: id,
+    alternate: alternateRun
+      .extend({
         runnerId: id,
         seconds: z.number().int().min(15).max(120).default(30),
       })
       .optional(),
+    cancelledAlternate: alternateRun.optional(),
   })
   .refine(
     ({ workflow, alternate, assignment }) =>
       !alternate || (!assignment && workflow !== alternate.workflow),
+  )
+  .refine(
+    ({ workflow, alternate, assignment, cancelledAlternate }) =>
+      !cancelledAlternate ||
+      (!!assignment &&
+        !alternate &&
+        workflow !== cancelledAlternate.workflow &&
+        assignment.runId !== cancelledAlternate.runId),
   );
 
 export type ExpectedRunnerGroup = z.infer<typeof expectedRunnerGroup>;
@@ -131,7 +140,8 @@ type Readout = {
     | "attempt"
     | "assignment"
     | "deregistration"
-    | "alternate-unassigned";
+    | "alternate-unassigned"
+    | "alternate-cancelled";
   reason?: string;
 };
 
@@ -144,11 +154,18 @@ export async function verifyRunnerGroup(
 ) {
   expected = expectedRunnerGroup.parse(expected);
   const readouts: Readout[] = [];
-  const { assignment, alternate } = expected;
+  const { assignment, alternate, cancelledAlternate } = expected;
+  const alternateWorkflow = (alternate ?? cancelledAlternate)?.workflow;
   let alternateObservation: Awaited<
     ReturnType<typeof observeAlternateAssignment>
   >;
   let assignedJobId: number | undefined;
+  let approvedStartedAt: string | undefined;
+  let cancelledObservation:
+    | (NonNullable<ReturnType<typeof cancelledUnassignedJob>> & {
+        approvedStartedAt: string;
+      })
+    | undefined;
   const organization = encodeURIComponent(expected.organization);
   const repo = encodeURIComponent(expected.repository);
   const groupPath = `/orgs/${organization}/actions/runner-groups/${expected.groupId}`;
@@ -255,6 +272,7 @@ export async function verifyRunnerGroup(
       ...expected,
       ...(assignedJobId ? { assignedJobId } : {}),
       ...(alternateObservation ? { alternateObservation } : {}),
+      ...(cancelledObservation ? { cancelledObservation } : {}),
       checks: readouts,
       checkedAt: new Date().toISOString(),
     };
@@ -298,8 +316,8 @@ export async function verifyRunnerGroup(
       if ((assignment || alternate) && file.sha !== (await publicSmokeBlob()))
         return;
       if (
-        alternate &&
-        workflowFile(alternate.workflow)?.sha !== (await publicSmokeBlob(true))
+        alternateWorkflow &&
+        workflowFile(alternateWorkflow)?.sha !== (await publicSmokeBlob(true))
       )
         return;
       return true;
@@ -342,6 +360,7 @@ export async function verifyRunnerGroup(
     );
     if (!smoke) return report();
     assignedJobId = smoke.id;
+    approvedStartedAt = smoke.startedAt;
     if (
       !(await check(
         "deregistration",
@@ -374,6 +393,42 @@ export async function verifyRunnerGroup(
     if (!alternateObservation) return report();
   }
 
+  if (cancelledAlternate) {
+    const path =
+      runsPath +
+      cancelledAlternate.runId +
+      "/attempts/" +
+      cancelledAlternate.attempt;
+    cancelledObservation = await check(
+      "alternate-cancelled",
+      async () => {
+        if (
+          !approvedStartedAt ||
+          !cancelledRunMatches(
+            await get(path),
+            expected,
+            cancelledAlternate,
+            actual.default_branch,
+          )
+        )
+          return;
+        const cancelled = cancelledUnassignedJob(
+          await get(path + "/jobs?per_page=2"),
+          expected,
+          cancelledAlternate,
+          actual.default_branch,
+        );
+        if (
+          cancelled &&
+          Date.parse(cancelled.cancelledAt) < Date.parse(approvedStartedAt)
+        )
+          return { ...cancelled, approvedStartedAt };
+      },
+      "The alternate job must be cancelled without an assignment before the approved smoke job started.",
+    );
+    if (!cancelledObservation) return report();
+  }
+
   // Re-read mutable policy and the latest attempt before issuing the report.
   if (!(await group()) || !(await members())) return report();
   const current = await repository();
@@ -397,6 +452,18 @@ export async function verifyRunnerGroup(
             current.default_branch,
           ) || undefined,
         "The same alternate run attempt must remain queued after observing the idle runner.",
+      );
+    if (cancelledAlternate)
+      await check(
+        "alternate-cancelled",
+        async () =>
+          cancelledRunMatches(
+            await get(runsPath + cancelledAlternate.runId),
+            expected,
+            cancelledAlternate,
+            current.default_branch,
+          ) || undefined,
+        "The cancelled alternate attempt must remain the latest attempt of that run.",
       );
   }
   return report();

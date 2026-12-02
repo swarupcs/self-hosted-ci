@@ -162,9 +162,28 @@ observations for this run and runner. It does not receive a denial reason
 from GitHub.
 
 After recording the result, cancel the alternate run in GitHub and run
-the approved smoke with the same disposable registration. Keep the two
-reports and both run URLs together for review. A run assigned to any runner,
-policy drift, or lost runner availability fails the observation.
+the approved smoke with the same disposable registration. Wait for GitHub
+to show the alternate as cancelled before dispatching the approved smoke.
+Once the approved run succeeds and the runner deregisters, verify both
+recorded outcomes in one report.
+
+```sh
+pnpm verify:runner-group --organization "$STAGING_ORG" \
+  --repository "$STAGING_REPOSITORY" --repository-id "$STAGING_REPOSITORY_ID" \
+  --group-id "$STAGING_RUNNER_GROUP_ID" \
+  --workflow .github/workflows/public-boundary-smoke.yml --commit "$STAGING_COMMIT_SHA" \
+  --run-id "$STAGING_RUN_ID" --attempt "$STAGING_RUN_ATTEMPT" --runner-id "$STAGING_RUNNER_ID" \
+  --alternate-workflow .github/workflows/public-boundary-alternate.yml \
+  --alternate-run-id "$ALTERNATE_RUN_ID" --alternate-attempt "$ALTERNATE_RUN_ATTEMPT"
+```
+
+The combined report checks both pinned workflow files and exact run attempts.
+GitHub must show the alternate's job cancelled with no assigned runner and
+no executed steps before the approved job started. A rerun, missing timing,
+or changed runner group restrictions fails the paired check. Keep the earlier
+idle observation and both run URLs with the combined report. The observation
+captures the runner's availability during the alternate run, and the paired
+report captures the final outcomes from GitHub.
 
 ## Deploy to Dokploy and Vercel
 

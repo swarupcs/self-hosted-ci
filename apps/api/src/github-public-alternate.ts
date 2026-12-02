@@ -37,7 +37,18 @@ const jobs = z.object({
 const cancelledJobs = z.object({
   total_count: z.literal(1),
   jobs: z.tuple([
-    unassignedJob.extend({ ...cancelled, completed_at: z.iso.datetime() }),
+    unassignedJob.extend({
+      ...cancelled,
+      completed_at: z.iso.datetime(),
+      steps: z
+        .array(
+          z.object({
+            conclusion: z.literal("skipped"),
+            started_at: z.null().optional(),
+          }),
+        )
+        .max(100),
+    }),
   ]),
 });
 const inventory = z.object({

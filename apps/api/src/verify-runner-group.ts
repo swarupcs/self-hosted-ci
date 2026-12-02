@@ -9,6 +9,8 @@ const usage = `Usage: pnpm verify:runner-group --organization ORG --repository R
   --commit SHA [--run-id ID --attempt N --runner-id ID]
   Or use --alternate-workflow PATH --alternate-run-id ID --alternate-attempt N
   --runner-id ID [--observe-seconds 30] to observe an alternate staging workflow.
+  Supply both run selections without --observe-seconds to verify an approved job
+  ran after the alternate job was cancelled without assignment.
 
 Set CI_RUNNER_GROUP_GITHUB_TOKEN in the protected environment.
 Output is JSON. Exit 0 means verified, 1 means settings did not match, and
@@ -41,12 +43,25 @@ async function main() {
     console.log(usage);
     return 0;
   }
-  const alternate = [
+  const hasAlternate = [
     values["alternate-workflow"],
     values["alternate-run-id"],
     values["alternate-attempt"],
     values["observe-seconds"],
   ].some((value) => value !== undefined);
+  const hasAssignment = [
+    values["run-id"],
+    values.attempt,
+    hasAlternate ? undefined : values["runner-id"],
+  ].some((value) => value !== undefined);
+  const alternateRun = hasAlternate
+    ? {
+        workflow: values["alternate-workflow"],
+        runId: githubId(values["alternate-run-id"]),
+        attempt: githubId(values["alternate-attempt"]),
+      }
+    : undefined;
+  const seconds = values["observe-seconds"];
   const input = expectedRunnerGroup.safeParse({
     organization: values.organization,
     repository: values.repository,
@@ -54,34 +69,35 @@ async function main() {
     groupId: githubId(values["group-id"]),
     workflow: values.workflow,
     commit: values.commit,
-    assignment: [
-      values["run-id"],
-      values.attempt,
-      alternate ? undefined : values["runner-id"],
-    ].some((v) => v !== undefined)
+    assignment: hasAssignment
       ? {
           runId: githubId(values["run-id"]),
           attempt: githubId(values.attempt),
           runnerId: githubId(values["runner-id"]),
         }
       : undefined,
-    alternate: alternate
-      ? {
-          workflow: values["alternate-workflow"],
-          runId: githubId(values["alternate-run-id"]),
-          attempt: githubId(values["alternate-attempt"]),
-          runnerId: githubId(values["runner-id"]),
-          seconds:
-            values["observe-seconds"] === undefined
-              ? undefined
-              : /^[1-9][0-9]{0,2}$/.test(values["observe-seconds"])
-                ? Number(values["observe-seconds"])
-                : NaN,
-        }
-      : undefined,
+    alternate:
+      !hasAssignment && alternateRun
+        ? {
+            ...alternateRun,
+            runnerId: githubId(values["runner-id"]),
+            seconds:
+              seconds === undefined
+                ? undefined
+                : /^[1-9][0-9]{0,2}$/.test(seconds)
+                  ? Number(seconds)
+                  : NaN,
+          }
+        : undefined,
+    cancelledAlternate: hasAssignment ? alternateRun : undefined,
   });
   const token = process.env.CI_RUNNER_GROUP_GITHUB_TOKEN;
-  if (!input.success || !token || !/^[\x21-\x7e]{1,512}$/.test(token)) {
+  if (
+    !input.success ||
+    (hasAssignment && seconds !== undefined) ||
+    !token ||
+    !/^[\x21-\x7e]{1,512}$/.test(token)
+  ) {
     console.error(usage);
     return 2;
   }

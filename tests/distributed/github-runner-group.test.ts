@@ -173,6 +173,11 @@ const alternate = {
   runnerId: 8009,
   seconds: 15,
 };
+const cancelledAlternate = {
+  workflow: alternate.workflow,
+  runId: alternate.runId,
+  attempt: alternate.attempt,
+};
 const alternatePath = repositoryPath + "/actions/runs/" + alternate.runId;
 const alternateAttempt = alternatePath + "/attempts/1";
 const alternateJobs = alternateAttempt + "/jobs?per_page=2";
@@ -219,6 +224,7 @@ function github(
   change?: (path: string, response: unknown, count: number) => unknown,
   assignment?: typeof assigned,
   observe?: typeof alternate,
+  cancelled?: typeof cancelledAlternate,
 ) {
   const reads = new Map<string, number>();
   const sleeps: number[] = [];
@@ -304,7 +310,12 @@ function github(
   return {
     verify: () =>
       verifyRunnerGroup(
-        { ...expected, assignment, alternate: observe },
+        {
+          ...expected,
+          assignment,
+          alternate: observe,
+          cancelledAlternate: cancelled,
+        },
         token,
         transport,
         async (ms) => {
@@ -653,6 +664,102 @@ it("requires mutually exclusive verified assignment and alternate inputs with a 
     { ...expected, alternate: { ...alternate, seconds: 14 } },
     { ...expected, alternate: { ...alternate, seconds: 121 } },
     { ...expected, alternate, assignment: assigned },
+    { ...expected, cancelledAlternate },
+    {
+      ...expected,
+      assignment: assigned,
+      cancelledAlternate: { ...cancelledAlternate, runId: assigned.runId },
+    },
+    {
+      ...expected,
+      assignment: assigned,
+      cancelledAlternate: {
+        ...cancelledAlternate,
+        workflow: expected.workflow,
+      },
+    },
   ])
     expect(expectedRunnerGroup.safeParse(input).success).toBe(false);
+});
+
+it("verifies cancellation without assignment before the approved smoke on the reviewed runner", async () => {
+  const cancelledAt = "2026-01-01T00:00:30Z";
+  const approvedStartedAt = "2026-01-01T00:00:45Z";
+  const cancelledRun = {
+    ...queuedRun,
+    status: "completed",
+    conclusion: "cancelled",
+  };
+  const cancelledJob = {
+    ...queuedJob,
+    status: "completed",
+    conclusion: "cancelled",
+    completed_at: cancelledAt,
+  };
+  const pair = (
+    override?: (path: string, response: unknown, count: number) => unknown,
+  ) =>
+    github(
+      (path, response, count) => {
+        if (path === alternatePath || path === alternateAttempt)
+          response = cancelledRun;
+        if (path === alternateJobs)
+          response = { total_count: 1, jobs: [cancelledJob] };
+        if (path === jobsPath)
+          response = {
+            total_count: 1,
+            jobs: [{ ...job, started_at: approvedStartedAt }],
+          };
+        return override ? override(path, response, count) : response;
+      },
+      assigned,
+      undefined,
+      cancelledAlternate,
+    );
+  const fixture = pair();
+  expect(await fixture.verify()).toMatchObject({
+    status: "verified",
+    assignedJobId: 123,
+    cancelledObservation: { jobId: 141, cancelledAt, approvedStartedAt },
+  });
+  expect(fixture.sleeps).toHaveLength(0);
+  expect(fixture.reads.get(alternateAttempt)).toBe(1);
+  expect(fixture.reads.get(alternatePath)).toBe(1);
+  expect(fixture.reads.get(groupPath)).toBe(2);
+
+  for (const [path, invalid] of [
+    [jobsPath, { total_count: 1, jobs: [job] }],
+    [alternateAttempt, queuedRun],
+    [alternatePath, { ...cancelledRun, run_attempt: 2 }],
+    ...[
+      { runner_id: assigned.runnerId },
+      { runner_id: 9999 },
+      { runner_name: "unexpected-runner" },
+      { steps: [{ conclusion: "success" }] },
+      { completed_at: approvedStartedAt },
+      { completed_at: "2026-01-01T00:01:00Z" },
+      { completed_at: null },
+    ].map((change) => [
+      alternateJobs,
+      { total_count: 1, jobs: [{ ...cancelledJob, ...change }] },
+    ]),
+  ]) {
+    const report = await pair((target, response) =>
+      target === path ? invalid : response,
+    ).verify();
+    expect(report.status).toBe("failed");
+    expect(report.checks.at(-1)).toMatchObject({
+      check: "alternate-cancelled",
+      status: "failed",
+    });
+  }
+  const unavailable = await pair((path, response) =>
+    path === alternateJobs
+      ? new Response("private response", { status: 403 })
+      : response,
+  ).verify();
+  expect(unavailable.status).toBe("unavailable");
+  expect(JSON.stringify(unavailable)).not.toMatch(
+    /private response|fixture-read-token/,
+  );
 });
