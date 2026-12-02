@@ -67,8 +67,11 @@ The run's Jobs tab displays the current step when GitHub returns an in-progress 
 ## Preview completed private job logs
 
 Open a completed job and choose **Load log preview** to inspect the first
-512 KiB of GitHub job output. Search is case-insensitive and stays in the
-browser. Use the existing download action for the full log.
+512 KiB of GitHub job output. Preview search is case-insensitive and stays in the browser. When the preview
+is capped, open **Search archived log** to find sanitized matches within
+the first 8 MiB or 100,000 lines, whichever comes first. Results include
+archive line numbers and show up to 50 matching lines per page. Use the
+download action for the full log.
 
 The preview requires administrator access and a repository-scoped GitHub
 App installation credential with **Actions: read**. The API verifies the
@@ -76,6 +79,10 @@ private repository, run, and exact completed job attempt, then checks local
 access again before returning output. The API masks recognized credential
 patterns and removes terminal controls, oversized lines, and a partial line
 at the preview limit. Preview text is kept in the open job view, and the
-audit entry records the attempt and truncation status. GitHub supplies the
+audit entry records the attempt and truncation status. Archive searching
+applies the same private repository and exact-attempt checks on every page.
+The API masks recognized secrets before matching and omits key blocks,
+incomplete lines and oversized lines. The search term and matched text stay
+out of the audit log. GitHub supplies the
 complete archive after the job ends. The observation action supplies opt-in
 live excerpts for selected commands.

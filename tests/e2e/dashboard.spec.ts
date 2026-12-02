@@ -765,13 +765,13 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
       "INSERT INTO ci_observations(run_id,attempt,kind,source,key,payload) VALUES(90,1,'log','typecheck','91:output',$1)",
       [{ job_id: "91", check_run_id: "910", text: "Selected job output" }],
     );
+    const headers = {
+      "access-control-allow-origin": "http://localhost:3015",
+      "access-control-allow-credentials": "true",
+      "access-control-allow-headers": "content-type,x-csrf-token",
+      "access-control-allow-methods": "POST,OPTIONS",
+    };
     await page.route("**/api/v1/jobs/91/log-preview", async (route) => {
-      const headers = {
-        "access-control-allow-origin": "http://localhost:3015",
-        "access-control-allow-credentials": "true",
-        "access-control-allow-headers": "content-type,x-csrf-token",
-        "access-control-allow-methods": "POST,OPTIONS",
-      };
       if (route.request().method() === "OPTIONS") {
         await route.fulfill({ status: 204, headers });
         return;
@@ -785,6 +785,29 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
             i === 128 ? "UNIQUE final line" : `Build output ${i + 1}`,
           ).join("\n"),
           capped: true,
+        },
+      });
+    });
+    await page.route("**/api/v1/jobs/91/log-search", async (route) => {
+      if (route.request().method() === "OPTIONS") {
+        await route.fulfill({ status: 204, headers });
+        return;
+      }
+      const { afterLine, ...request } = route.request().postDataJSON();
+      expect(request).toEqual({ attempt: 1, query: "archive marker" });
+      expect(afterLine === 0 || afterLine === 1200).toBe(true);
+      await route.fulfill({
+        headers,
+        json: {
+          attempt: 1,
+          matches: [
+            {
+              line: afterLine ? 1400 : 1200,
+              text: "archive marker " + (afterLine ? "second" : "first"),
+            },
+          ],
+          capped: true,
+          nextAfterLine: afterLine ? null : 1200,
         },
       });
     });
@@ -827,6 +850,26 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
     await expect(
       log.getByText("The preview reached its size limit.", { exact: false }),
     ).toBeVisible();
+    await log.getByText("Search archived log", { exact: true }).click();
+    await log
+      .getByRole("searchbox", { name: "Search text in archive" })
+      .fill("archive marker");
+    await log
+      .getByRole("button", { name: "Search archive", exact: true })
+      .click();
+    await expect(log.getByLabel("Archived log matches")).toHaveText(
+      "1200  archive marker first",
+    );
+    await log.getByRole("button", { name: "Next archive results" }).click();
+    await expect(log.getByLabel("Archived log matches")).toHaveText(
+      "1400  archive marker second",
+    );
+    await log.getByRole("button", { name: "Previous archive results" }).click();
+    await expect(log.getByLabel("Archived log matches")).toHaveText(
+      "1200  archive marker first",
+    );
+    await log.getByRole("button", { name: "Clear archive results" }).click();
+    await expect(log.getByLabel("Archived log matches")).toBeHidden();
     await page.goto("/failures");
     await expect(
       page.getByRole("link", { name: "diagnosis-app · typecheck" }),
