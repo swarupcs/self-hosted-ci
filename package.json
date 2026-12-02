@@ -35,6 +35,7 @@
     "reset-admin-password": "pnpm --filter @self-hosted-ci/api reset-admin-password",
     "reset-admin-two-step": "pnpm --filter @self-hosted-ci/api reset-admin-two-step",
     "verify:staging": "node apps/api/dist/verify-staging.js",
+    "verify:staging-enrollment": "node apps/api/dist/verify-staging-enrollment.js",
     "verify:staging-network": "node apps/api/dist/verify-staging-network.js",
     "verify:staging-rollout": "node apps/api/dist/verify-staging-rollout.js",
     "verify:runner-group": "node apps/api/dist/verify-runner-group.js",

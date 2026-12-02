@@ -399,14 +399,28 @@ export function createApp(
         .parse(req.body),
       credential = token();
     const server = await transaction(db, async (c, tx) => {
+      const tokenHash = hash(body.token);
+      // Issuing, redeeming and retiring tokens all lock the worker first.
+      const {
+        rows: [pending],
+      } = await c.query<{ id: string; generation: number }>(
+        `SELECT s.id,s.generation FROM servers s
+         JOIN server_enrollment_tokens t ON t.server_id=s.id
+         WHERE t.token_hash=$1 AND t.used_at IS NULL AND t.expires_at>now()
+         AND s.credential_hash IS NULL AND s.state NOT IN ('revoked','decommissioned')
+         FOR UPDATE OF s`,
+        [tokenHash],
+      );
+      if (!pending) return null;
+
       const tokens = schema.serverEnrollmentTokens;
-      // Single use: redeeming marks the token used in the same atomic statement.
-      const [e] = await tx
+      const [redeemed] = await tx
         .update(tokens)
         .set({ usedAt: sql`now()` })
         .where(
           and(
-            eq(tokens.tokenHash, hash(body.token)),
+            eq(tokens.tokenHash, tokenHash),
+            eq(tokens.serverId, pending.id),
             isNull(tokens.usedAt),
             gt(tokens.expiresAt, sql`now()`),
             sql`NOT EXISTS (
@@ -416,30 +430,24 @@ export function createApp(
           ),
         )
         .returning({ serverId: tokens.serverId });
-      if (!e) return null;
-      const [s] = await tx
+      if (!redeemed) return null;
+
+      await tx
         .update(schema.servers)
         .set({
           credentialHash: hash(credential),
           credentialExpiresAt: sql`now() + interval '90 days'`,
           state: "standby",
         })
-        .where(
-          and(
-            eq(schema.servers.id, e.serverId),
-            notInArray(schema.servers.state, ["revoked", "decommissioned"]),
-            sql`NOT EXISTS (
-              SELECT 1 FROM scheduler_state WHERE key=${cloudWorkerKey} || ${schema.servers.id}::text
-              AND value->>'state' IN ('requested','submitted','booting')
-            )`,
-          ),
-        )
-        .returning({
-          id: schema.servers.id,
-          generation: schema.servers.generation,
-        });
-      if (s) await audit(c, "agent", "agent.enrolled", e.serverId);
-      return s ?? null;
+        .where(eq(schema.servers.id, pending.id));
+      await tx
+        .update(tokens)
+        .set({ usedAt: sql`now()` })
+        .where(and(eq(tokens.serverId, pending.id), isNull(tokens.usedAt)));
+      await audit(c, "agent", "agent.enrolled", pending.id, {
+        generation: pending.generation,
+      });
+      return pending;
     });
     if (!server) {
       await transaction(db, (c) =>
