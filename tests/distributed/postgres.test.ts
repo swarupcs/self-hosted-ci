@@ -22,6 +22,7 @@ import {
   reviewedStagingReleasePair,
 } from "../../apps/api/src/staging-rollout.js";
 import { releaseDocument } from "../../src/security/releases.js";
+import { inspectNetworkRecovery } from "../../apps/api/src/network-recovery-evidence.js";
 import type { GitHub } from "../../src/github/github.client.js";
 // Explicit opt-in; each run uses an isolated schema and never production credentials.
 const url = process.env.TEST_DATABASE_URL;
@@ -1125,6 +1126,124 @@ describe.skipIf(!url)(
       } finally {
         await rm(directory, { recursive: true, force: true });
       }
+    });
+    it("records network recovery independently of periodic worker metrics", async () => {
+      const worker = randomUUID();
+      const secret = randomUUID() + randomUUID();
+      const started = Math.floor(Date.now() / 1000) - 20;
+      const since = new Date((started - 5) * 1000).toISOString();
+      const invalidatedAt = new Date(started * 1000).toISOString();
+      const capabilities = {
+        architecture: "amd64",
+        cpu: 6,
+        memoryMb: 16384,
+        availableMemoryMb: 14000,
+        diskGb: 100,
+        cpuPercent: 1,
+        memoryPercent: 15,
+        pressure: false,
+        linux: true,
+        cgroupV2: true,
+        verified: true,
+        images: [],
+      };
+      await db.pool.query(
+        `INSERT INTO servers(id,name,mode,configuration,credential_hash,credential_expires_at)
+         VALUES($1,'network evidence worker','dedicated','{}',$2,now()+interval '1 hour')`,
+        [worker, hash(secret)],
+      );
+      const heartbeat = async (change: object, scheduling = "enabled") => {
+        const response = await request(app)
+          .post("/api/v1/agent/heartbeat")
+          .set("Authorization", "Bearer " + secret)
+          .send({
+            version: 1,
+            capabilities: { ...capabilities, ...change },
+            events: [],
+            runners: [],
+            agent: { scheduling },
+          });
+        expect(response.status).toBe(200);
+      };
+      const inspect = (input: "routes" | "dns" = "routes") =>
+        inspectNetworkRecovery(db, {
+          worker,
+          since,
+          input,
+          offlineSeconds: 45,
+        });
+      await heartbeat({});
+      expect(await inspect()).toMatchObject({
+        status: "pending",
+        reason: expect.stringContaining("controlled network change"),
+      });
+      const runtimeVerificationFailure = {
+        invalidatedAt,
+        changedInputs: ["routes"],
+        unreadableInputs: [],
+      };
+      const blocked = { verified: false, runtimeVerificationFailure };
+      await heartbeat(blocked);
+      await heartbeat(blocked);
+      expect(await inspect()).toMatchObject({
+        status: "pending",
+        reason: expect.stringContaining("fresh runtime verification"),
+      });
+      expect(await inspect("dns")).toMatchObject({ status: "failed" });
+
+      const recovery = {
+        phase: "recovered",
+        code: "VERIFIED",
+        attempt: 2,
+        lastAttemptAt: started + 1,
+        nextAttemptAt: null,
+        lastVerifiedAt: started - 1,
+        lastCheckedAt: started - 1,
+      };
+      const runtimeStatus = {
+        brokerResponsive: true,
+        verifiedAt: started + 2,
+        checkedAt: started + 3,
+        recovery,
+      };
+      await heartbeat({
+        runtimeVerificationFailure,
+        runtimeStatus: { ...runtimeStatus, verifiedAt: started - 1 },
+      });
+      expect(await inspect()).toMatchObject({ status: "pending" });
+      await heartbeat({ runtimeVerificationFailure, runtimeStatus }, "paused");
+      expect(await inspect()).toMatchObject({
+        status: "pending",
+        reason: expect.stringContaining("local scheduling enabled"),
+      });
+      await heartbeat({ runtimeVerificationFailure, runtimeStatus });
+      await heartbeat({
+        runtimeVerificationFailure,
+        runtimeStatus: { ...runtimeStatus, checkedAt: started + 4 },
+      });
+      expect(await inspect()).toMatchObject({
+        status: "passed",
+        worker,
+        generation: 1,
+        invalidatedAt,
+        verifiedAt: started + 2,
+        attempt: 2,
+        changedInputs: ["routes"],
+      });
+      const {
+        rows: [{ count }],
+      } = await db.pool.query(
+        "SELECT count(*)::int AS count FROM server_metrics WHERE server_id=$1",
+        [worker],
+      );
+      expect(count).toBe(1);
+      await db.pool.query("UPDATE servers SET generation=2 WHERE id=$1", [
+        worker,
+      ]);
+      expect(await inspect()).toMatchObject({
+        status: "failed",
+        reason: expect.stringContaining("generation changed"),
+      });
     });
     it("retains an overlap window when rotating credentials and revokes access immediately", async () => {
       const rotated = await request(app)

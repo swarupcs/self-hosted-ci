@@ -187,3 +187,36 @@ GRANT SELECT (server_id,command_id,type,created_at)
 GRANT SELECT (id,generation,state,capabilities,agent_state,heartbeat_at,credential_expires_at)
   ON servers TO staging_evidence_reader;
 ```
+
+## Verify observed network invalidation and recovery
+
+Run this exercise on a disposable staging worker with the updated
+controller. Record the UTC start time from the staging database before
+introducing one reviewed change to the CI firewall, routes, addresses,
+or DNS. Include a worker heartbeat during invalidation and another after
+the worker restores verification. Run the verifier from the built checkout
+while the worker is healthy and before the next network change.
+
+```sh
+pnpm verify:staging-network --worker "$STAGING_WORKER_ID" \\
+  --since "$STAGING_STARTED_AT" --input routes
+```
+
+Use the actual changed input in place of `routes`. Set `STAGING_DATABASE_URL`
+to the read-only staging connection. Set `--offline-seconds` if the
+deployment uses a worker heartbeat threshold other than 45 seconds. The
+staging rollout verifier grants above include the columns this command
+reads from `audit_logs` and `servers`.
+
+The command checks an unverified heartbeat and a subsequent verified
+heartbeat for the same worker generation and invalidation. The recovery
+must report a fresh verification for the selected network input. A passing
+report also requires a recent healthy heartbeat and local scheduling
+enabled. The audit records contain the changed input names, generation
+and timestamps. Keep separate host evidence for actual broker admission,
+workload containment and network isolation.
+
+Exit `0` means passed, `1` means conflicting or incomplete transition
+evidence, `2` means invalid input or database access failure, and `3` means
+the change, recovery, or healthy heartbeat is pending. A change and recovery
+that finish between heartbeats provide insufficient evidence for this check.
