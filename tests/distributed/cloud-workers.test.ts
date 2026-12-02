@@ -57,6 +57,8 @@ it.skipIf(!url)(
       owned = true,
       expensive = true,
       undersized = false;
+    let loseDeletionReply = true;
+    let deletionEvent: object | undefined;
     let duringProviderChecks: (() => Promise<unknown>) | undefined;
     let remote: { label: string; tags: string[]; status: string } | undefined;
     const rule = {
@@ -126,10 +128,43 @@ it.skipIf(!url)(
             data: exists ? [providerInstance()] : [],
           });
         }
+        case "/account/events": {
+          expect(JSON.parse(headers.get("x-filter")!)).toEqual({
+            action: "linode_delete",
+            "+order_by": "created",
+            "+order": "desc",
+          });
+          if (!deletionEvent) return new Response(null, { status: 403 });
+          const page = Number(endpoint.searchParams.get("page"));
+          expect(endpoint.searchParams.get("page_size")).toBe("100");
+          const event = {
+            id: 901,
+            action: "linode_delete",
+            status: "finished",
+            created: new Date().toISOString().slice(0, 19),
+            entity: { id: 123, type: "linode", label: remote!.label },
+            ...deletionEvent,
+          };
+          return Response.json({
+            page,
+            pages: 2,
+            data: page === 1 ? [] : [event],
+          });
+        }
         case "/linode/instances/123":
           if (method === "DELETE") {
             expect(remote?.status).toBe("offline");
+            const persisted = await db.pool.query(
+              "SELECT value->>'deletionIntentAt' AS intent FROM scheduler_state WHERE value->>'instanceId'='123' AND value->>'state'='retiring'",
+            );
+            expect(persisted.rows[0].intent).toMatch(/Z$/);
             exists = false;
+            if (loseDeletionReply) {
+              loseDeletionReply = false;
+              throw new Error(
+                "Linode completed the DELETE and lost the response",
+              );
+            }
             return Response.json({});
           }
           return exists
@@ -276,8 +311,37 @@ it.skipIf(!url)(
       await tick();
       expect(writes.at(-1)).toBe("POST /linode/instances/123/shutdown");
       await tick();
+      expect(writes.at(-1)).toBe("POST /linode/instances/123/shutdown");
+      await tick();
       expect(writes.at(-1)).toBe("DELETE /linode/instances/123");
+      expect((await view()).body.operation.state).toBe("retiring");
+      const writesAfterDelete = writes.length;
+      await tick();
+      expect((await view()).body.operation).toMatchObject({
+        state: "retiring",
+        issue: expect.stringContaining("Events read access"),
+      });
+      for (const event of [
+        { status: "started" },
+        { created: "2020-01-01T00:00:00" },
+        { entity: { id: 124, type: "linode", label: remote!.label } },
+        { entity: { id: 123, type: "linode", label: "other-worker" } },
+      ]) {
+        deletionEvent = event;
+        await tick();
+        expect((await view()).body.operation.state).toBe("retiring");
+      }
+      deletionEvent = {};
+      await tick();
       expect((await view()).body.operation.state).toBe("retired");
+      expect(writes).toHaveLength(writesAfterDelete);
+      const retirementAudit = await db.pool.query(
+        "SELECT detail FROM audit_logs WHERE action='cloud.worker.retired' AND target=$1",
+        [server],
+      );
+      expect(retirementAudit.rows).toEqual([
+        { detail: { instanceId: 123, providerEventId: 901 } },
+      ]);
       expect(exists).toBe(false);
       await post("/api/v1/servers/" + spare + "/cloud-worker", {
         ...create,
@@ -648,6 +712,8 @@ it.skipIf(!url)(
       await retireIdle();
       expect(writes).toHaveLength(beforeRetirement);
       await setPause(false);
+      await retireIdle();
+      expect(writes.at(-1)).toBe("POST /linode/instances/123/shutdown");
       await retireIdle();
       expect(writes.at(-1)).toBe("POST /linode/instances/123/shutdown");
       await retireIdle();

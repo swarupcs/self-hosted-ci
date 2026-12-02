@@ -175,6 +175,17 @@ provider retirement waits. An administrator can restore the policy or
 confirm **Retire Linode worker** to complete the operation. A slot remains
 reserved when provider deletion cannot be confirmed.
 
+The controller records deletion intent before sending the provider request.
+If the reply is lost, it can release the slot once the reviewed Linode account
+returns 404 for the exact VM and its Events API reports a completed
+`linode_delete` event for the same ID and label after retirement intent.
+The provisioning credential needs Events read access (`events:read_only`
+for OAuth) for this recovery path. An accessible, matching completed event
+is needed when a deletion reply is missing. The controller checks the
+latest three pages of filtered events and records the matching event ID
+in the audit log. Review the provider operation when those reads cannot
+confirm the deletion.
+
 ## Enroll a managed Linode over SSH
 
 This optional path uses the same scoped, 15-minute one-time enrollment
