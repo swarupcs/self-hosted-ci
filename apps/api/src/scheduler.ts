@@ -1,3 +1,4 @@
+import { QueuedWorkflowCompatibility } from "./queued-workflow-compatibility.js";
 import { randomBytes, randomUUID } from "node:crypto";
 import type { PoolClient } from "pg";
 import type { DB } from "@self-hosted-ci/database";
@@ -95,6 +96,7 @@ export function workerHealth(worker: WorkerReport, offlineSeconds: number) {
 
 export class Scheduler {
   readonly offlineSeconds: number;
+  private readonly compatibility: QueuedWorkflowCompatibility;
   constructor(
     readonly db: DB,
     readonly github: GitHub,
@@ -102,6 +104,7 @@ export class Scheduler {
     options: { offlineSeconds?: number } = {},
   ) {
     this.offlineSeconds = options.offlineSeconds ?? 45;
+    this.compatibility = new QueuedWorkflowCompatibility(github);
   }
   get instance() {
     return this.github.c?.instance?.name ?? "personal-ci";
@@ -206,6 +209,7 @@ export class Scheduler {
       };
     });
     const served = new Set<string>();
+    const workflowBudget = { remaining: 1 };
     const waitingRepos = new Set(jobs.map((j) => String(j.repo_id)));
     for (const job of jobs) {
       try {
@@ -291,6 +295,11 @@ export class Scheduler {
           await this.decide(job.id, selection.reason ?? "No server available");
           continue;
         }
+        const unsupported = await this.compatibility.check(job, workflowBudget);
+        if (unsupported) {
+          await this.decide(job.id, unsupported, true);
+          continue;
+        }
         let last =
           "No candidate server has an approved verified image for these labels";
         let scheduled = false;
@@ -374,7 +383,8 @@ export class Scheduler {
       const current = (
         await c.query(
           `SELECT (${privateAdmission} AND ${runAfterRepositoryReview}) AS eligible,r.policy,r.metadata AS repo_metadata,wr.workflow_id,wr.branch,wr.event,
-                  wr.head_repo_id,j.labels
+                  wr.head_repo_id,j.labels,j.repo_id,r.name AS repo_name,
+                  j.metadata,wr.metadata AS run_metadata
              FROM jobs j JOIN repositories r ON r.id=j.repo_id
              JOIN workflow_runs wr ON wr.id=j.run_id
             WHERE j.id=$1 AND j.repo_id=$2 AND j.attempt=$3
@@ -384,6 +394,8 @@ export class Scheduler {
         )
       ).rows[0];
       if (!current) return "GitHub job state changed before reservation";
+      const unsupported = this.compatibility.known(current);
+      if (unsupported) return unsupported;
       const policy = policySchema.safeParse(current.policy);
       if (
         !policy.success ||

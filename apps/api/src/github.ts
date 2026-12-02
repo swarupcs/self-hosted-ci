@@ -72,6 +72,7 @@ type WorkflowRun = Pick<
 > & {
   id: number | bigint;
   workflow_id: number | bigint;
+  path?: string;
   head_repository?: { id: number | bigint } | null;
 };
 type GithubJob = Awaited<
@@ -122,6 +123,7 @@ export class GitHubSync {
         created_at: run.created_at,
         updated_at: run.updated_at,
         head_sha: run.head_sha,
+        path: run.path,
       },
     };
     await this.db.orm
