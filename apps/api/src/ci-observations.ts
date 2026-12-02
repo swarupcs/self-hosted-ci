@@ -1,7 +1,4 @@
-import {
-  privateAdmission,
-  runAfterRepositoryReview,
-} from "./repository-policy.js";
+import { privateRunAfterReview } from "./repository-policy.js";
 import { createHash } from "node:crypto";
 import express from "express";
 import { SaxesParser } from "saxes";
@@ -117,17 +114,17 @@ type ObservationRun = {
   policy: unknown;
 };
 
-function permitsObservations(run: ObservationRun) {
-  const policy = policySchema.safeParse(run.policy);
-  return (
+function observationPolicy(run: ObservationRun) {
+  const policy = policySchema.safeParse(run.policy).data;
+  if (
     run.eligible &&
-    policy.success &&
-    policy.data.trusted &&
-    policy.data.enabled &&
-    !policy.data.paused &&
-    policy.data.branches.includes(run.branch) &&
-    policy.data.events.some((event) => event === run.event)
-  );
+    policy?.trusted &&
+    policy.enabled &&
+    !policy.paused &&
+    policy.branches.includes(run.branch) &&
+    policy.events.some((event) => event === run.event)
+  )
+    return policy;
 }
 
 export function observationIngress(db: DB, env: Environment): express.Router {
@@ -168,7 +165,7 @@ export function observationIngress(db: DB, env: Environment): express.Router {
         );
         const run = (
           await client.query<ObservationRun>(
-            `SELECT wr.attempt,wr.branch,wr.event,r.name,(${privateAdmission} AND ${runAfterRepositoryReview}) AS eligible,r.policy
+            `SELECT wr.attempt,wr.branch,wr.event,r.name,(${privateRunAfterReview}) AS eligible,r.policy
             FROM workflow_runs wr JOIN repositories r ON r.id=wr.repo_id
             WHERE wr.id=$1 AND wr.repo_id=$2 AND wr.head_repo_id=r.id
             FOR SHARE OF wr,r`,
@@ -182,7 +179,7 @@ export function observationIngress(db: DB, env: Environment): express.Router {
             run.name.toLowerCase() ||
           claims.ref !== "refs/heads/" + run.branch ||
           claims.event_name !== run.event ||
-          !permitsObservations(run)
+          !observationPolicy(run)
         )
           throw new HttpError(
             403,
@@ -282,7 +279,7 @@ export function observationViews(db: DB): express.Router {
           }[];
         }
       >(
-        `SELECT j.attempt,wr.branch,wr.event,r.name,r.policy,(${privateAdmission} AND ${runAfterRepositoryReview}) AS eligible,
+        `SELECT j.attempt,wr.branch,wr.event,r.name,r.policy,true AS eligible,
           coalesce(l.logs,'[]'::json) AS logs
         FROM jobs j JOIN workflow_runs wr ON wr.id=j.run_id AND wr.repo_id=j.repo_id AND wr.attempt=j.attempt
         JOIN repositories r ON r.id=j.repo_id AND wr.head_repo_id=r.id
@@ -296,11 +293,11 @@ export function observationViews(db: DB): express.Router {
           ) batch
         ) l ON true
         WHERE j.id=$1 AND j.attempt=$2 AND j.metadata->>'execution_visibility'='private'
-          AND j.metadata ? 'check_run_id' AND ${privateAdmission} AND ${runAfterRepositoryReview}`,
+          AND j.metadata ? 'check_run_id' AND ${privateRunAfterReview}`,
         [jobId, attempt, after],
       )
     ).rows[0];
-    if (!snapshot || !permitsObservations(snapshot))
+    if (!snapshot || !observationPolicy(snapshot))
       throw notFound("Job observations are unavailable for this attempt");
     res.set("Cache-Control", "no-store").json({
       attempt,
@@ -319,31 +316,74 @@ export function observationViews(db: DB): express.Router {
         attempt: z.coerce.number().int().min(1).max(10_000).optional(),
       })
       .parse(req.query);
-    const run = (
-      await db.pool.query(
-        "SELECT id,attempt,repo_id,workflow_id,metadata->>'head_sha' AS commit FROM workflow_runs WHERE id=$1",
-        [runId],
-      )
-    ).rows[0];
-    if (!run) throw notFound("Workflow run not found");
-    const attempt = query.attempt ?? run.attempt;
-    const [logs, reports] = await Promise.all([
-      db.pool.query(
-        "SELECT id,source,payload->>'text' AS text,created_at FROM ci_observations WHERE run_id=$1 AND attempt=$2 AND kind='log' AND NOT (payload ? 'job_id') AND id>$3 ORDER BY id LIMIT 25",
-        [runId, attempt, query.after],
-      ),
-      db.pool.query(
-        `SELECT o.run_id,o.attempt,o.source,o.payload FROM ci_observations o
-         JOIN workflow_runs wr ON wr.id=o.run_id WHERE wr.repo_id=$1 AND wr.workflow_id IS NOT DISTINCT FROM $2::bigint
-         AND (o.run_id=$3 OR ($4::text IS NOT NULL AND wr.metadata->>'head_sha'=$4)) AND o.kind='junit'
+    const { attempt, commit, logs, reports } = await transaction(
+      db,
+      async (client) => {
+        await client.query(
+          "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY",
+        );
+        const {
+          rows: [run],
+        } = await client.query<
+          ObservationRun & {
+            repo_id: string;
+            workflow_id: string | null;
+            commit: string | null;
+          }
+        >(
+          `SELECT wr.attempt,wr.repo_id,wr.workflow_id,wr.metadata->>'head_sha' AS commit,
+          wr.branch,wr.event,r.name,r.policy,true AS eligible
+         FROM workflow_runs wr JOIN repositories r ON r.id=wr.repo_id
+         WHERE wr.id=$1 AND ${privateRunAfterReview}`,
+          [runId],
+        );
+        const policy = run && observationPolicy(run);
+        if (
+          !policy ||
+          !run ||
+          (query.attempt !== undefined && query.attempt > run.attempt)
+        )
+          throw notFound("Run observations are unavailable for this attempt");
+        const attempt = query.attempt ?? run.attempt;
+        const logs = await client.query(
+          "SELECT id,source,payload->>'text' AS text,created_at FROM ci_observations WHERE run_id=$1 AND attempt=$2 AND kind='log' AND NOT (payload ? 'job_id') AND id>$3 ORDER BY id LIMIT 25",
+          [runId, attempt, query.after],
+        );
+        const reports = await client.query<{
+          run_id: string;
+          attempt: number;
+          source: string;
+          payload: { cases: Case[] };
+        }>(
+          `SELECT o.run_id,o.attempt,o.source,o.payload FROM ci_observations o
+         JOIN workflow_runs wr ON wr.id=o.run_id JOIN repositories r ON r.id=wr.repo_id
+         WHERE wr.repo_id=$1 AND wr.workflow_id IS NOT DISTINCT FROM $2::bigint
+           AND ${privateRunAfterReview}
+           AND wr.branch=ANY($6::text[]) AND wr.event=ANY($7::text[])
+           AND (o.run_id=$3 OR ($4::text IS NOT NULL AND wr.metadata->>'head_sha'=$4)) AND o.kind='junit'
          ORDER BY (o.run_id=$3 AND o.attempt=$5) DESC,o.created_at DESC LIMIT 32`,
-        [run.repo_id, run.workflow_id, runId, run.commit, attempt],
-      ),
-    ]);
+          [
+            run.repo_id,
+            run.workflow_id,
+            runId,
+            run.commit,
+            attempt,
+            policy.branches,
+            policy.events,
+          ],
+        );
+        return {
+          attempt,
+          commit: run.commit,
+          logs: logs.rows,
+          reports: reports.rows,
+        };
+      },
+    );
     const candidates = new Map<string, Map<string, string>>();
     const reportsForAttempt = [];
-    for (const report of reports.rows) {
-      const cases = report.payload.cases as Case[];
+    for (const report of reports) {
+      const { cases } = report.payload;
       if (report.run_id === runId && report.attempt === attempt) {
         reportsForAttempt.push({
           source: report.source,
@@ -371,10 +411,10 @@ export function observationViews(db: DB): express.Router {
         candidates.set(key, attempts);
       }
     }
-    res.json({
+    res.set("Cache-Control", "no-store").json({
       attempt,
-      logs: logs.rows,
-      cursor: logs.rows.at(-1)?.id ?? query.after,
+      logs,
+      cursor: logs.at(-1)?.id ?? query.after,
       reports: reportsForAttempt.map((report) => ({
         ...report,
         failures: report.failures.map((test) => {
@@ -382,7 +422,7 @@ export function observationViews(db: DB): express.Router {
           return {
             ...test,
             suspectedFlaky:
-              !!run.commit &&
+              !!commit &&
               [...(observations?.entries() ?? [])].some(
                 ([key, outcome]) =>
                   key !== runId + "/" + attempt && outcome === "passed",
