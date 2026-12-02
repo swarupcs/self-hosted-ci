@@ -1,4 +1,8 @@
 "use client";
+import {
+  RepositoryPreviews,
+  RepositoryOwnerAlerts,
+} from "./repository-automation";
 import { useState } from "react";
 import Link from "next/link";
 import { useQuery } from "@tanstack/react-query";
@@ -307,6 +311,8 @@ export function RepositoryDetail({ id }: { id: string }) {
                   View runs and jobs
                 </Link>
               </section>
+              <RepositoryPreviews id={id} />
+              <RepositoryOwnerAlerts id={id} />
               <EffectiveRepositoryPolicy id={id} />
             </>,
           ],

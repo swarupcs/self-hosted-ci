@@ -1,4 +1,5 @@
 "use client";
+import { RunComparison, SavedRunButton } from "./run-investigation";
 import Link from "next/link";
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
@@ -20,6 +21,7 @@ import {
 
 import { explainWait, JobWaiting } from "../job-waiting";
 import { CiObservations } from "./ci-observations";
+import { TestShards } from "./test-shards";
 import { RegressionReport, ReleaseVerification } from "./github-insights";
 import { JobIntelligence } from "./failures";
 import { BuildProvenance } from "./provenance";
@@ -296,7 +298,10 @@ export function RunDetail({ id }: { id: string }) {
           )}
         </p>
       </div>
-      <RunActions row={r} prominent />
+      <div className="actions">
+        <RunActions row={r} prominent />
+        {r.investigation_available && <SavedRunButton id={id} />}
+      </div>
       <OperationStates target={String(id)} />
       {m.head_sha && <AffectedProjects id={id} />}
       <CiObservations
@@ -329,6 +334,19 @@ export function RunDetail({ id }: { id: string }) {
             ),
           ],
           ["Regression report", <RegressionReport id={id} />],
+          ...(r.investigation_available
+            ? [
+                [
+                  "Compare runs",
+                  <RunComparison
+                    key={id + ":" + r.attempt}
+                    id={id}
+                    attempt={r.attempt}
+                  />,
+                ] as [string, React.ReactNode],
+              ]
+            : []),
+          ["Test shards", <TestShards id={id} />],
           ["Release verification", <ReleaseVerification id={id} />],
           [
             "Attempts",

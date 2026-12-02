@@ -105,6 +105,10 @@ export const envSchema = z.object({
     .string()
     .regex(/^\d{1,18}(,\d{1,18})*$/)
     .optional(),
+  CI_AUTOSCALE: z.string().max(8000).optional(),
+  VERCEL_PREVIEW_TOKEN: z.string().min(1).max(1000).optional(),
+  CI_PREVIEW: z.string().max(12000).optional(),
+  CI_OWNER_ALERTS: z.string().max(16000).optional(),
   BLOCKED_CHECKS_REPOS: z
     .string()
     .regex(/^\d{1,18}(,\d{1,18})*$/)

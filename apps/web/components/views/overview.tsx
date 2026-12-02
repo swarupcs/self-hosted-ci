@@ -1,4 +1,5 @@
 "use client";
+import { SetupChecklist } from "./ci-readiness";
 import Link from "next/link";
 import { ArrowUpRight } from "lucide-react";
 import dynamic from "next/dynamic";
@@ -34,6 +35,7 @@ export function Overview() {
           Manage servers <ArrowUpRight size={15} aria-hidden />
         </Link>
       </nav>
+      <SetupChecklist />
       {d.attention && (
         <section className="panel" aria-labelledby="attention-title">
           <h2 id="attention-title">Needs attention</h2>

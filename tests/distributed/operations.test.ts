@@ -3,7 +3,11 @@ import { randomUUID, generateKeyPairSync, createHmac } from "node:crypto";
 import { mkdtemp, writeFile, rm, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { database, migrate } from "../../packages/database/src/index.js";
+import {
+  database,
+  loadMigrations,
+  migrate,
+} from "../../packages/database/src/index.js";
 import { createApp } from "../../apps/api/src/app.js";
 import { passwordHash, hash, cipher } from "../../apps/api/src/crypto.js";
 import { config } from "../fixtures.js";
@@ -86,9 +90,16 @@ describe.skipIf(!url)("extended PostgreSQL operations", () => {
       .set("X-CSRF-Token", csrf)
       .send(body);
   it("upgrades, records checksums and refuses migration tampering", async () => {
+    const expected = (await loadMigrations()).map(
+      ({ version, name, checksum }) => ({ version, name, checksum }),
+    );
     expect(
-      (await db.pool.query("SELECT * FROM schema_migrations")).rows,
-    ).toHaveLength(13); // Three legacy migrations and ten Drizzle migrations.
+      (
+        await db.pool.query(
+          "SELECT version,name,checksum FROM schema_migrations ORDER BY version",
+        )
+      ).rows,
+    ).toEqual(expected);
     await migrate(db);
     await db.pool.query(
       "UPDATE schema_migrations SET checksum='tampered' WHERE version=2",

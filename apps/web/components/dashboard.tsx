@@ -1,4 +1,5 @@
 "use client";
+import { SavedRuns } from "./views/run-investigation";
 import {
   Fragment,
   useId,
@@ -1129,6 +1130,13 @@ function Content({ section, id }: { section: string; id?: string }) {
       );
     case "scheduling":
       return <Scheduling />;
+    case "runs":
+      return (
+        <>
+          <SavedRuns />
+          <List section={section} />
+        </>
+      );
     case "failures":
       return <FailureIntelligence />;
     case "analytics":

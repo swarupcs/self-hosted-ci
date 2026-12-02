@@ -2,6 +2,49 @@ type Auth =
   "public" | "session" | "session+recent" | "agent" | "signature" | "operator";
 const routes: [method: string, path: string, auth: Auth, summary: string][] = [
   ["get", "/health/live", "public", "Liveness probe"],
+  ["get", "/api/v1/setup/readiness", "session", "CI setup checklist"],
+  [
+    "get",
+    "/api/v1/scheduling/triage",
+    "session",
+    "Queue causes and oldest eligible jobs",
+  ],
+  [
+    "get",
+    "/api/v1/runs/{id}/comparison/options",
+    "session",
+    "Recent comparable workflow attempts",
+  ],
+  [
+    "get",
+    "/api/v1/runs/{id}/comparison",
+    "session",
+    "Compare job outcomes and timings across two attempts",
+  ],
+  [
+    "get",
+    "/api/v1/saved-runs",
+    "session",
+    "List the administrator's saved workflow runs",
+  ],
+  [
+    "put",
+    "/api/v1/saved-runs/{id}",
+    "session",
+    "Save a workflow run for the signed-in administrator",
+  ],
+  [
+    "delete",
+    "/api/v1/saved-runs/{id}",
+    "session",
+    "Remove a saved workflow run",
+  ],
+  [
+    "get",
+    "/api/v1/incidents/{id}/report.md",
+    "session",
+    "Download the private incident timeline as Markdown",
+  ],
   [
     "get",
     "/health/ready",

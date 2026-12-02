@@ -12,6 +12,7 @@ import {
 import { image } from "@self-hosted-ci/shared";
 import type { cipher } from "./crypto.js";
 import { enqueue, audit } from "./queue.js";
+import { privateAdmission } from "./repository-policy.js";
 import { conflict } from "./errors.js";
 import { signPolicy, policyPublicKey } from "./policy.js";
 export function operations(
@@ -554,7 +555,10 @@ export function operations(
     }
     const row = (
       await db.pool.query(
-        `SELECT ${q.columns} FROM ${q.table} WHERE ${q.key}::text=$1`,
+        kind === "runs"
+          ? `SELECT wr.*,coalesce(wr.head_repo_id=r.id AND ${privateAdmission},false) AS investigation_available
+             FROM workflow_runs wr JOIN repositories r ON r.id=wr.repo_id WHERE wr.id::text=$1`
+          : `SELECT ${q.columns} FROM ${q.table} WHERE ${q.key}::text=$1`,
         [z.string().max(200).parse(req.params.id)],
       )
     ).rows[0];

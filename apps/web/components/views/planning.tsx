@@ -1,7 +1,8 @@
 "use client";
 
 import { useState } from "react";
-import { Editor } from "../ui";
+import { useQuery } from "@tanstack/react-query";
+import { Editor, Failure } from "../ui";
 import { request } from "../../lib/api";
 import { useServerOptions } from "./repositories";
 
@@ -33,7 +34,91 @@ type Report = {
 const number = (n: number | null) =>
   n === null ? "Unavailable" : n.toFixed(1);
 
+type CapacityForecast = {
+  state: "insufficient-data" | "at-limit" | "no-crossing" | "projected";
+  expectedAt: string | null;
+};
+type AutoscaleDecision = {
+  action: "park" | "resume" | "hold";
+  worker: string | null;
+  reason: string;
+  hourlyCents: number;
+  budgetCents: number;
+  apply: boolean;
+  forecasts: {
+    worker: string;
+    cpu: CapacityForecast;
+    memory: CapacityForecast;
+  }[];
+};
+function limitForecast(forecast: CapacityForecast) {
+  if (forecast.expectedAt)
+    return "limit expected " + new Date(forecast.expectedAt).toLocaleString();
+  return {
+    "insufficient-data": "needs more data",
+    "at-limit": "at limit",
+    "no-crossing": "within limit for the next 7 days",
+    projected: "limit projected",
+  }[forecast.state];
+}
+function AutoScaling() {
+  const q = useQuery<{
+    configured: boolean;
+    decision: AutoscaleDecision | null;
+  }>({
+    queryKey: ["autoscaling"],
+    queryFn: () => request("planning/autoscaling"),
+    refetchInterval: 60000,
+  });
+  const d = q.data?.decision;
+  if (q.error) return <Failure error={q.error} retry={() => q.refetch()} />;
+  if (!q.data?.configured) return null;
+  return (
+    <section className="panel">
+      <h2>Runner autoscaling</h2>
+      {d ? (
+        <>
+          <p>
+            {d.apply ? "Automatic changes enabled" : "Recommendation only"} ·
+            Pool cost before decision {d.hourlyCents} of {d.budgetCents}{" "}
+            cents/hour.
+          </p>
+          <p>
+            {d.action === "hold"
+              ? "Hold capacity"
+              : (d.action === "resume" ? "Resume " : "Park ") + d.worker}{" "}
+            · {d.reason}
+          </p>
+          {!!d.forecasts?.length && (
+            <details>
+              <summary>Capacity forecasts</summary>
+              <ul className="list">
+                {d.forecasts.map((f) => (
+                  <li key={f.worker}>
+                    {f.worker} · CPU {limitForecast(f.cpu)} · Memory{" "}
+                    {limitForecast(f.memory)}
+                  </li>
+                ))}
+              </ul>
+            </details>
+          )}
+        </>
+      ) : (
+        <p>Waiting for an assessment in automatic scheduling mode.</p>
+      )}
+    </section>
+  );
+}
 export function Planning() {
+  return (
+    <>
+      <AutoScaling />
+      <ScenarioReplay />
+    </>
+  );
+}
+
+function ScenarioReplay() {
   const [report, setReport] = useState<Report>();
   const serverOptions = useServerOptions();
   const workers = serverOptions.serverId ?? [];
