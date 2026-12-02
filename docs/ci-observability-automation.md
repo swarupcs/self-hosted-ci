@@ -35,6 +35,14 @@ the API and dashboard before pinning the updated observation action. The
 default `log-scope: run` keeps excerpts in the run view, and JUnit reports
 always remain in the run view. Use a separate source for each JUnit shard.
 
+Run and job observations require current access to the reviewed private
+repository and a permitted branch and event. A repository visibility or
+trust change blocks reads until the controller verifies the repository again.
+Data from runs before a trust reset stays out of the observation views,
+same-commit comparisons, test shard samples, and CI health flake reports.
+The dashboard clears the displayed observations when a refresh fails or the
+section closes.
+
 Use this action with reviewed commands and register any explicit masks
 inside the command before emitting output. It masks registered values
 within the wrapped command and drops oversized or truncated lines. The

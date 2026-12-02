@@ -877,6 +877,29 @@ test.describe("dashboard with real isolated PostgreSQL API", () => {
     await expect(
       page.getByText("Disabled. Deterministic reports are available."),
     ).toBeVisible();
+
+    await db.pool.query(
+      "UPDATE workflow_runs SET status='in_progress' WHERE id=90",
+    );
+    await db.pool.query(
+      "INSERT INTO ci_observations(run_id,attempt,kind,source,key,payload) VALUES(90,1,'log','typecheck','run-output',$1)",
+      [{ text: "Selected run output" }],
+    );
+    await page.goto("/runs/90");
+    await page
+      .getByText("Streamed step output and JUnit results", { exact: true })
+      .click();
+    const runOutput = page.getByText("[typecheck] Selected run output");
+    await expect(runOutput).toBeVisible();
+    await db.pool.query("UPDATE repositories SET metadata=$1 WHERE id=9", [
+      { visibilityPending: true },
+    ]);
+    await expect(
+      page
+        .getByRole("alert")
+        .filter({ hasText: "Could not read CI observations." }),
+    ).toBeVisible();
+    await expect(runOutput).toHaveCount(0);
   });
 
   test("sets up two-step sign-in and signs in with a recovery code", async ({

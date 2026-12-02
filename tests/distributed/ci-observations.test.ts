@@ -23,7 +23,7 @@ import { database, migrate } from "../../packages/database/src/index.js";
 const failed =
   '<testsuites><testsuite name="suite"><testcase classname="repo" name="works" time="0.02"><failure>never-store-this</failure></testcase></testsuite></testsuites>';
 const passed =
-  '<testsuite name="suite"><testcase classname="repo" name="works"/></testsuite>';
+  '<testsuite name="suite"><testcase classname="repo" name="works" time="0.02"/></testsuite>';
 const policy = {
   trusted: true,
   enabled: true,
@@ -111,8 +111,15 @@ it.skipIf(!url)(
         [policy],
       );
       await db.pool.query(
-        "INSERT INTO workflow_runs(id,repo_id,attempt,status,branch,event,head_repo_id,metadata) VALUES(71,13,1,'in_progress','main','push',13,$1),(72,13,1,'completed','main','push',13,$1)",
-        [{ head_sha: "a".repeat(40) }],
+        "INSERT INTO workflows(id,repo_id,name,path,state) VALUES(5,13,'test','.github/workflows/test.yml','active')",
+      );
+      const revision = { head_sha: "a".repeat(40) };
+      await db.pool.query(
+        "INSERT INTO workflow_runs(id,repo_id,workflow_id,attempt,status,conclusion,branch,event,head_repo_id,metadata) VALUES(71,13,5,1,'in_progress',NULL,'main','push',13,$1),(72,13,5,1,'completed','success','main','push',13,$2)",
+        [
+          { ...revision, created_at: "2026-01-03T00:00:00Z" },
+          { ...revision, created_at: "2026-01-01T00:00:00Z" },
+        ],
       );
       const { publicKey, privateKey } = generateKeyPairSync("rsa", {
         modulusLength: 2048,
@@ -140,6 +147,12 @@ it.skipIf(!url)(
       const { default: request } =
         await import("../../apps/api/node_modules/supertest/index.js");
       const client = request(app);
+      const get = (path: string) =>
+        client
+          .get("/api/v1/" + path)
+          .set("Cookie", "ci_session=observer-session");
+      const runLogs = (run = 71, search = "") =>
+        get(`runs/${run}/observations${search}`);
       const send = (
         run: string,
         data: Record<string, unknown>,
@@ -285,6 +298,7 @@ it.skipIf(!url)(
         'UPDATE repositories SET metadata=\'{"visibility":"public"}\' WHERE id=13',
       );
       await getLogs(901).expect(404);
+      await runLogs().expect(404);
       await db.pool.query("UPDATE repositories SET metadata='{}' WHERE id=13");
       const refreshed = job(901, 9101);
       await inventory.persistJob(13, 71, 2, {
@@ -311,16 +325,56 @@ it.skipIf(!url)(
       expect((await client.get("/api/v1/runs/71/observations")).status).toBe(
         401,
       );
-      const observed = await client
-        .get("/api/v1/runs/71/observations")
-        .set("Cookie", "ci_session=observer-session");
-      expect(observed.status).toBe(200);
+      const observed = await runLogs()
+        .expect("Cache-Control", "no-store")
+        .expect(200);
       expect(observed.body.logs).toHaveLength(1);
       expect(observed.body.logs[0].text).not.toContain("disposable-secret");
       expect(observed.body.reports[0].failures[0]).toMatchObject({
         suspectedFlaky: true,
         observations: 2,
       });
+      const shards = (run = 71) => get(`runs/${run}/test-shards`);
+      expect(
+        (await shards().expect("Cache-Control", "no-store").expect(200)).body,
+      ).toMatchObject({ sampleRuns: 1, totalTests: 1 });
+      await runLogs(71, "?attempt=2").expect(404);
+      for (const change of [
+        { metadata: { visibilityPending: true }, policy },
+        { metadata: { installed: false }, policy },
+        { metadata: {}, policy: { ...policy, trusted: false } },
+        { metadata: {}, policy: { ...policy, branches: ["release"] } },
+        { metadata: {}, policy: { ...policy, events: ["workflow_dispatch"] } },
+      ]) {
+        await db.pool.query(
+          "UPDATE repositories SET metadata=$1,policy=$2 WHERE id=13",
+          [change.metadata, change.policy],
+        );
+        await runLogs().expect(404);
+      }
+      await db.pool.query(
+        "UPDATE repositories SET metadata=$1,policy=$2 WHERE id=13",
+        [{ trustInvalidatedAt: "2026-01-02T00:00:00Z" }, policy],
+      );
+      await runLogs(72).expect(404);
+      await shards(72).expect(404);
+      expect((await shards().expect(200)).body).toMatchObject({
+        sampleRuns: 0,
+        totalTests: 0,
+      });
+      const reviewed = await runLogs().expect(200);
+      expect(reviewed.body.reports[0].failures[0]).toMatchObject({
+        suspectedFlaky: false,
+        observations: 1,
+      });
+      await db.pool.query("UPDATE repositories SET metadata='{}' WHERE id=13");
+      await db.pool.query(
+        "UPDATE workflow_runs SET branch='unreviewed' WHERE id=72",
+      );
+      expect(
+        (await runLogs().expect(200)).body.reports[0].failures[0],
+      ).toMatchObject({ suspectedFlaky: false });
+      await db.pool.query("UPDATE workflow_runs SET branch='main' WHERE id=72");
       const server = randomUUID(),
         profile = randomUUID(),
         runner = "personal-ci-13-personal-ci-amd64-abcdef123456";

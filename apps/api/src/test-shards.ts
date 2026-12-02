@@ -1,8 +1,8 @@
 import express from "express";
 import { z } from "zod";
-import type { DB } from "@self-hosted-ci/database";
+import { transaction, type DB } from "@self-hosted-ci/database";
 import { notFound } from "./errors.js";
-import { privateAdmission } from "./repository-policy.js";
+import { privateRunAfterReview } from "./repository-policy.js";
 
 type Test = { id: string; name: string; seconds: number };
 const sampleCase = z.object({
@@ -60,35 +60,40 @@ export function shardRoutes(db: DB): express.Router {
           .optional(),
       })
       .parse(req.query);
-    const run = (
-      await db.pool.query<{
+    const { run, samples } = await transaction(db, async (client) => {
+      await client.query(
+        "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY",
+      );
+      const {
+        rows: [run],
+      } = await client.query<{
         repo_id: string;
         workflow_id: string | null;
         branch: string;
       }>(
         `SELECT wr.repo_id::text,wr.workflow_id::text,coalesce(r.metadata->>'default_branch','main') AS branch
-       FROM workflow_runs wr JOIN repositories r ON r.id=wr.repo_id WHERE wr.id=$1 AND ${privateAdmission}`,
+       FROM workflow_runs wr JOIN repositories r ON r.id=wr.repo_id WHERE wr.id=$1 AND ${privateRunAfterReview}`,
         [id],
-      )
-    ).rows[0];
-    if (!run) throw notFound("Private workflow run unavailable");
-    const samples = (
-      await db.pool.query<{
+      );
+      if (!run) throw notFound("Private workflow run unavailable");
+      const { rows: samples } = await client.query<{
         run_id: string;
         source: string;
         payload: { cases?: unknown[] };
       }>(
         `WITH recent AS (
-         SELECT wr.id,wr.attempt FROM workflow_runs wr WHERE wr.repo_id=$1 AND wr.workflow_id=$2
-         AND wr.branch=$3 AND wr.head_repo_id=wr.repo_id AND wr.event='push'
+         SELECT wr.id,wr.attempt FROM workflow_runs wr JOIN repositories r ON r.id=wr.repo_id
+         WHERE wr.repo_id=$1 AND wr.workflow_id=$2 AND ${privateRunAfterReview}
+         AND wr.branch=$3 AND wr.event='push'
          AND wr.status='completed' AND wr.conclusion='success' AND wr.updated_at>=now()-interval '30 days'
          ORDER BY wr.updated_at DESC,wr.id DESC LIMIT 10
        )
        SELECT o.run_id::text,o.source,o.payload FROM recent r JOIN ci_observations o ON o.run_id=r.id AND o.attempt=r.attempt
        WHERE o.kind='junit' AND ($4::text IS NULL OR o.source=$4) ORDER BY o.created_at DESC LIMIT 60`,
         [run.repo_id, run.workflow_id, run.branch, query.source ?? null],
-      )
-    ).rows;
+      );
+      return { run, samples };
+    });
     const perTest = new Map<
       string,
       { name: string; timings: Map<string, number> }
@@ -122,7 +127,7 @@ export function shardRoutes(db: DB): express.Router {
           2,
       };
     });
-    res.json({
+    res.set("Cache-Control", "no-store").json({
       branch: run.branch,
       sampleRuns: new Set(samples.map((row) => row.run_id)).size,
       sources: [...new Set(samples.map((row) => row.source))].sort(),

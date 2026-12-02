@@ -58,11 +58,9 @@ export function CiObservations({
           );
       } catch {
         if (stopped) return;
-        if (scope === "job") {
-          logs = [];
-          cursor = "0";
-          setData({ logs, reports: [] });
-        }
+        logs = [];
+        cursor = "0";
+        setData({ logs, reports: [] });
         setError(true);
         if (active) delay = setTimeout(() => void update(), 5000);
       }
@@ -78,7 +76,7 @@ export function CiObservations({
       onToggle={(e) => {
         const visible = e.currentTarget.open;
         setOpen(visible);
-        if (!visible && scope === "job") {
+        if (!visible) {
           setData({ logs: [], reports: [] });
           setError(false);
         }

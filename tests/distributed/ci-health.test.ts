@@ -290,6 +290,14 @@ it.skipIf(!url)(
         (await get("analytics/ci-health?repository=10").expect(200)).body
           .flakes,
       ).toEqual({ capped: true, tests: [] });
+      await db.pool.query(
+        "UPDATE repositories SET metadata=metadata || $1 WHERE id=10",
+        [{ trustInvalidatedAt: ago(1) }],
+      );
+      expect(
+        (await get("analytics/ci-health?repository=10").expect(200)).body
+          .flakes,
+      ).toEqual({ capped: false, tests: [] });
     } finally {
       await db.pool.end();
       await root.pool.query(`DROP SCHEMA IF EXISTS ${space} CASCADE`);

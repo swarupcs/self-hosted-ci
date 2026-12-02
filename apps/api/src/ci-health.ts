@@ -3,7 +3,10 @@ import { z } from "zod";
 import type { DB } from "@self-hosted-ci/database";
 import { markdownText } from "./report-markdown.js";
 import { notFound } from "./errors.js";
-import { privateAdmission } from "./repository-policy.js";
+import {
+  privateAdmission,
+  privateRunAfterReview,
+} from "./repository-policy.js";
 
 const day = 86_400_000;
 const range = z.enum(["7", "30"]).default("7").transform(Number);
@@ -141,7 +144,7 @@ async function flakyTests(
       FROM ci_observations o JOIN workflow_runs wr ON wr.id=o.run_id JOIN repositories r ON r.id=wr.repo_id
       JOIN workflow_run_attempts a ON a.run_id=o.run_id AND a.attempt=o.attempt AND a.status='completed'
       LEFT JOIN workflows w ON w.id=wr.workflow_id AND w.repo_id=r.id
-      WHERE o.created_at >= $1 AND o.created_at < $2 AND o.kind='junit' AND wr.attempt>1 AND ${owned} AND ($4::bigint IS NULL OR r.id=$4)
+      WHERE o.created_at >= $1 AND o.created_at < $2 AND o.kind='junit' AND wr.attempt>1 AND ${privateRunAfterReview} AND ($4::bigint IS NULL OR r.id=$4)
         AND wr.metadata->>'head_sha' ~ '^[a-fA-F0-9]{40}$'
         AND coalesce(a.metadata->>'head_sha',wr.metadata->>'head_sha')=wr.metadata->>'head_sha'
       ORDER BY o.created_at DESC,o.id DESC LIMIT $3+1
