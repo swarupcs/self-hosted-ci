@@ -471,7 +471,9 @@ export async function advanceWorkerRollout(
             id,
             current.original,
           ]);
-          await enqueue(c, crypt, id, worker.generation, { type: "RESUME" });
+          const resumeCommand = await enqueue(c, crypt, id, worker.generation, {
+            type: "RESUME",
+          });
           await c.query(
             `INSERT INTO scheduler_state(key,value) VALUES($1,$2)
              ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=now()`,
@@ -487,6 +489,15 @@ export async function advanceWorkerRollout(
           removeAttempt();
           await audit(c, "scheduler", "worker.rollout.completed_worker", id, {
             release: release.document.id,
+            commit: installed.commit,
+            version: installed.version,
+            sequence: release.document.sequence,
+            installedSequence: installed.sequence,
+            generation: current.generation,
+            command: current.command,
+            resumeCommand,
+            restoredState: current.original,
+            ...(rollout.rollbackFrom && { rollbackFrom: rollout.rollbackFrom }),
           });
           return;
         }
