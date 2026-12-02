@@ -460,7 +460,11 @@ export async function requestCloudForDemand(
       "scheduler",
       "cloud.worker.demand-requested",
       review.workerId,
-      { jobId: candidate.job.id, repositoryId: candidate.job.repo_id },
+      {
+        request: op.request,
+        jobId: candidate.job.id,
+        repositoryId: candidate.job.repo_id,
+      },
     );
   }
   return { name: worker.name as string };
@@ -998,7 +1002,10 @@ async function reconcileIdleRetirement(
   await revokeWorkerAccess(c, id);
   await save(c, id, { ...op, state: "retiring", issue: undefined });
   await audit(c, "scheduler", "cloud.worker.retirement-fenced", id, {
+    request: op.request,
     instanceId: op.instanceId,
+    drainCommandId: retirement.commandId,
+    generation: worker.generation + 1,
   });
   return true;
 }
@@ -1068,6 +1075,7 @@ export async function reconcileCloudWorkers(
       // Commit the submission intent before POST. Submitted operations never send another create request.
       await update({ state: "submitted", issue: undefined });
       await audit(c, "scheduler", "cloud.worker.submitted", id, {
+        request: op.request,
         label: label(op),
       });
       return op;
@@ -1144,7 +1152,9 @@ export async function reconcileCloudWorkers(
       const finish = async (providerEventId?: number) => {
         await update({ state: "retired", issue: undefined });
         await audit(c, "scheduler", "cloud.worker.retired", id, {
+          request: op.request,
           instanceId: op.instanceId,
+          automatic: !!op.retirement,
           ...(providerEventId && { providerEventId }),
         });
       };
@@ -1221,6 +1231,7 @@ export async function reconcileCloudWorkers(
       } else if (actual.status === "running") {
         await update({ state: "ready", issue: undefined });
         await audit(c, "scheduler", "cloud.worker.ready", id, {
+          request: op.request,
           instanceId: actual.id,
         });
       } else if (actual.status === "offline" && fresh(await server(c, id))) {

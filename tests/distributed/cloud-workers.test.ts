@@ -340,7 +340,16 @@ it.skipIf(!url)(
         [server],
       );
       expect(retirementAudit.rows).toEqual([
-        { detail: { instanceId: 123, providerEventId: 901 } },
+        {
+          detail: {
+            request: (await view()).body.operation.label.slice(
+              "ci-worker-".length,
+            ),
+            instanceId: 123,
+            automatic: false,
+            providerEventId: 901,
+          },
+        },
       ]);
       expect(exists).toBe(false);
       await post("/api/v1/servers/" + spare + "/cloud-worker", {
