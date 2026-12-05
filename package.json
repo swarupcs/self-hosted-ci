@@ -55,7 +55,7 @@
   "dependencies": {
     "@octokit/auth-app": "^8.2.0",
     "octokit": "^5.0.5",
-    "better-sqlite3": "^12.6.2",
+    "better-sqlite3": "^13.2.0",
     "drizzle-orm": "^0.45.1",
     "yaml": "^2.8.2",
     "zod": "^4.3.6",
