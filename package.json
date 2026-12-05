@@ -63,7 +63,7 @@
     "commander": "^14.0.3"
   },
   "devDependencies": {
-    "@types/node": "^24.10.1",
+    "@types/node": "^26.6.11",
     "@types/better-sqlite3": "^7.6.13",
     "typescript": "^5.9.3",
     "tsx": "^4.21.0",
