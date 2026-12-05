@@ -89,7 +89,7 @@ jobs:
         run: |
           pnpm --filter @self-hosted-ci/engine install --frozen-lockfile --ignore-scripts
           pnpm build:engine
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           pattern: worker-${{ github.sha }}-linux-*
           path: ${{ runner.temp }}/ci-candidates-${{ github.run_id }}-${{ github.run_attempt }}
